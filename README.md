@@ -56,7 +56,7 @@ through `.sdr` sidecar bundles on the private server, not WhisperSync.
 
 ## Prerequisites
 
-- Ruby 3.3.6, Bundler
+- Ruby 3.3.14, Bundler
 - Calibre CLI (`ebook-convert`, `ebook-meta`)
 - libvips
 - SQLite

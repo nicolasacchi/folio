@@ -5,8 +5,8 @@
 # Run with SECRET_KEY_BASE set (and ADMIN_EMAIL / ADMIN_PASSWORD /
 # APP_HOST as needed). Bind-mount storage/ for the SQLite DB and uploads.
 
-ARG RUBY_VERSION=3.3.6
-FROM docker.io/library/ruby:$RUBY_VERSION-slim AS base
+ARG RUBY_VERSION=3.3.14
+FROM docker.io/library/ruby:$RUBY_VERSION-slim-bookworm AS base
 
 WORKDIR /rails
 
@@ -15,7 +15,7 @@ WORKDIR /rails
 # packs) adds a text layer to scanned PDFs — see Library::Ocr/OcrBookJob —
 # and pulls in ghostscript + tesseract-ocr as dependencies. Package names
 # verified against this base image's release (Debian 12 "bookworm", per
-# `docker run --rm ruby:3.3.6-slim cat /etc/os-release`).
+# the explicit -bookworm tag above).
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y curl libjemalloc2 libvips sqlite3 calibre \
       ocrmypdf tesseract-ocr-eng tesseract-ocr-ita tesseract-ocr-deu tesseract-ocr-fra \
