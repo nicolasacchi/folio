@@ -5,9 +5,10 @@
 This is a self-hosted project designed for a **trusted private network**.
 It is not hardened for public internet exposure:
 
-- The kindled↔server device API and the legacy `privatecloud/` prototype
-  speak plain HTTP with bearer tokens. Deploy them only on a trusted LAN
-  or over WireGuard/Tailscale.
+- The kindled↔server device API authenticates with a bearer token.
+  kindled supports HTTPS and it is the preferred transport; the legacy
+  `privatecloud/` prototype is plain HTTP only. Deploy them only on a
+  trusted LAN or over WireGuard/Tailscale.
 - The Folio web UI should be served over HTTPS (Rails `force_ssl` is
   enabled in production; put a TLS-terminating reverse proxy in front of
   it).

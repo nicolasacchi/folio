@@ -58,6 +58,16 @@ RSpec.describe Device, type: :model do
     end
   end
 
+  # Both policies make the daemon write outside the userstore, so a new
+  # device must opt in explicitly (and also needs HARDENING=1 on-device).
+  it "defaults the reader pin and experiment freeze to off" do
+    fresh = Device.create!(name: "fresh-defaults", kind: "kindle")
+
+    expect(fresh.modern_reader_pinned).to be false
+    expect(fresh.freeze_experiments).to be false
+    expect(fresh.manifest_settings).to eq(modern_reader: false, freeze_experiments: false)
+  end
+
   it "requires a unique name" do
     expect(build(:device, name: device.name)).not_to be_valid
   end

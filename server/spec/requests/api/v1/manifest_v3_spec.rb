@@ -21,16 +21,16 @@ RSpec.describe "API v1 manifest (v3 fields)", type: :request do
   end
 
   describe "device_settings" do
-    it "carries the reader/experiment policy (defaults on)" do
+    it "carries the reader/experiment policy (defaults off)" do
       expect(manifest["device_settings"]).to eq(
-        "modern_reader" => true, "freeze_experiments" => true
+        "modern_reader" => false, "freeze_experiments" => false
       )
     end
 
-    it "reflects a policy the admin turned off" do
-      device.update!(modern_reader_pinned: false, freeze_experiments: false)
+    it "reflects a policy the admin turned on" do
+      device.update!(modern_reader_pinned: true, freeze_experiments: true)
       expect(manifest["device_settings"]).to eq(
-        "modern_reader" => false, "freeze_experiments" => false
+        "modern_reader" => true, "freeze_experiments" => true
       )
     end
   end
@@ -71,6 +71,51 @@ RSpec.describe "API v1 manifest (v3 fields)", type: :request do
     end
   end
 
+  # kindled parses the manifest atomically, so a null required field on one
+  # item would block every book and removal (see ManifestsController#show).
+  describe "items with a missing required field" do
+    let!(:other_book) { create(:book, title: "Also ready") }
+    let!(:other_file) { create(:book_file, :on_disk, book: other_book, format: "azw3") }
+    let!(:other_delivery) { create(:delivery, book: other_book, device: device) }
+
+    # A prepared copy recorded without its size/sha: prepared_fresh? is
+    # true, so delivery_size/delivery_sha256 return the nil columns.
+    def half_record_prepared_copy(file, **columns)
+      relative = "prepared/#{SecureRandom.hex(4)}.azw3"
+      FileUtils.mkdir_p(Library.base_root.join(relative).dirname)
+      File.write(Library.base_root.join(relative), "prepared")
+      file.update_columns({ prepared_path: relative, prepared_source_sha256: file.sha256 }.merge(columns))
+    end
+
+    before do
+      allow(PrepareKindleFileJob).to receive(:perform_later)
+      allow(Rails.logger).to receive(:warn)
+    end
+
+    it "skips an item with a nil size and logs it, keeping the rest" do
+      half_record_prepared_copy(azw3, prepared_sha256: "a" * 64, prepared_size: nil)
+
+      body = manifest
+      expect(response).to have_http_status(:ok)
+      expect(body["items"].map { |item| item["id"] }).to eq([ other_book.public_id ])
+      expect(Rails.logger).to have_received(:warn).with(/skipping item for book #{book.public_id}.*size/)
+    end
+
+    it "skips an item with a nil sha256" do
+      half_record_prepared_copy(azw3, prepared_sha256: nil, prepared_size: 8)
+
+      expect(manifest["items"].map { |item| item["id"] }).to eq([ other_book.public_id ])
+    end
+
+    it "never emits a null size, sha256 or filename" do
+      half_record_prepared_copy(azw3, prepared_sha256: nil, prepared_size: nil)
+
+      manifest["items"].each do |item|
+        expect(item.values_at("size", "sha256", "filename")).to all(be_present)
+      end
+    end
+  end
+
   describe "removals" do
     before { delivery.update!(delivered_at: 1.day.ago) }
 
@@ -87,6 +132,17 @@ RSpec.describe "API v1 manifest (v3 fields)", type: :request do
         "reason" => "finished",
         "ack_url" => "/api/v1/removals/#{delivery.id}/ack"
       )
+    end
+
+    it "skips a removal whose filename cannot be resolved" do
+      delivery.request_eviction!("finished")
+      allow_any_instance_of(BookFile).to receive(:delivery_filename).and_return(nil)
+      allow(Rails.logger).to receive(:warn)
+
+      body = manifest
+      expect(response).to have_http_status(:ok)
+      expect(body["removals"]).to eq([])
+      expect(Rails.logger).to have_received(:warn).with(/skipping removal for book #{book.public_id}.*filename/)
     end
 
     it "omits already-removed deliveries entirely" do

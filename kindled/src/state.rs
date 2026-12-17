@@ -1,14 +1,15 @@
 //! Local sync state, persisted as JSON next to the config. Writes are
-//! atomic (tmp + rename) because the Kindle can lose power mid-write.
+//! atomic (tmp + fsync + rename) because the Kindle can lose power
+//! mid-write.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
     /// Keyed by the server's book public id.
     #[serde(default)]
@@ -18,7 +19,7 @@ pub struct State {
     pub clippings_pushed_mtime: u64,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BookState {
     /// Absolute path of the downloaded book file.
     pub path: PathBuf,
@@ -47,8 +48,15 @@ impl State {
     /// books it thinks it already has, or retry removals it may have
     /// already applied.
     pub fn load(path: &Path) -> State {
+        Self::load_checked(path).0
+    }
+
+    /// `load`, plus whether the state came straight from the primary file.
+    /// `false` (backup or blank fallback) tells the caller that what it
+    /// holds is NOT what `state.json` contains, so it must be saved.
+    pub fn load_checked(path: &Path) -> (State, bool) {
         match Self::try_load(path) {
-            Ok(state) => return state,
+            Ok(state) => return (state, true),
             Err(error) => {
                 eprintln!(
                     "WARNING: state file {} is missing or corrupt ({error}); trying backup",
@@ -61,7 +69,7 @@ impl State {
         match Self::try_load(&backup) {
             Ok(state) => {
                 eprintln!("WARNING: recovered sync state from backup {}", backup.display());
-                state
+                (state, false)
             }
             Err(error) => {
                 eprintln!(
@@ -70,7 +78,7 @@ impl State {
                      un-acked removals retried)",
                     backup.display()
                 );
-                State::default()
+                (State::default(), false)
             }
         }
     }
@@ -80,18 +88,21 @@ impl State {
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    /// Writes the new state via a temp file + atomic rename (unchanged from
-    /// before — the Kindle can lose power mid-write). Before that swap, the
-    /// file that's about to be replaced is copied to `state.json.bak`, so a
-    /// save that lands a corrupt/truncated `state.json` (or one that parses
-    /// but is semantically wrong) still leaves the previous, known-good
-    /// generation on disk for `load` to fall back to.
+    /// Writes the new state via a temp file + atomic rename (the Kindle can
+    /// lose power mid-write). The temp file is fsynced before the rename —
+    /// without that the rename can reach the disk before the data does and
+    /// a power cut leaves an empty `state.json`. Before the swap, the file
+    /// that's about to be replaced is copied to `state.json.bak`, so a bad
+    /// save still leaves the previous, known-good generation on disk for
+    /// `load` to fall back to. A primary that no longer parses is NOT
+    /// copied: it would overwrite the one good generation `load` just
+    /// recovered from.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        if path.exists() {
+        if Self::try_load(path).is_ok() {
             let backup = backup_path(path);
             if let Err(error) = fs::copy(path, &backup) {
                 eprintln!(
@@ -102,7 +113,10 @@ impl State {
         }
 
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, path)
     }
 }
@@ -201,6 +215,28 @@ mod tests {
         // The backup holds the *previous* generation, the primary the new one.
         assert_eq!(State::load(&path).clippings_pushed_mtime, 2);
         assert_eq!(State::try_load(&backup).unwrap().clippings_pushed_mtime, 1);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_does_not_overwrite_the_backup_with_a_corrupt_primary() {
+        let dir = temp_dir("corrupt-not-copied");
+        let path = dir.join("state.json");
+        let backup = backup_path(&path);
+
+        let good = State { clippings_pushed_mtime: 7, ..Default::default() };
+        fs::write(&backup, serde_json::to_vec_pretty(&good).unwrap()).unwrap();
+        fs::write(&path, b"{ truncated").unwrap();
+
+        let mut recovered = State::load(&path);
+        recovered.clippings_pushed_mtime = 8;
+        recovered.save(&path).unwrap();
+
+        // The good generation survived the save; the primary is the new one.
+        assert_eq!(State::try_load(&backup).unwrap().clippings_pushed_mtime, 7);
+        assert_eq!(State::try_load(&path).unwrap().clippings_pushed_mtime, 8);
+        assert!(!path.with_extension("json.tmp").exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }

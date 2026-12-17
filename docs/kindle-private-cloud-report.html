@@ -217,12 +217,10 @@
   <h3>Host-side</h3>
   <ul>
     <li><code>privatecloud/server.py</code> - simple self-hosted manifest/file server.</li>
-    <li><code>privatecloud/catalog_import.py</code> - experimental <code>cc.db</code> remote-row builder.</li>
-    <li><code>privatecloud/ksdk_asset_import.py</code> - experimental <code>ksdk.asset.db</code> row builder.</li>
-    <li><code>privatecloud/deploy-catalog-test.sh</code> - guarded raw catalog experiment.</li>
-    <li><code>privatecloud/deploy-ksdk-catalog-test.sh</code> - guarded raw catalog+KSDK experiment.</li>
-    <li><code>privatecloud/restore-catalog-test.sh</code> and <code>privatecloud/restore-ksdk-catalog-test.sh</code> - restore helpers.</li>
   </ul>
+  <div class="callout danger">
+    <strong>Removed on 2026-12-17:</strong> the raw catalog-row experiment tooling that used to be listed here (a <code>cc.db</code> remote-row builder, a <code>ksdk.asset.db</code> row builder, two guarded deploy scripts and their restore helpers) was deleted from the repository; git history keeps it. It wrote the Kindle's live system databases under <code>/var/local</code>, and its only results were the fatal-dialog and blank-screen findings recorded in this report. It must never be recreated on, or run against, a device. The findings stay; the procedure does not.
+  </div>
 
   <h3>Kindle-side</h3>
   <ul>
@@ -581,9 +579,8 @@
   </ol>
 
   <h2>Recovery Commands</h2>
-  <p>If a future catalog experiment causes a blank/white screen, restore first, then clear reader/UI surfaces:</p>
-  <pre><code>sh privatecloud/restore-ksdk-catalog-test.sh /mnt/us/selfhost-catalog-backups/&lt;stamp&gt;</code></pre>
-  <p>Or manually over SSH:</p>
+  <p>The catalog experiments left the UI on a blank/white screen. At the time, recovery was to restore the <code>cc.db</code> / <code>ksdk.asset.db</code> backups taken before the experiment (under <code>/mnt/us/selfhost-catalog-backups/&lt;stamp&gt;</code>) with a restore helper script. That script was removed from the repository on 2026-12-17 together with the rest of the catalog-row tooling, because all of it writes live system databases; do not recreate it, and do not run catalog experiments again.</p>
+  <p>The commands that were then used over SSH to clear the reader/UI surfaces, kept as a record (observed on a Paperwhite 11, firmware 5.19.2 only):</p>
   <pre><code>stop kppmainapp 2&gt;/dev/null || true
 stop kfxreader 2&gt;/dev/null || true
 stop kfxview 2&gt;/dev/null || true

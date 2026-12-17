@@ -4,19 +4,453 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="kb-category" content="runbook">
-  <meta name="kb-tags" content="kindle, kindled, folio, operations, upstart, deploy, troubleshooting">
+  <meta name="kb-tags" content="kindle, kindled, folio, operations, upstart, deploy, rollback, hardening, preflight, troubleshooting">
   <title>kindled operations runbook — install, boot persistence, deploy, troubleshooting</title>
   <template id="kb-prompt">Write the operations runbook for the kindle-private-cloud deployment: server deploys, daemon installs, the SSH tunnel, boot persistence, and the troubleshooting knowledge accumulated while debugging on the real device.</template>
   <style>
     body { font: 16px/1.6 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
-    h1, h2 { line-height: 1.25; }
+    h1, h2, h3 { line-height: 1.25; }
     code, pre { font-family: ui-monospace, monospace; font-size: .9em; background: #f4f4f2; }
     pre { padding: .8rem; overflow-x: auto; }
     .warn { border-left: 3px solid #9b4d00; background: #fdf6ee; padding: .6rem .9rem; margin: .8rem 0; }
+    table { border-collapse: collapse; width: 100%; margin: .6rem 0; }
+    td, th { text-align: left; border-bottom: 1px solid #ddd; padding: .4rem .5rem; vertical-align: top; }
+    .scope { border: 2px solid #b3261e; background: #fdf2f1; padding: .7rem 1rem; margin: 1rem 0; }
   </style>
 </head>
 <body>
 <h1 id="runbook">kindled operations runbook</h1>
+
+<div class="scope" id="scope"><strong>Scope: read this first.</strong> Every
+"verified", "verified live" or "observed on device" statement in this runbook
+— and in the rest of the repository — refers to one device: a
+<strong>Paperwhite 11 on firmware 5.19.2</strong>. That device is no longer in
+service. <strong>Nothing has been verified on the Paperwhite 12.</strong> It is
+a different hardware generation on an unknown firmware; treat every firmware
+behaviour described here (upstart job names, <code>mntroot</code>, LIPC
+properties, <code>/var/local</code> markers, the scanner's ingestion path, USB
+export) as unknown there until you have observed it yourself. The procedures
+below are ordered so that the first things you do are read-only, the next are
+confined to the userstore (<code>/mnt/us</code>), and the single rootfs write is
+last and optional.</div>
+
+<h2 id="contents">Contents</h2>
+<ul>
+  <li><a href="#preflight">Pre-flight checklist for a new device (read-only)</a></li>
+  <li><a href="#staged-install">Staged install</a></li>
+  <li><a href="#deploy-rollback">Deploy / upgrade with rollback</a></li>
+  <li><a href="#kill-switches">Kill switches without a working GUI</a></li>
+  <li><a href="#hardening">Hardening (off by default)</a></li>
+  <li><a href="#known-behaviours">Known behaviours</a></li>
+  <li><a href="#host-ssh-key">Host side: restrict the Kindle's SSH key</a></li>
+  <li><a href="#server-deploy">Server deploy</a> · <a href="#device-access">Device access</a> ·
+      <a href="#daemon-install">Build</a> · <a href="#boot">Boot persistence</a> ·
+      <a href="#verify">Health checks</a> · <a href="#troubleshooting">Troubleshooting</a></li>
+</ul>
+
+<h2 id="preflight">Pre-flight checklist for a new device (read-only)</h2>
+<p>Nothing in this section writes to the device. Do all of it before copying
+any file over, and keep the output somewhere off the device.</p>
+
+<h3 id="preflight-shell">1. A root shell that does not depend on the GUI</h3>
+<div class="warn"><strong>This is the gate for every rootfs write.</strong> On
+the previous device, SSH came from a server shipped inside a userstore app
+(the repository records its <code>authorized_keys</code> under
+<code>/mnt/us/koreader/settings/SSH/</code>), which only runs while the GUI
+framework is up and the app has been started. USB networking was inferred from
+<code>/etc/hosts</code> but <em>never confirmed to work</em>. When the framework
+stopped booting on 2026-07-13 there was therefore no way in. Do not repeat
+that: before the first <code>mntroot rw</code> on the new device, have a root
+shell that you have personally seen working without the framework's help.</div>
+<p>Read-only ways to find out what your current shell depends on:</p>
+<pre>ps | grep -i -e dropbear -e sshd        # which process serves this session?
+ls -l /proc/$PPID/exe                   # where does its binary live? /mnt/us/... = userstore app
+cat /proc/$PPID/cmdline | tr '\0' ' '; echo
+ip addr                                 # is there a usb0 / usbnet interface, and is it up?</pre>
+<p>If the server binary lives under <code>/mnt/us</code> or was launched from a
+GUI app, it is <em>not</em> independent. An independent shell is one you can
+open over the USB cable with Wi-Fi off, and that is started by the system
+rather than by something you tap. Confirm it by actually logging in that way,
+twice, across a reboot. If you cannot get one, stop after
+<a href="#stage-2">stage 2</a>: the userstore-only install needs no rootfs
+write and can be undone by deleting files from the userstore over the USB
+cable — provided the pre-flight USB check below shows you can actually do
+that on this device.</p>
+
+<h3 id="preflight-record">2. Record what the device is</h3>
+<pre>cat /etc/prettyversion.txt              # firmware
+uname -m                                # armv7l on the Paperwhite 11; a newer SoC may print armv8l/aarch64
+uname -a
+ls -la /var/local | grep -i KPP         # reader markers that exist BEFORE Folio touches anything
+grep ' / ' /proc/mounts                 # rootfs should be mounted ro
+command -v mntroot initctl chattr iptables lipc-set-prop
+ls /etc/upstart | grep -i -e gui -e kindled   # is there a lab126_gui job? no kindled.conf yet?</pre>
+<p><strong>USB check (unverified on the Paperwhite 12).</strong> Connect the
+cable to a computer and note how the Kindle shows up: as a USB mass-storage
+drive (the Paperwhite 11 behaviour this runbook was written against) or over
+MTP, which recent Kindle models are reported to use. Then rename a harmless
+file under <code>privatecloud/</code> and rename it back. Every "over USB"
+kill switch below depends on that rename working. With MTP the userstore is
+<em>not</em> unmounted from the device and the transfer is served by a
+process on the Kindle, so it is only available while the system is healthy
+enough to run it — it is not an out-of-band recovery path.</p>
+<p><code>uname -m</code> is a hint, not the proof: a 64-bit SoC can still run
+a static 32-bit ARMv7 binary. The proof is <code>./kindled help</code>
+printing its usage in <a href="#stage-1">stage 1</a> (it touches no files and
+no network). If it does not run, stop there.</p>
+<p>Why each one matters: the firmware string is what every later observation
+must be filed under; <code>uname -m</code> tells you whether the prebuilt
+<code>armv7-unknown-linux-musleabihf</code> binary can run at all; the
+<code>/var/local</code> listing is the baseline you need in order to tell later
+whether a marker was created by the firmware or by kindled (see
+<a href="#hardening">Hardening</a>); and the upstart job in this repo starts on
+<code>started lab126_gui</code> — if the new firmware has no job of that name,
+or no upstart at all, the job in <a href="#stage-3">stage 3</a> must not be
+installed as-is.</p>
+
+<h3 id="preflight-space">3. Free space</h3>
+<pre>df -h /mnt/us /var/local /tmp</pre>
+<p>The daemon refuses a download that would not fit with a safety margin, but
+the log and <code>.sdr</code> backups also live on <code>/mnt/us</code>.</p>
+
+<h3 id="preflight-server">4. Server: a new device row, toggles off</h3>
+<ol>
+  <li><strong>Register a new device</strong> on the Devices page. Do
+  <em>not</em> reuse the old device's token: each status report carries the
+  list of books actually on disk, and the server marks any delivery older than
+  an hour that is not on that list as removed ("missing on device"). A fresh,
+  empty Kindle reporting under the old token would close out the old device's
+  whole delivery history.</li>
+  <li>On the new device's page, <strong>verify that both toggles — "modern
+  reader pinned" and "freeze experiments" — are off</strong> before the token
+  goes anywhere near the Kindle. New rows default to off; rows created before
+  that default changed keep whatever they had.</li>
+  <li>Leave the old device row alone (or delete it deliberately); do not point
+  two devices at one token.</li>
+</ol>
+
+<h2 id="staged-install">Staged install</h2>
+<p>Three stages. Each one is a place you can stop and stay. Only stage 3
+writes outside the userstore.</p>
+
+<h3 id="stage-1">Stage 1 — userstore only, by hand</h3>
+<p>Build on the host (see <a href="#daemon-install">Build</a>) and note the
+checksum. Then put three things on the userstore, over SSH or simply over the
+USB cable:</p>
+<pre># host
+sha256sum kindled/target/armv7-unknown-linux-musleabihf/release/kindled
+
+# destination on the Kindle
+/mnt/us/privatecloud/kindled             # the binary
+/mnt/us/extensions/folio/                # copy of kindled/kual/ (config.xml, menu.json, bin/kindled.sh)
+/mnt/us/privatecloud/config              # written by "kindled init" below</pre>
+<p>On the device, run the binary by hand before anything is allowed to start
+it for you:</p>
+<pre>cd /mnt/us/privatecloud
+sha256sum kindled                        # must equal the host's
+chmod +x kindled
+./kindled help                           # proves the binary executes on this hardware; touches nothing
+./kindled init http://SERVER_IP:3000 NEW_DEVICE_TOKEN   # writes config (0600), checks /healthz
+./kindled status                         # config, storage, battery, firmware, server health
+./kindled sync                           # one pass, in the foreground, output on the terminal</pre>
+<p><code>help</code> needs no config and no network — if it fails, stop here:
+the binary does not suit this device. <code>status</code> only reads. The
+first <code>sync</code> is the first time kindled writes anything other than
+its own config: books into <code>/mnt/us/documents/PrivateCloud</code>,
+<code>state.json</code> next to the config, and LIPC rescan requests to the
+stock scanner. Queue one small book first and watch it arrive in the Library
+before queueing more — the ingestion path
+(<code>com.lab126.scanner reScanFile</code> + <code>com.lab126.ccat
+triggerUpdate</code>) is one of the things only ever seen working on the
+PW11.</p>
+<p>Config keys (<code>KEY=VALUE</code>, one per line):
+<code>SERVER_URL</code>, <code>API_TOKEN</code>, <code>DOCUMENT_DIR</code>,
+<code>POLL_INTERVAL</code>, <code>FAST_POLL</code>, <code>AUTO_DOWNLOAD</code>,
+<code>THUMBNAIL_DIR</code>, <code>CLIPPINGS_PATH</code>, <code>HARDENING</code>.
+Leave <code>HARDENING</code> absent. Note that <code>kindled init</code>
+rewrites the file from scratch, so run it once and edit the file by hand
+afterwards.</p>
+
+<h3 id="stage-2">Stage 2 — KUAL "Start background sync", for some days</h3>
+<p>KUAL → Folio → <em>Start background sync</em> runs
+<code>kindled daemon</code> as a plain background process, logging to
+<code>/mnt/us/privatecloud/kindled.log</code>. Nothing restarts it: it is gone
+after a reboot until you tap Start again. That is the point of this stage —
+live with it for several days, across sleeps, Wi-Fi drops and a few reboots,
+and read the log, before giving anything the power to start it at boot.</p>
+<p>From 0.2.5 the KUAL script keeps its pidfile on tmpfs
+(<code>/var/run/kindled.pid</code>, falling back to
+<code>/tmp/kindled.pid</code>) and trusts a pid only if
+<code>/proc/&lt;pid&gt;/cmdline</code> is a <code>kindled daemon</code> process
+(plain <code>kindled</code> would also match the launcher script itself), so a stale
+pidfile left by a reboot can no longer make <em>Stop</em> kill an unrelated
+process.</p>
+<p>Things to look at during these days: battery drain compared with the
+daemon stopped; whether reading positions round-trip; whether the log grows
+quietly (a healthy idle daemon logs almost nothing); what happens on USB
+connect (see <a href="#known-behaviours">Known behaviours</a>).</p>
+
+<h3 id="stage-3">Stage 3 (optional) — the upstart job</h3>
+<div class="warn"><strong>This is the only rootfs write in the whole kindled
+workflow.</strong> Skip it unless you want the daemon to survive reboots
+unattended, and do not do it without the independent root shell from
+<a href="#preflight-shell">pre-flight step 1</a>. Stage 2 is a perfectly good
+place to stay.</div>
+<p>The job file is <code>kindled/upstart/kindled.conf</code> in the repo. It is
+installed in two hops: first onto the userstore, then from there into
+<code>/etc/upstart</code>.</p>
+<pre># host: put the job file on the userstore under the name the next step expects
+scp -P 22222 kindled/upstart/kindled.conf \
+    root@localhost:/mnt/us/privatecloud/upstart-kindled.conf
+#   (or copy kindled/upstart/kindled.conf over USB to privatecloud/upstart-kindled.conf)
+
+# device, part 1: no daemon may be running yet
+#   KUAL → Folio → Stop background sync   (or reboot), then:
+ps | grep '[k]indled'                    # must print nothing
+
+# device, part 2: confirm the source exists BEFORE opening the rootfs
+ls -l /mnt/us/privatecloud/upstart-kindled.conf /mnt/us/privatecloud/kindled
+
+# ONE line on purpose: if the connection drops mid-way, the remount back to
+# read-only still runs on the device.
+mntroot rw &amp;&amp; cp /mnt/us/privatecloud/upstart-kindled.conf /etc/upstart/kindled.conf; mntroot ro
+grep ' / ' /proc/mounts                  # the real root device must show "ro" again — do not go on until it does
+                                         # (some kernels also print a "rootfs / rootfs rw" line: compare with the pre-flight output)
+
+start kindled
+status kindled</pre>
+<p>Order matters in part 1. Once <code>/etc/upstart/kindled.conf</code>
+exists, the KUAL Start/Stop entries delegate to upstart and will no longer
+stop a daemon that KUAL itself started earlier — so stop that one (or reboot)
+<em>before</em> the copy, and never <code>start kindled</code> while another
+daemon is alive. 0.2.5's lock is taken per sync pass, not per process: a
+second daemon keeps running and merely skips the passes that overlap, so two
+daemons would not corrupt anything but would both poll, log and drain
+battery until the next reboot.</p>
+<p>What the job does, as read from the file: starts on <code>started
+lab126_gui</code>, stops on <code>stopping lab126_gui</code>, respawns on
+crash with a limit of 5 respawns in 300 s, and its <code>pre-start</code>
+stops the job when <code>/mnt/us/privatecloud/kindled</code> is not an
+executable file. On the PW11 a <code>kill -9</code> produced a new pid in
+about 3 s. None of this has been observed on the PW12 — after installing,
+reboot once and check <code>status kindled</code> and the tail of
+<code>kindled.log</code>, then rehearse the
+<a href="#kill-switches">kill switch</a> once while everything is healthy.</p>
+<div class="warn">Firmware OTA updates wipe <code>/etc/upstart</code>
+additions. After a Kindle system update, redo the whole
+<a href="#preflight">pre-flight</a> for the new firmware before reinstalling
+the job — a new firmware is a new unknown.</div>
+
+<h2 id="deploy-rollback">Deploy / upgrade with rollback</h2>
+<p>Never overwrite the running binary in one step. The new binary is tested
+under a different name, the old one is kept as <code>kindled.prev</code>, and
+both checksums are written down.</p>
+<pre># host
+cd kindled &amp;&amp; ./build-kindle.sh
+sha256sum target/armv7-unknown-linux-musleabihf/release/kindled
+scp -P 22222 target/armv7-unknown-linux-musleabihf/release/kindled \
+    root@localhost:/mnt/us/privatecloud/kindled.new
+
+# device
+cd /mnt/us/privatecloud
+sha256sum kindled.new                    # must equal the host's
+chmod +x kindled.new
+./kindled.new help                       # does it execute?
+./kindled.new status                     # does it read the existing config and reach the server?
+
+stop kindled 2>/dev/null                 # upstart-managed; otherwise KUAL → Stop background sync
+ps | grep '[k]indled'                    # must print nothing
+cp kindled kindled.prev                  # keep the previous binary
+cp state.json state.json.prev            # and the state it understood
+mv kindled.new kindled
+sha256sum kindled kindled.prev | tee -a deploy.log
+start kindled                            # or KUAL → Start background sync
+tail -n 20 kindled.log</pre>
+<p>The version the daemon reports to the server (device page) embeds the
+short git SHA of the build when <code>build-kindle.sh</code> produced it, e.g.
+<code>0.2.5+abc1234</code>; check it matches the commit you meant to ship.</p>
+<h3 id="rollback">Rollback</h3>
+<pre>cd /mnt/us/privatecloud
+stop kindled 2>/dev/null                 # or KUAL → Stop background sync
+ps | grep '[k]indled'                    # must print nothing
+mv kindled kindled.bad
+cp kindled.prev kindled &amp;&amp; chmod +x kindled
+sha256sum kindled                        # equals the kindled.prev line in deploy.log
+start kindled                            # or KUAL → Start background sync</pre>
+<p>If the new version had already rewritten <code>state.json</code> in a way
+the old one cannot read, restore <code>state.json.prev</code> as well. Over USB mass
+storage the same rollback is two renames in a file manager.</p>
+<div class="warn"><strong>Do not roll back below 0.2.5 on the PW12.</strong>
+Older binaries have no device-side opt-in: they reconcile
+<code>/var/local</code> markers, <code>chattr</code> and iptables on every
+pass according to the server toggles (including <em>removing</em>
+<code>ENABLE_KPPREADER</code> when the pin is off), and they have no
+single-instance lock. The first binary installed on the new device should be
+0.2.5 or later, so that <code>kindled.prev</code> never is one of those.</div>
+
+<h2 id="kill-switches">Kill switches without a working GUI</h2>
+<p>Assume the worst case: no KUAL, no Wi-Fi, no SSH. What still works?</p>
+<ul>
+  <li><strong>Over USB (if the <a href="#preflight-record">pre-flight USB
+  check</a> passed): rename or delete
+  <code>privatecloud/kindled</code>.</strong> The upstart job's
+  <code>pre-start</code> is
+  <code>[ -x /mnt/us/privatecloud/kindled ] || { stop; exit 0; }</code>, so
+  with the binary gone the job stops itself at the next boot and nothing of
+  kindled runs. A KUAL-started daemon (stage 2) does not survive a reboot in
+  the first place. <em>This is read from <code>kindled.conf</code>, not
+  observed</em>: confirm it once on the device while everything is healthy —
+  rename the binary, reboot, check <code>status kindled</code> reports the job
+  stopped and <code>ps</code> shows no daemon, rename it back.</li>
+  <li><strong>Over USB: rename <code>privatecloud/config</code>.</strong>
+  Without a config the daemon exits immediately; under upstart it is respawned
+  until the limit (5 in 300 s) trips and then left alone. Cruder than the
+  first switch, same effect.</li>
+  <li><strong>Server side:</strong> un-queue everything for the device, or
+  delete the device row. The daemon keeps polling but has nothing to do (or is
+  refused). This stops downloads and removals; it does not stop the process.</li>
+  <li><strong>Removing the job</strong> (needs a root shell):
+<pre>stop kindled 2>/dev/null
+mntroot rw &amp;&amp; rm /etc/upstart/kindled.conf; mntroot ro
+grep ' / ' /proc/mounts                  # the real root device must show "ro"</pre></li>
+</ul>
+<p>With hardening off (the default), deleting
+<code>/mnt/us/privatecloud</code>, <code>/mnt/us/extensions/folio</code> and —
+if stage 3 was done — <code>/etc/upstart/kindled.conf</code> removes every
+trace of kindled from the device except the books it downloaded.</p>
+
+<h2 id="hardening">Hardening (off by default)</h2>
+<p>"Hardening" is the daemon's reader-pin and experiment-freeze logic
+(<code>kindled/src/hardening.rs</code>). It is the only part of kindled that
+touches anything outside the userstore at run time.</p>
+<ul>
+  <li><strong>Off by default from 0.2.5.</strong> With <code>HARDENING</code>
+  absent or <code>0</code> in <code>/mnt/us/privatecloud/config</code>,
+  kindled never touches anything outside the userstore — no
+  <code>/var/local</code> markers, no <code>chattr</code>, no iptables,
+  neither applying <em>nor reverting</em> — whatever the server sends.</li>
+  <li><strong>Two keys are needed to turn it on:</strong>
+  <code>HARDENING=1</code> in the device config <em>and</em> the server-side
+  toggles on the device page. Even with <code>HARDENING=1</code>, a manifest
+  that carries no <code>device_settings</code> means "do nothing".</li>
+</ul>
+<h3 id="hardening-touches">Exactly what it touches when enabled</h3>
+<table>
+  <tr><th>Server toggle</th><th>On</th><th>Off</th></tr>
+  <tr><td>Modern reader pinned</td>
+      <td>creates <code>/var/local/ENABLE_KPPREADER</code> and
+      <code>/var/local/DISABLE_KPPREADER_WEBLAB</code> and sets
+      <code>chattr +i</code> on both</td>
+      <td>clears the immutable bit on
+      <code>/var/local/ENABLE_KPPREADER</code> and <strong>deletes it</strong></td></tr>
+  <tr><td>Freeze experiments</td>
+      <td><code>chattr +i</code> on
+      <code>/var/local/kindleforeink_weblabs.json</code>; inserts an in-memory
+      iptables rule <code>OUTPUT -p tcp -m string --string kwis-opf --algo bm
+      -j REJECT --reject-with tcp-reset</code> (re-inserted after each reboot
+      by the first sync pass)</td>
+      <td><code>chattr -i</code> on that file; deletes the iptables rule</td></tr>
+</table>
+<p>It also greps <code>/var/log/messages</code> (read-only) to report which
+reader is actually in use.</p>
+<div class="warn"><strong>Only ever exercised on the PW11 / 5.19.2.</strong>
+The marker names, the weblab cache file and the <code>kwis-opf</code> host all
+come from decompiling that one firmware (see the reader-routing research
+note). On another firmware the markers may mean nothing, or something else.
+<strong>Do not enable hardening on the PW12 until the reader-routing problem
+it was built for — sideloaded books opening in a reader with no back/home
+buttons — has actually been observed there.</strong> If the new firmware does
+not have the problem, this code should never run on it.</div>
+<div class="warn"><strong>With <code>HARDENING=1</code>, unticking "modern
+reader pinned" makes the daemon delete the marker</strong> — whether or not
+kindled created it. The firmware can create <code>ENABLE_KPPREADER</code> on
+its own. If the
+<a href="#preflight-record">pre-flight listing</a> shows the marker exists on
+the new device, then <code>HARDENING=1</code> with the pin off would remove
+something the firmware put there. To stop managing the marker without
+removing it, set <code>HARDENING=0</code> and restart the daemon instead of
+unticking the pin. <strong>Order when enabling:</strong> new device rows
+start with both toggles off, so tick the toggles you want on the server
+<em>first</em>, and only then set <code>HARDENING=1</code> — the other way
+round, the first pass applies an all-off policy and deletes the marker.</div>
+<h3 id="hardening-revert">Full manual revert</h3>
+<pre># 1. stop the daemon re-applying it: set HARDENING=0 in /mnt/us/privatecloud/config
+#    (and untick both toggles on the server), then restart the daemon
+stop kindled; start kindled              # or KUAL Stop / Start
+
+# 2. markers
+chattr -i /var/local/ENABLE_KPPREADER /var/local/DISABLE_KPPREADER_WEBLAB
+rm -f /var/local/ENABLE_KPPREADER /var/local/DISABLE_KPPREADER_WEBLAB
+
+# 3. experiment cache: clear the immutable bit only — the file is the firmware's, do not delete it
+chattr -i /var/local/kindleforeink_weblabs.json
+
+# 4. iptables rule lives in memory only
+reboot</pre>
+<p>In step 2, remove only markers that kindled created: compare with the
+pre-flight listing and leave alone anything that was there before. The
+framework caches the marker per process, so the reader change takes effect
+after the reboot in step 4.</p>
+
+<h2 id="known-behaviours">Known behaviours</h2>
+<ul>
+  <li id="kb-sync-now"><strong>Do not tap "Sync now" needlessly.</strong> While the
+  daemon is running a manual sync adds nothing: the daemon already syncs
+  within <code>FAST_POLL</code> seconds of a change while the device is awake.
+  From 0.2.5 it is harmless — a non-blocking lock
+  (<code>/var/run/kindled.lock</code>, falling back to
+  <code>/tmp/kindled.lock</code>) makes the second instance log that another
+  one is running and exit — but before 0.2.5 two passes could run at once over
+  the same <code>state.json</code> and the same <code>.part</code> files.</li>
+  <li id="kb-fast-poll"><strong><code>FAST_POLL=0</code> is the battery / quiet knob.</strong>
+  It disables the awake-only probes (sidecar <code>stat</code>s plus a small
+  <code>GET /api/v1/queue_version</code> every <code>FAST_POLL</code> seconds,
+  default 30), leaving one pass per <code>POLL_INTERVAL</code> (default 300 s).
+  The config is read once at daemon start: restart the daemon after editing
+  it. If the PW12 drains faster with the daemon running, try this first, then
+  a longer <code>POLL_INTERVAL</code>.</li>
+  <li id="kb-stalled-download"><strong>A stalled download.</strong> In
+  <code>kindled.log</code> the last line is
+  <code>downloading &lt;title&gt; -&gt; /mnt/us/documents/PrivateCloud/…</code>
+  with nothing after it — no <code>sync: N downloaded …</code> summary, no
+  <code>sync error:</code>. A pass is strictly sequential and the download
+  request has a one-hour timeout, so while it hangs nothing else syncs
+  (reading positions included) and the device page's "last sync" goes stale.
+  It clears by itself when the timeout fires; the next pass resumes the
+  <code>.part</code> file with a Range request. To clear it now: stop the
+  daemon, start it again. If the same book stalls repeatedly, stop the daemon,
+  delete that book's <code>.part</code> file in the documents directory,
+  un-queue the book on the server, and start the daemon.</li>
+  <li id="kb-usb-export"><strong>USB export with the daemon running is unobserved.</strong>
+  When the Kindle exports the userstore to a computer, <code>/mnt/us</code> —
+  the binary, config, state, log and documents — is taken away from the
+  device side. What the running daemon, and upstart's respawn, do across that
+  has never been watched on any device. Test it once, deliberately, with
+  nothing queued: plug in, wait a minute, eject, then run
+  <code>status kindled</code> (or <code>ps | grep '[k]indled'</code> for a
+  KUAL-started daemon) and read the tail of <code>kindled.log</code>. Until
+  then, stop the daemon before connecting USB.</li>
+</ul>
+
+<h2 id="host-ssh-key">Host side: restrict the Kindle's SSH key</h2>
+<p>The reverse tunnel in <a href="#device-access">Device access</a> has the
+Kindle log in to the host with a private key that is stored on the Kindle.
+Anyone who holds the Kindle — or mounts its userstore over USB, if the key is
+kept there — holds that key. Check the matching line in the host user's
+<code>~/.ssh/authorized_keys</code>: it should allow the reverse port forward
+and nothing else. With OpenSSH that is along the lines of:</p>
+<pre>restrict,port-forwarding,permitlisten="localhost:22222",command="/bin/false" ssh-ed25519 AAAA… kindle-tunnel</pre>
+<p><code>restrict</code> turns off the shell's pty, agent and X11 forwarding
+and any future permissions; <code>port-forwarding</code> re-enables forwarding;
+<code>permitlisten</code> pins the one listen address the tunnel needs; the
+forced <code>command</code> means a login never gets a shell. The tunnel
+client must then connect without requesting a session (<code>-N</code>).
+Verify the option names against <code>man sshd</code> ("AUTHORIZED_KEYS FILE
+FORMAT") for the host's OpenSSH version, then test both directions: the tunnel
+still comes up, and <code>ssh -i that_key host</code> from elsewhere gets no
+shell. A dedicated unprivileged host account for the tunnel is better still.
+Since the old device is out of service, remove its key from
+<code>authorized_keys</code> and generate a fresh one for the new device.</p>
 
 <h2 id="server-deploy">Server (Folio) deploy</h2>
 <pre>cd your reverse-proxy compose directory
@@ -29,7 +463,8 @@ Komga library is mounted read-only at <code>/komga</code>. Solid Queue
 runs inside Puma (<code>SOLID_QUEUE_IN_PUMA=1</code>) — one container.</p>
 
 <h2 id="device-access">Device access (SSH tunnel)</h2>
-<p>The Kindle opens a <em>reverse</em> SSH tunnel to this host (logs in
+<p>As set up on the previous device (PW11): the Kindle opens a
+<em>reverse</em> SSH tunnel to this host (logs in
 as the host user, binds <code>127.0.0.1:22222</code>). It exists only
 while the device is awake and the tunnel session lives — expect it to
 come and go; re-activate from the device when needed.</p>
@@ -37,42 +472,43 @@ come and go; re-activate from the device when needed.</p>
 <p>If port 22222 refuses: check <code>ss -tlnp | grep 22222</code> and
 <code>journalctl -u sshd</code> for the device's login; the device's WAN
 IP shows in folio's request logs. Port 2222 is Gitea — not the Kindle.</p>
+<div class="warn">This access path needs the GUI, Wi-Fi and a userstore app
+all working. It is a convenience, not a recovery path — see
+<a href="#preflight-shell">pre-flight step 1</a> — and the key it uses should
+be restricted on the host (<a href="#host-ssh-key">Host side</a>).</div>
 
-<h2 id="daemon-install">Daemon build + install</h2>
+<h2 id="daemon-install">Daemon build</h2>
 <pre>cd the repo/kindled
-./build-kindle.sh                                  # docker rust-musl-cross
-scp -P 22222 -i ~/.ssh/id_ed25519 \
-    target/armv7-unknown-linux-musleabihf/release/kindled \
-    root@localhost:/mnt/us/privatecloud/kindled.new
-ssh root@localhost -p 22222 -i ~/.ssh/id_ed25519 '
-  cd /mnt/us/privatecloud
-  stop kindled 2>/dev/null
-  mv kindled.new kindled && chmod +x kindled
-  start kindled'</pre>
+./build-kindle.sh                                  # docker rust-musl-cross; embeds the short git SHA in the version
+sha256sum target/armv7-unknown-linux-musleabihf/release/kindled</pre>
+<p>First install on a device: follow <a href="#staged-install">Staged
+install</a>. Every later update: follow
+<a href="#deploy-rollback">Deploy / upgrade with rollback</a>.</p>
 <p>Config: <code>/mnt/us/privatecloud/config</code> (KEY=VALUE:
-SERVER_URL, API_TOKEN, DOCUMENT_DIR, POLL_INTERVAL, AUTO_DOWNLOAD,
-THUMBNAIL_DIR, CLIPPINGS_PATH). State: <code>state.json</code> next to it.
-Logs: <code>/mnt/us/privatecloud/kindled.log</code>.</p>
+SERVER_URL, API_TOKEN, DOCUMENT_DIR, POLL_INTERVAL, FAST_POLL, AUTO_DOWNLOAD,
+THUMBNAIL_DIR, CLIPPINGS_PATH, HARDENING). State: <code>state.json</code> next
+to it. Logs: <code>/mnt/us/privatecloud/kindled.log</code>.</p>
 
 <h2 id="boot">Boot persistence (upstart)</h2>
-<p>The daemon survives reboots via <code>/etc/upstart/kindled.conf</code>
-(repo copy: <code>kindled/upstart/kindled.conf</code>): starts on
-<code>started lab126_gui</code>, respawns on crash (verified live:
-<code>kill -9</code> → new pid in ~3 s), backs off after 5 respawns/5 min.</p>
-<pre>mntroot rw
-cp /mnt/us/privatecloud/upstart-kindled.conf /etc/upstart/kindled.conf
-mntroot ro
-start kindled; status kindled</pre>
+<p>Optional. The daemon can survive reboots via
+<code>/etc/upstart/kindled.conf</code> (repo copy:
+<code>kindled/upstart/kindled.conf</code>): starts on
+<code>started lab126_gui</code>, respawns on crash (verified live on the PW11:
+<code>kill -9</code> → new pid in ~3 s), backs off after 5 respawns/5 min.
+The install procedure, with its pre-conditions and checks, is
+<a href="#stage-3">stage 3 of the staged install</a>; the ways to disable or
+remove the job are under <a href="#kill-switches">Kill switches</a>.</p>
 <div class="warn">Firmware OTA updates wipe <code>/etc/upstart</code>
-additions — reinstall the job after any Kindle system update. The KUAL
-Start/Stop entries delegate to upstart when the job exists, so the two
-supervisors never fight.</div>
+additions — reinstall the job after any Kindle system update, after redoing
+the pre-flight. The KUAL Start/Stop entries delegate to upstart when the job
+exists, so the two supervisors never fight.</div>
 
 <h2 id="verify">Health checks</h2>
 <pre># on the device
 /mnt/us/privatecloud/kindled status   # config, storage, battery, tracked books, server health
-/mnt/us/privatecloud/kindled sync     # one verbose pass
-status kindled                        # upstart state
+/mnt/us/privatecloud/kindled sync     # one verbose pass (exits at once if the daemon holds the lock)
+status kindled                        # upstart state, if the job is installed
+tail -n 30 /mnt/us/privatecloud/kindled.log
 
 # on the server
 docker exec folio bin/rails runner 'd=Device.last; puts d.last_sync_at, d.free_bytes'</pre>
@@ -81,6 +517,8 @@ battery, firmware, sync history and the on-device library — all reported
 by the daemon's status POST each pass.</p>
 
 <h2 id="troubleshooting">Troubleshooting</h2>
+<p>All of these were diagnosed on the PW11 / 5.19.2; on another firmware the
+symptoms may have other causes.</p>
 <ul>
   <li><strong>Books show text tiles / no covers</strong> — see the
     cover-tile findings artifact; delivery prep must produce joint MOBI
@@ -103,6 +541,8 @@ by the daemon's status POST each pass.</p>
   <li><strong>SQLite "database busy" 503s to the daemon</strong> — the
     API replies Retry-After: 60 during bulk jobs; the daemon just polls
     again. No action needed.</li>
+  <li><strong>Log stops after a <code>downloading …</code> line</strong> —
+    see <a href="#kb-stalled-download">A stalled download</a>.</li>
 </ul>
 
 <h2 id="screenshots">Screenshots (visual verification)</h2>

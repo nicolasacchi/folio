@@ -1,5 +1,6 @@
-//! KEY=VALUE config, sharing the file the shell-agent prototype used
-//! (`/mnt/us/privatecloud/config`) so both can coexist during migration.
+//! KEY=VALUE config at `/mnt/us/privatecloud/config`. The path and format
+//! are inherited from the retired shell-agent prototype, which must NOT be
+//! installed alongside kindled (its `init` would rewrite this file).
 
 use std::collections::HashMap;
 use std::fs;
@@ -22,6 +23,12 @@ pub struct Config {
     pub thumbnail_dir: PathBuf,
     /// Where the reader appends highlights/notes.
     pub clippings_path: PathBuf,
+    /// Device-side opt-in (`HARDENING=1`) for the reader/experiment
+    /// reconciliation in hardening.rs — the only code that touches anything
+    /// outside the userstore (`/var/local` markers, `chattr`, `iptables`).
+    /// Off by default: without it the daemon neither applies NOR reverts
+    /// any of that, whatever policy the server sends.
+    pub hardening: bool,
 }
 
 pub const DEFAULT_BASE_DIR: &str = "/mnt/us/privatecloud";
@@ -86,6 +93,7 @@ impl Config {
                 .get("CLIPPINGS_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_CLIPPINGS_PATH)),
+            hardening: values.get("HARDENING").is_some_and(|s| is_enabled(s)),
         })
     }
 
@@ -94,15 +102,21 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = format!(
-            "SERVER_URL={}\nAPI_TOKEN={}\nDOCUMENT_DIR={}\nPOLL_INTERVAL=300\nAUTO_DOWNLOAD=1\n",
-            server_url.trim_end_matches('/'),
-            api_token,
-            DEFAULT_DOCUMENT_DIR
-        );
+        let body = initial_body(server_url, api_token);
         write_private(&path, body.as_bytes())?;
         Ok(path)
     }
+}
+
+/// What `kindled init` writes. Deliberately no HARDENING line: that stays
+/// an explicit, manual opt-in.
+fn initial_body(server_url: &str, api_token: &str) -> String {
+    format!(
+        "SERVER_URL={}\nAPI_TOKEN={}\nDOCUMENT_DIR={}\nPOLL_INTERVAL=300\nAUTO_DOWNLOAD=1\n",
+        server_url.trim_end_matches('/'),
+        api_token,
+        DEFAULT_DOCUMENT_DIR
+    )
 }
 
 /// The config holds the device API token, so it must never be
@@ -139,6 +153,14 @@ fn tighten_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn tighten_permissions(_path: &Path) {}
+
+/// Strict opt-in parse: only an explicit `1`/`true`/`yes`/`on` enables.
+/// Anything else — absent, empty, a typo — stays off.
+fn is_enabled(value: &str) -> bool {
+    ["1", "true", "yes", "on"]
+        .iter()
+        .any(|accepted| value.eq_ignore_ascii_case(accepted))
+}
 
 fn parse_key_values(text: &str) -> HashMap<String, String> {
     let mut values = HashMap::new();
@@ -186,8 +208,40 @@ mod tests {
         assert_eq!(config.api_token, "tok");
         assert!(!config.auto_download);
         assert_eq!(config.poll_interval_secs, 300);
+        // HARDENING absent -> off.
+        assert!(!config.hardening);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hardening_is_off_unless_explicitly_enabled() {
+        let dir = std::env::temp_dir().join(format!("kindled-test-hard-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config");
+        let load = |line: &str| {
+            fs::write(&path, format!("SERVER_URL=http://h:1\n{line}\n")).unwrap();
+            Config::load_from(&path).unwrap().hardening
+        };
+
+        assert!(!load(""));
+        assert!(!load("HARDENING="));
+        assert!(!load("HARDENING=0"));
+        assert!(!load("HARDENING=false"));
+        assert!(!load("HARDENING=enabled")); // not an accepted spelling
+        assert!(!load("# HARDENING=1"));
+        assert!(load("HARDENING=1"));
+        assert!(load("HARDENING=true"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn initial_config_does_not_enable_hardening() {
+        let values = parse_key_values(&initial_body("http://h:1/", "tok"));
+        assert_eq!(values.get("SERVER_URL").unwrap(), "http://h:1");
+        assert_eq!(values.get("API_TOKEN").unwrap(), "tok");
+        assert!(!values.contains_key("HARDENING"));
     }
 
     #[cfg(unix)]

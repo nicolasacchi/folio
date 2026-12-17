@@ -22,7 +22,9 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
   end
 
   def update
-    book = find_delivered_book! or return
+    # Evict-requested deliveries are accepted here (and only here): the
+    # daemon uploads the last sidecar before it removes the book.
+    book = find_delivered_book!(include_evicting: true) or return
 
     mtime = request.headers["X-Sdr-Mtime"].to_i
     return render json: { error: "X-Sdr-Mtime header required" }, status: :unprocessable_content if mtime <= 0

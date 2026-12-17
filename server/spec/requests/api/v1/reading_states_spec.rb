@@ -47,6 +47,68 @@ RSpec.describe "API v1 reading states", type: :request do
     end
   end
 
+  # The daemon pushes a book's final sidecar right before deleting an
+  # evicted book; a 404 there would leave the removal retrying forever.
+  describe "evict-requested deliveries" do
+    before do
+      create(:book_file, :on_disk, book: book, format: "azw3")
+      delivery.update!(delivered_at: 1.day.ago)
+      delivery.request_eviction!("finished")
+    end
+
+    it "still accepts the reading-state PUT" do
+      put "/api/v1/books/#{book.public_id}/reading_state",
+        params: "final-bundle",
+        headers: headers.merge("X-Sdr-Mtime" => "1752150000")
+
+      expect(response).to have_http_status(:ok)
+      expect(File.binread(book.reading_states.sole.absolute_path)).to eq("final-bundle")
+    end
+
+    it "404s the reading-state GET" do
+      put "/api/v1/books/#{book.public_id}/reading_state",
+        params: "final-bundle",
+        headers: headers.merge("X-Sdr-Mtime" => "1752150000")
+
+      get "/api/v1/books/#{book.public_id}/reading_state", headers: headers
+
+      expect(response).to have_http_status(:not_found)
+      expect(response.parsed_body["error"]).to eq("book not found")
+    end
+
+    it "404s the file download" do
+      get "/api/v1/books/#{book.public_id}/file", headers: headers
+
+      expect(response).to have_http_status(:not_found)
+    end
+
+    it "404s the thumbnail" do
+      get "/api/v1/books/#{book.public_id}/thumbnail", headers: headers
+
+      expect(response).to have_http_status(:not_found)
+    end
+
+    it "404s the PUT once the delivery is removed" do
+      delivery.mark_removed!
+
+      put "/api/v1/books/#{book.public_id}/reading_state",
+        params: "x", headers: headers.merge("X-Sdr-Mtime" => "1")
+
+      expect(response).to have_http_status(:not_found)
+    end
+
+    it "404s the PUT for a book another device is evicting" do
+      theirs = create(:book)
+      create(:delivery, :delivered, book: theirs, device: other_device).request_eviction!("finished")
+
+      put "/api/v1/books/#{theirs.public_id}/reading_state",
+        params: "x", headers: headers.merge("X-Sdr-Mtime" => "1")
+
+      expect(response).to have_http_status(:not_found)
+      expect(theirs.reading_states).to be_empty
+    end
+  end
+
   describe "GET /api/v1/books/:public_id/reading_state" do
     it "404s when no state exists" do
       get "/api/v1/books/#{book.public_id}/reading_state", headers: headers

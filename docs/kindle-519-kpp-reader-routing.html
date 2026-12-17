@@ -233,27 +233,50 @@ fixes hold at once — verified on <em>Io, la giraffa</em>.</div>
 <code>/opt/amazon/ebook/lib/Reader-utils.jar</code> bytecode directly: the
 obfuscated method (named e.g. <code>aKM</code> on this build) that reads weblab
 <code>KINDLE_FEATURE_1308000</code> had its final <code>iload_0</code> flipped to
-<code>iconst_1</code> — one byte, unconditionally returns <code>true</code>. Tooling
-in <code>tools/kpp-reader-patch/</code>: <code>patch_reader_utils.py</code>
-(locates the method by its string-constant reference, not by name, since names
-are obfuscated and may differ per build), <code>kpp-apply.sh</code>,
-<code>kpp-autoheal.conf</code> (a dead-man switch meant to auto-revert on the next
-unconfirmed boot), <code>kpp-recover.sh</code>.</p>
+<code>iconst_1</code> — one byte, unconditionally returns <code>true</code>. The
+tooling used at the time lived in <code>tools/kpp-reader-patch/</code>: a
+bytecode patcher (<code>patch_reader_utils.py</code>, which located the method by
+its string-constant reference, not by name, since names are obfuscated and may
+differ per build), an apply script (<code>kpp-apply.sh</code>), an upstart
+dead-man switch meant to auto-revert on the next unconfirmed boot
+(<code>kpp-autoheal.conf</code>), and a standalone restore script
+(<code>kpp-recover.sh</code>).</p>
+<div class="trap" id="tooling-removed"><strong>That tooling was removed from the
+repository on 2026-12-17</strong> (git history keeps it). It writes the rootfs
+(<code>/opt/amazon/ebook/lib/Reader-utils.jar</code>, <code>/etc/upstart</code>)
+and it caused this lockout. It must never be recreated on, or copied to, a
+device. The description here is kept as incident history only — it is not a
+procedure.</div>
 <div class="trap"><strong>The auto-heal job was hooked too late in boot and never
 fired.</strong> It ran on <code>start on starting lab126_gui</code>. The patched
 jar crashed the Java framework before upstart reached that stage, so the
 auto-heal job never ran — no revert, no WiFi, no reverse SSH tunnel, no remote
 access at all. Multiple power-cycles did not help (the same early crash repeats
-every boot). Recovery required a physical USB connection to run the equivalent
-of <code>kpp-recover.sh</code> from a shell independent of the crashed framework.
-The corrected <code>kpp-autoheal.conf</code> hooks <code>start on startup</code>
-instead — the earliest upstart event — but that fix is <strong>unverified on real
+every boot). Recovery required a physical USB connection to restore the stock
+jar from its backup, from a shell independent of the crashed framework. A
+corrected job hooking <code>start on startup</code> — the earliest upstart
+event — was written afterwards, but that fix was <strong>never verified on real
 hardware</strong>; the device that broke couldn't be used to test it.</div>
+<div class="note"><strong>What the removed tooling's notes recorded about the
+recovery path.</strong> The remote workflow (WiFi + reverse SSH tunnel) depends
+on the framework reaching <code>lab126_gui</code>; once it does not, the only way
+in is a shell that is independent of the GUI. The device's
+<code>/etc/hosts</code> carried <code>192.168.15.200 usbnet-host-gw</code>,
+implying a USB-networking extension in <code>192.168.15.0/24</code>, but the
+device-side address was never confirmed live. The lesson for any device: confirm
+a framework-independent root shell <em>before</em> the first rootfs write, and
+treat a boot-time safety net as worthless unless it hooks a stage that still
+runs when the thing it guards against has failed.</div>
 <div class="note">Takeaway: patching this jar is a materially different risk
 tier than anything else in this repo — a rootfs firmware edit with no
 in-band recovery if the framework fails to boot. The recommended path remains
-waiting for Amazon's rollout (gate 1 is already pinned and safe); see
-<code>tools/kpp-reader-patch/README.md</code> before attempting gate 2 again.</div>
+waiting for Amazon's rollout. Do not attempt to force gate 2 again: the tooling
+is gone from the repo on purpose (see above). Everything in this note was
+observed on one device, a Paperwhite 11 on firmware 5.19.2; none of it — markers,
+weblab ids, obfuscated method names, boot ordering — is known to hold on any
+other model or firmware. From kindled 0.2.5 the gate-1 pinning described in
+<a href="#folio">Folio integration</a> is off by default and needs an explicit
+device-side opt-in (<code>HARDENING=1</code>); see the operations runbook.</div>
 
 </body>
 </html>

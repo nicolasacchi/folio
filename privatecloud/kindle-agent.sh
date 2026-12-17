@@ -1,4 +1,8 @@
 #!/bin/sh
+# SUPERSEDED PROTOTYPE - kept for reference only. The supported Kindle-side
+# agent is the kindled daemon (../kindled). Do not install this script
+# alongside kindled: both use /mnt/us/privatecloud/config, with different
+# keys (AUTH_TOKEN here, API_TOKEN in kindled).
 set -eu
 
 PRIVATECLOUD_DIR=${PRIVATECLOUD_DIR:-/mnt/us/privatecloud}
@@ -150,6 +154,12 @@ case "$cmd" in
         if [ -z "$url" ]; then
             usage
             exit 2
+        fi
+        # kindled reads the same file; overwriting it would drop its API_TOKEN.
+        if [ -e "$CONFIG_FILE" ]; then
+            echo "Refusing to overwrite existing $CONFIG_FILE (kindled may be using it)." >&2
+            echo "Move it away by hand first if you really want to re-init this prototype." >&2
+            exit 1
         fi
         mkdir -p "$PRIVATECLOUD_DIR"
         printf "SERVER_URL=%s\n" "$url" > "$CONFIG_FILE"

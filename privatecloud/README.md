@@ -1,5 +1,13 @@
 # Kindle Private Cloud Prototype
 
+> **Superseded by `kindled/` — do not install this alongside it.** This
+> directory is the first prototype, kept for reference only. The shell agent
+> and kindled share `/mnt/us/privatecloud/config`, but use different keys
+> (`AUTH_TOKEN` here, `API_TOKEN` in kindled), and the two KUAL extensions
+> drive different agents. On a device that runs kindled, do not copy
+> `kindle-agent.sh` or the `kual/` extension over. Everything below was only
+> ever run on a Paperwhite 11 on firmware 5.19.2.
+
 This is the first safe implementation path: use a self-hosted server for files
 and a small Kindle-side agent to download books into the normal local documents
 folder. The stock scanner/catalog services then make the books appear in the
@@ -68,6 +76,10 @@ and sizes; SHA-256 hashing only happens on an actual change or at startup.
 Restart the server if you ever need to force a full rebuild.
 
 ## Kindle Agent
+
+(Historical — see the note at the top; use `kindled` instead.) `init` refuses
+to run when `/mnt/us/privatecloud/config` already exists, so it can no longer
+truncate a config that kindled is using.
 
 Copy `kindle-agent.sh` to the Kindle, initialize it with the server URL (and
 the same bearer token configured on the server), then sync/list/download:
@@ -165,20 +177,15 @@ Library row and intercepting its tap action cleanly.
 
 ## Catalog Row Warning
 
-`catalog_import.py` and `deploy-catalog-test.sh` are experiment tools. A
-remote-only private row appears in the stock Library, but tapping it currently
-triggers Kindle's fatal application dialog because KPP reports
-`KSDKLibraryDownloadState: No download entry found`.
+A remote-only private row injected into `cc.db` appears in the stock Library,
+but tapping it triggers Kindle's fatal application dialog because KPP reports
+`KSDKLibraryDownloadState: No download entry found`. A follow-up experiment
+that also added a matching `ksdk.asset.db` node failed the same way. Raw
+private archived rows are not a usable UX.
 
-The follow-up `deploy-ksdk-catalog-test.sh` experiment also added a matching
-`ksdk.asset.db` node. Tapping still triggered the fatal dialog. Do not use raw
-private archived rows as the final UX. Use them only to study search/visibility,
-then restore the backup with:
-
-```sh
-sh privatecloud/restore-catalog-test.sh /mnt/us/selfhost-catalog-backups/<stamp>
-```
-
-Both raw-row deploy scripts require `CONFIRM_REMOTE_ROW_TEST=1` to run. If the
-server has token auth enabled, they also need the `PRIVATECLOUD_TOKEN`
-environment variable set to the same token.
+The tooling for those experiments (a `cc.db` row builder, a `ksdk.asset.db`
+row builder, two deploy scripts and two restore scripts) was removed from the
+repository on 2026-12-17; git history keeps it. It writes the Kindle's live
+system databases under `/var/local`, and must never be recreated on, or run
+against, a device. See `observer/README.md` and
+`docs/kindle-private-cloud-report.html` for the findings.

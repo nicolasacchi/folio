@@ -48,10 +48,11 @@ through `.sdr` sidecar bundles on the private server, not WhisperSync.
 - **`observer/` — research tooling.** Read-only SSH capture scripts and
   the findings that shaped the design (see its README).
 - **`privatecloud/` — first prototypes** (Python manifest server, shell
-  agent, catalog-row experiments). Superseded by `server/` + `kindled/`,
-  kept for reference; the raw remote-row injection path remains
-  intentionally unsupported (tapping such rows crashes KPP — see the
-  research notes).
+  agent). Superseded by `server/` + `kindled/`, kept for reference; do not
+  install it on a device alongside kindled. The raw remote-row injection
+  experiments were removed from the repo (they write the Kindle's live
+  system databases, and tapping such rows crashes KPP — see the research
+  notes).
 
 ## Prerequisites
 
@@ -65,6 +66,12 @@ through `.sdr` sidecar bundles on the private server, not WhisperSync.
 See `server/README.md` and `kindled/README.md` for component-specific
 setup.
 
+Everything device-side in this repository was only ever verified on one
+device: a Paperwhite 11 on firmware 5.19.2. On any other model or
+firmware, follow the pre-flight checklist and staged install in
+`docs/kindled-operations-runbook.html` before running the quick start
+below.
+
 ## Quick start
 
 ```sh
@@ -77,9 +84,10 @@ bin/rails server
 # Kindle daemon
 cd kindled
 ./build-kindle.sh
-scp target/armv7-unknown-linux-musleabihf/release/kindled root@KINDLE:/mnt/us/privatecloud/
-ssh root@KINDLE /mnt/us/privatecloud/kindled init http://SERVER_IP:3000 DEVICE_TOKEN
-ssh root@KINDLE /mnt/us/privatecloud/kindled sync
+# First install on a device: follow docs/kindled-operations-runbook.html
+# (pre-flight, staged install, rollback) instead of copying blindly.
+scp target/armv7-unknown-linux-musleabihf/release/kindled root@KINDLE:/mnt/us/privatecloud/kindled.new
+ssh root@KINDLE /mnt/us/privatecloud/kindled.new help   # proves the binary runs; touches nothing
 ```
 
 Pass `-b 0.0.0.0` to `bin/rails server` only on a trusted LAN so other
@@ -106,9 +114,11 @@ manually redacted first.
 ## Security
 
 The trust model is a private network, not the public internet. The
-kindled↔server device API and the legacy `privatecloud/` prototype speak
-plain HTTP with bearer tokens, so deploy them only on a trusted LAN or
-over WireGuard/Tailscale — never exposed to the internet. The web UI
+kindled↔server device API authenticates with a bearer token; kindled
+supports HTTPS and it is the preferred transport (the legacy
+`privatecloud/` prototype is plain HTTP only). Either way, deploy them
+only on a trusted LAN or over WireGuard/Tailscale — never exposed to the
+internet. The web UI
 itself should be served over HTTPS (Rails `force_ssl` is on in
 production; put a TLS-terminating reverse proxy in front of it). Note
 that `privatecloud/` is a set of legacy prototypes kept for reference,

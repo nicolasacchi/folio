@@ -89,8 +89,17 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # kindled/rust-toolchain.toml pins the exact compiler (plus clippy
+      # and the armv7 target); install that rather than whatever "stable"
+      # is today.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
       - name: Build
-        run: cargo build
+        run: cargo build --locked
+
+      - name: "Lint: clippy"
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test
+        run: cargo test --locked

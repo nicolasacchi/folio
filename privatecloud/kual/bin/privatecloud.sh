@@ -1,4 +1,7 @@
 #!/bin/sh
+# SUPERSEDED PROTOTYPE - kept for reference only. The supported KUAL
+# extension is kindled/kual (which drives the kindled daemon). Do not install
+# this extension alongside it.
 set -eu
 
 PRIVATECLOUD_DIR=${PRIVATECLOUD_DIR:-/mnt/us/privatecloud}

@@ -38,6 +38,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 /// (free, total) in bytes for the filesystem holding `path`.
+// The `as u64` casts are no-ops on a 64-bit host but required on the
+// 32-bit armv7 device, where these libc fields are narrower.
+#[allow(clippy::unnecessary_cast)]
 fn statvfs(path: &Path) -> Option<(u64, u64)> {
     let c_path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };

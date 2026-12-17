@@ -2,6 +2,16 @@
 
 Small read-only helpers for mapping a jailbroken Kindle over SSH.
 
+Every capture, device note and conclusion in this file comes from one device:
+a Paperwhite 11 on firmware 5.19.2. Nothing here has been checked on any other
+model or firmware; treat it as a starting hypothesis there, not as fact.
+
+The remote-row tap tests described below were run with catalog-injection
+tooling that lived in `privatecloud/`. That tooling was removed from the
+repository on 2026-12-17 because it writes the Kindle's live system databases
+(`cc.db`, `ksdk.asset.db`); it must never be recreated on a device. The
+findings are kept as history.
+
 The default target is the KOReader Dropbear server on `root@kindle`
 (set a `kindle` host alias in `~/.ssh/config`, or override it directly):
 

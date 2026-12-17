@@ -95,12 +95,21 @@
     <p class="muted small">Allows the web reader to update this Kindle's reading position.</p>
   <% end %>
   <p class="muted small">
+    <em>Pin the modern reader</em> and <em>Freeze Amazon experiments</em> only take effect
+    when the device itself has <code>HARDENING=1</code> in its kindled config
+    (kindled 0.2.5 or newer); otherwise the daemon ignores them. They write outside the
+    userstore (<code>/var/local</code>, iptables) and were only exercised on a
+    Paperwhite 11 with firmware 5.19.2 — leave them off on any other model or firmware.
+  </p>
+  <p class="muted small">
     <% if @device.reader_mode.present? %>
       Reader on device: <b><%= @device.reader_mode_label %></b>.
       <% case @device.reader_mode when "kpp" %>
         <span class="stamp stamp--ready">buttons active</span>
       <% when "kpp_pending" %>
         <span class="stamp stamp--pending">pinned · awaiting Amazon</span>
+      <% when "unknown" %>
+        <span class="stamp">not managed</span>
       <% else %>
         <span class="stamp">legacy</span>
       <% end %>

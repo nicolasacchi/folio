@@ -34,6 +34,8 @@ RSpec.describe "API v1 device status", type: :request do
   end
 
   it "records the reader/experiment state the daemon reconciled" do
+    device.update!(modern_reader_pinned: true, freeze_experiments: true)
+
     post "/api/v1/device/status", headers: headers, params: {
       free_bytes: 4_000_000_000, total_bytes: 6_000_000_000,
       reader_mode: "kpp", experiments_frozen: true

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -68,12 +68,7 @@ pub fn unpack(bundle: &[u8], dir: &Path) -> io::Result<Option<PathBuf>> {
 
     let parent = dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let scratch = parent.join(format!(
-        ".{}.unpack-{}-{}",
-        dir.file_name().and_then(|n| n.to_str()).unwrap_or("sdr"),
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
-    ));
+    let scratch = scratch_path(dir);
     // A stale scratch dir from a previous killed attempt would collide.
     let _ = fs::remove_dir_all(&scratch);
     fs::create_dir_all(&scratch)?;
@@ -92,7 +87,7 @@ pub fn unpack(bundle: &[u8], dir: &Path) -> io::Result<Option<PathBuf>> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let backup = dir.with_extension(format!("sdr.bak-{stamp}"));
+        let backup = dir.with_extension(format!("sdr{BACKUP_INFIX}{stamp}"));
         if let Err(error) = fs::rename(dir, &backup) {
             let _ = fs::remove_dir_all(&scratch);
             return Err(error);
@@ -112,6 +107,147 @@ pub fn unpack(bundle: &[u8], dir: &Path) -> io::Result<Option<PathBuf>> {
     }
 
     Ok(backup)
+}
+
+/// Infix of the backup directories [`unpack`] leaves beside a sidecar:
+/// `<stem>.sdr` -> `<stem>.sdr.bak-<unix-secs>`.
+const BACKUP_INFIX: &str = ".bak-";
+/// Infix of [`unpack`]'s scratch directories:
+/// `.<stem>.sdr.unpack-<pid>-<nanos>`.
+const SCRATCH_INFIX: &str = ".unpack-";
+
+fn is_ascii_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A real directory (never a symlink, never a file) — the only kind of
+/// entry the cleanup below is allowed to remove.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// Every `<sidecar-name>.bak-<digits>` directory sitting beside `sdr_dir`,
+/// with its timestamp. Anchored on the exact name [`unpack`] generates for
+/// THIS sidecar: the sidecar itself, another book's sidecar or backups, and
+/// anything whose suffix isn't purely digits can never match.
+fn backups_of(sdr_dir: &Path) -> Vec<(u64, PathBuf)> {
+    let mut found = Vec::new();
+    let Some(name) = sdr_dir.file_name().and_then(|n| n.to_str()) else {
+        return found;
+    };
+    if !name.ends_with(".sdr") || name.len() <= ".sdr".len() {
+        return found;
+    }
+    let Some(parent) = sdr_dir.parent() else {
+        return found;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(stamp) = file_name
+            .to_str()
+            .and_then(|n| n.strip_prefix(name))
+            .and_then(|rest| rest.strip_prefix(BACKUP_INFIX))
+            .filter(|stamp| is_ascii_digits(stamp))
+            .and_then(|stamp| stamp.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let path = entry.path();
+        if is_real_dir(&path) {
+            found.push((stamp, path));
+        }
+    }
+    found
+}
+
+/// Deletes every backup of `sdr_dir` except `keep` (the one a restore just
+/// made), so repeated restores don't pile up copies on the userstore.
+/// Keyed on the path, not the timestamp in the name: a Kindle clock that
+/// jumped backwards must not get the fresh backup deleted in favour of an
+/// older one. Returns how many were removed.
+pub fn prune_backups(sdr_dir: &Path, keep: &Path) -> usize {
+    let mut backups = backups_of(sdr_dir);
+    backups.retain(|(_, path)| path != keep);
+    remove_all(backups)
+}
+
+/// Deletes every backup of `sdr_dir` — for when the book itself is evicted.
+pub fn remove_backups(sdr_dir: &Path) -> usize {
+    remove_all(backups_of(sdr_dir))
+}
+
+fn remove_all(backups: Vec<(u64, PathBuf)>) -> usize {
+    backups
+        .into_iter()
+        .filter(|(_, path)| fs::remove_dir_all(path).is_ok())
+        .count()
+}
+
+/// `.<stem>.sdr.unpack-<pid>-<nanos>` — exactly what [`unpack`] names its
+/// scratch directory, nothing looser.
+fn is_scratch_name(name: &str) -> bool {
+    let Some((head, tail)) = name.rsplit_once(SCRATCH_INFIX) else {
+        return false;
+    };
+    let Some((pid, nanos)) = tail.split_once('-') else {
+        return false;
+    };
+    head.starts_with('.')
+        && head.ends_with(".sdr")
+        && head.len() > ".sdr".len()
+        && is_ascii_digits(pid)
+        && is_ascii_digits(nanos)
+}
+
+/// Removes [`unpack`] scratch directories directly inside `dir` that a
+/// killed process left behind. Only ones untouched for `max_age`, so a
+/// restore in progress is never swept away. Returns how many were removed.
+pub fn sweep_stale_scratch(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if !file_name.to_str().is_some_and(is_scratch_name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        // A clock that reads earlier than the mtime (elapsed error) counts
+        // as "fresh": leave it.
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > max_age);
+        if stale && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Where [`unpack`] stages a restore for `dir`: a hidden sibling named
+/// `.<sidecar-name>.unpack-<pid>-<nanos>`. [`sweep_stale_scratch`] matches
+/// exactly this shape.
+fn scratch_path(dir: &Path) -> PathBuf {
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(
+        ".{}{SCRATCH_INFIX}{}-{}",
+        dir.file_name().and_then(|n| n.to_str()).unwrap_or("sdr"),
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
+    ))
 }
 
 fn unpack_into(bundle: &[u8], scratch: &Path) -> io::Result<()> {
@@ -289,5 +425,228 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1); // just Book.sdr
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn dir_with_file(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("data"), b"x").unwrap();
+    }
+
+    fn age_dir(path: &Path, age: Duration) {
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn backup_names_match_what_unpack_generates() {
+        // Guards the anchoring: if unpack's naming ever changes, this fails
+        // instead of the cleanup silently matching nothing (or worse).
+        let root = temp_dir("backup-name");
+        let sdr = root.join("My.Book v2.sdr");
+        dir_with_file(&sdr);
+        let bundle = pack(&sdr).unwrap();
+        let backup = unpack(&bundle, &sdr).unwrap().expect("backup created");
+
+        let found = backups_of(&sdr);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, backup);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_backups_keeps_the_named_backup_even_if_its_timestamp_is_older() {
+        let root = temp_dir("prune-clock");
+        let sdr = root.join("Book.sdr");
+        for name in ["Book.sdr", "Book.sdr.bak-900", "Book.sdr.bak-100"] {
+            dir_with_file(&root.join(name));
+        }
+
+        // The clock jumped backwards: the backup just made is bak-100.
+        assert_eq!(prune_backups(&sdr, &root.join("Book.sdr.bak-100")), 1);
+        assert_eq!(names_in(&root), vec!["Book.sdr", "Book.sdr.bak-100"]);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_backups_keeps_only_the_newest_and_nothing_else_is_touched() {
+        let root = temp_dir("prune");
+        let sdr = root.join("Book.sdr");
+        for name in [
+            "Book.sdr",               // the live sidecar
+            "Book.sdr.bak-100",       // old backup -> removed
+            "Book.sdr.bak-300",       // newest backup -> kept
+            "Book.sdr.bak-200",       // old backup -> removed
+            "Book.sdr.bak-",          // no timestamp
+            "Book.sdr.bak-12x",       // not purely digits
+            "Book.sdr.bak-100.keep",  // trailing junk
+            "Book.sdr.backup",        // different suffix
+            "Book 2.sdr",             // another book's sidecar
+            "Book 2.sdr.bak-50",      // another book's backup
+            "Other.sdr.bak-1",        // another book's backup
+            "xBook.sdr.bak-1",        // only a suffix match on our name
+        ] {
+            dir_with_file(&root.join(name));
+        }
+        fs::write(root.join("Book.azw3"), b"book").unwrap();
+        // A plain FILE that happens to carry a backup name is not ours.
+        fs::write(root.join("Book.sdr.bak-999"), b"user file").unwrap();
+
+        assert_eq!(prune_backups(&sdr, &root.join("Book.sdr.bak-300")), 2);
+        assert_eq!(
+            names_in(&root),
+            vec![
+                "Book 2.sdr",
+                "Book 2.sdr.bak-50",
+                "Book.azw3",
+                "Book.sdr",
+                "Book.sdr.backup",
+                "Book.sdr.bak-",
+                "Book.sdr.bak-100.keep",
+                "Book.sdr.bak-12x",
+                "Book.sdr.bak-300",
+                "Book.sdr.bak-999",
+                "Other.sdr.bak-1",
+                "xBook.sdr.bak-1",
+            ]
+        );
+        // Idempotent: a second pass has nothing left to do.
+        assert_eq!(prune_backups(&sdr, &root.join("Book.sdr.bak-300")), 0);
+        assert!(sdr.join("data").exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_backups_takes_all_of_this_books_backups_only() {
+        let root = temp_dir("remove-backups");
+        let sdr = root.join("Book.sdr");
+        for name in ["Book.sdr", "Book.sdr.bak-1", "Book.sdr.bak-2", "Book 2.sdr", "Book 2.sdr.bak-9"] {
+            dir_with_file(&root.join(name));
+        }
+
+        assert_eq!(remove_backups(&sdr), 2);
+        assert_eq!(names_in(&root), vec!["Book 2.sdr", "Book 2.sdr.bak-9", "Book.sdr"]);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_cleanup_never_follows_a_symlink() {
+        let root = temp_dir("backup-symlink");
+        let sdr = root.join("Book.sdr");
+        dir_with_file(&sdr);
+        let precious = root.join("precious");
+        dir_with_file(&precious);
+        std::os::unix::fs::symlink(&precious, root.join("Book.sdr.bak-5")).unwrap();
+
+        assert_eq!(remove_backups(&sdr), 0);
+        assert!(precious.join("data").exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn backup_cleanup_ignores_paths_that_are_not_a_sidecar() {
+        let root = temp_dir("backup-not-sdr");
+        dir_with_file(&root.join("Book.azw3.bak-1"));
+        dir_with_file(&root.join(".sdr.bak-1"));
+        assert_eq!(remove_backups(&root.join("Book.azw3")), 0);
+        assert_eq!(remove_backups(&root.join(".sdr")), 0);
+        assert_eq!(remove_backups(Path::new("/")), 0);
+        assert_eq!(names_in(&root), vec![".sdr.bak-1", "Book.azw3.bak-1"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scratch_name_pattern_is_exact() {
+        assert!(is_scratch_name(".Book.sdr.unpack-123-456789"));
+        assert!(is_scratch_name(".My.Book v2.sdr.unpack-1-2"));
+
+        assert!(!is_scratch_name("Book.sdr"));
+        assert!(!is_scratch_name(".Book.sdr"));
+        assert!(!is_scratch_name("Book.sdr.unpack-123-456")); // not hidden
+        assert!(!is_scratch_name(".Book.sdr.unpack-123")); // one number only
+        assert!(!is_scratch_name(".Book.sdr.unpack-abc-456"));
+        assert!(!is_scratch_name(".Book.sdr.unpack-123-456.txt"));
+        assert!(!is_scratch_name(".Book.unpack-123-456")); // not a sidecar
+        assert!(!is_scratch_name(".sdr.unpack-123-456")); // empty stem
+        assert!(!is_scratch_name(".Book.sdr.bak-123"));
+        assert!(!is_scratch_name(".unpack-1-2"));
+        assert!(!is_scratch_name(""));
+    }
+
+    #[test]
+    fn sweep_removes_only_old_scratch_dirs() {
+        let root = temp_dir("sweep");
+        let hour = Duration::from_secs(3600);
+        let old = hour * 2;
+
+        let stale = root.join(".Book.sdr.unpack-11-22");
+        let fresh = root.join(".Book.sdr.unpack-33-44");
+        dir_with_file(&stale);
+        dir_with_file(&fresh);
+        age_dir(&stale, old);
+
+        // Old, but none of these is a scratch dir of ours.
+        for name in ["Book.sdr", "Book.sdr.bak-1", ".hidden", ".Book.unpack-1-2", "Book.sdr.unpack-1-2"] {
+            let path = root.join(name);
+            dir_with_file(&path);
+            age_dir(&path, old);
+        }
+        fs::write(root.join("Book.azw3"), b"book").unwrap();
+        // A plain file with a scratch name is left alone too.
+        let file = root.join(".File.sdr.unpack-5-6");
+        fs::write(&file, b"x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(SystemTime::now() - old)
+            .unwrap();
+
+        assert_eq!(sweep_stale_scratch(&root, hour), 1);
+        assert_eq!(
+            names_in(&root),
+            vec![
+                ".Book.sdr.unpack-33-44",
+                ".Book.unpack-1-2",
+                ".File.sdr.unpack-5-6",
+                ".hidden",
+                "Book.azw3",
+                "Book.sdr",
+                "Book.sdr.bak-1",
+                "Book.sdr.unpack-1-2",
+            ]
+        );
+        assert!(root.join("Book.sdr").join("data").exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sweep_is_quiet_on_a_missing_dir() {
+        assert_eq!(sweep_stale_scratch(Path::new("/nonexistent-kindled-docs"), Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn scratch_names_match_what_unpack_generates() {
+        let scratch = scratch_path(Path::new("/docs/My.Book v2.sdr"));
+        assert_eq!(scratch.parent(), Some(Path::new("/docs")));
+        let name = scratch.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(is_scratch_name(&name));
     }
 }

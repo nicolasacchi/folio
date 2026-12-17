@@ -100,6 +100,9 @@ class Device < ApplicationRecord
   # we're only waiting on Amazon's format-migration weblab (out of our hands).
   def reader_settings_applied?
     return false if reader_settings_applied_at.nil?
+    # kindled with hardening off on the device reports "unknown" and manages
+    # nothing; with nothing requested either, there is nothing pending.
+    return true if reader_mode == "unknown" && !modern_reader_pinned && !freeze_experiments
 
     reader_applied =
       if modern_reader_pinned
@@ -116,6 +119,7 @@ class Device < ApplicationRecord
     when "kpp"         then "modern reader active"
     when "kpp_pending" then "modern reader pinned — waiting on Amazon's format-migration rollout"
     when "legacy"      then "legacy reader (no back/home buttons)"
+    when "unknown"     then "not managed — hardening is off on the device"
     else "not yet reported"
     end
   end

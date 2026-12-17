@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_08_21_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_17_120000) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -153,14 +153,14 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_21_120000) do
     t.boolean "experiments_frozen"
     t.string "firmware_version"
     t.bigint "free_bytes"
-    t.boolean "freeze_experiments", default: true, null: false
+    t.boolean "freeze_experiments", default: false, null: false
     t.string "kind", default: "kindle", null: false
     t.string "kindled_version"
     t.datetime "last_seen_at"
     t.datetime "last_sync_at"
     t.integer "low_space_threshold_mb", default: 500, null: false
     t.integer "main_user_id"
-    t.boolean "modern_reader_pinned", default: true, null: false
+    t.boolean "modern_reader_pinned", default: false, null: false
     t.string "name", null: false
     t.string "reader_mode"
     t.datetime "reader_settings_applied_at"

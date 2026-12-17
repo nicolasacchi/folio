@@ -1,4 +1,6 @@
-//! HTTP client for the Folio server's device API (plain HTTP on the LAN).
+//! HTTP client for the Folio server's device API. `SERVER_URL` may be
+//! `https://` (preferred — TLS via rustls with bundled webpki roots) or
+//! plain `http://` for a trusted LAN segment.
 
 use std::fmt;
 use std::fs;
@@ -41,6 +43,14 @@ impl fmt::Display for ApiError {
     }
 }
 
+impl ApiError {
+    /// The server answered 404 for this request — as opposed to a transport
+    /// failure or any other status.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, ApiError::Status(404, _))
+    }
+}
+
 impl From<std::io::Error> for ApiError {
     fn from(error: std::io::Error) -> Self {
         ApiError::Io(error)
@@ -61,14 +71,18 @@ pub struct Manifest {
     pub status_url: Option<String>,
     #[serde(default)]
     pub clippings_url: Option<String>,
-    /// Reader/experiment policy the daemon enforces on-device. Absent on
-    /// older servers → both false (leave the device alone).
+    /// Reader/experiment policy for hardening.rs. `None` (absent on older
+    /// servers) means "do nothing at all". That is NOT the same as
+    /// `Some` with both flags false, which asks the daemon to actively
+    /// revert (remove the marker, clear immutability, drop the iptables
+    /// rule). Either way nothing happens unless the device itself opted in
+    /// with `HARDENING=1` (see config.rs).
     #[serde(default)]
-    pub device_settings: DeviceSettings,
+    pub device_settings: Option<DeviceSettings>,
 }
 
 /// Per-device reader/experiment policy (see hardening.rs).
-#[derive(Debug, Deserialize, Default, Clone, Copy)]
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceSettings {
     #[serde(default)]
     pub modern_reader: bool,
@@ -175,6 +189,11 @@ impl<'a> Client<'a> {
     /// — there is no in-memory hasher state carried over from whatever
     /// process wrote the existing prefix, so a resumed hash can't be assumed
     /// correct.
+    ///
+    /// A `.part` that is already complete and verifies (the previous pass
+    /// downloaded it but stopped before placing it) is reused as-is, with no
+    /// request at all. The data is fsynced before returning, so the rename
+    /// the caller does next can't outlive the bytes on a power cut.
     pub fn download_book_part(
         &self,
         item: &ManifestItem,
@@ -184,6 +203,11 @@ impl<'a> Client<'a> {
             fs::create_dir_all(parent)?;
         }
         let part = destination.with_extension("part");
+
+        let complete = fs::metadata(&part).is_ok_and(|m| m.len() == item.size);
+        if complete && hash_file(&part)? == item.sha256 {
+            return Ok(part);
+        }
 
         let resume_from = fs::metadata(&part).ok().map(|m| m.len()).filter(|&len| len > 0);
 
@@ -250,7 +274,8 @@ impl<'a> Client<'a> {
             }
         }
         file.write_all(&buffer)?;
-        file.flush()?;
+        let file = file.into_inner().map_err(|e| ApiError::Io(e.into_error()))?;
+        file.sync_all()?;
         drop(file);
 
         // Always rehash the full file from disk (see doc comment above).
@@ -358,10 +383,26 @@ impl<'a> Client<'a> {
                 .with_body(bundle.clone())
                 .send()
                 .map_err(|e| ApiError::Http(e.to_string()))?;
+            // Only the Folio API's own 404 (a JSON error body) may be read
+            // as "the server no longer knows this book". A bare 404 from a
+            // reverse proxy mid-redeploy must stay an ordinary, retryable
+            // failure: callers discard the sidecar on a real not-found.
+            if response.status_code == 404 && !is_api_error_body(response.as_bytes()) {
+                return Err(ApiError::Http(format!(
+                    "404 without the Folio API error body from {path} (proxy?)"
+                )));
+            }
             expect_ok(response.status_code, &path)?;
             Ok(())
         })
     }
+}
+
+/// Is `body` the JSON error object the Folio API renders (`{"error": …}`)?
+fn is_api_error_body(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .map(|value| value.get("error").is_some())
+        .unwrap_or(false)
 }
 
 fn expect_ok(status: i32, url: &str) -> Result<(), ApiError> {
@@ -511,6 +552,89 @@ mod tests {
         assert!(manifest.removals.is_empty());
         assert!(manifest.status_url.is_none());
         assert!(item.thumbnail.is_none());
+        // No device_settings key at all -> None ("do nothing"), never a
+        // defaulted all-false policy (which would mean "revert").
+        assert!(manifest.device_settings.is_none());
+    }
+
+    #[test]
+    fn device_settings_present_is_distinct_from_absent() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"items": [], "device_settings": {"modern_reader": false, "freeze_experiments": false}}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.device_settings, Some(DeviceSettings::default()));
+
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"items": [], "device_settings": {"modern_reader": true}}"#,
+        )
+        .unwrap();
+        let settings = manifest.device_settings.unwrap();
+        assert!(settings.modern_reader);
+        assert!(!settings.freeze_experiments);
+
+        let manifest: Manifest =
+            serde_json::from_str(r#"{"items": [], "device_settings": null}"#).unwrap();
+        assert!(manifest.device_settings.is_none());
+    }
+
+    #[test]
+    fn only_a_json_error_object_counts_as_the_apis_own_404() {
+        assert!(is_api_error_body(br#"{"error":"book not found"}"#));
+        assert!(!is_api_error_body(b"404 page not found\n"));
+        assert!(!is_api_error_body(b""));
+        assert!(!is_api_error_body(b"<html>404</html>"));
+        assert!(!is_api_error_body(br#"{"message":"nope"}"#));
+        assert!(!is_api_error_body(br#"["error"]"#));
+    }
+
+    #[test]
+    fn is_not_found_only_matches_a_404_status() {
+        assert!(ApiError::Status(404, "u".into()).is_not_found());
+        assert!(!ApiError::Status(403, "u".into()).is_not_found());
+        assert!(!ApiError::Status(500, "u".into()).is_not_found());
+        assert!(!ApiError::Http("404".into()).is_not_found());
+    }
+
+    #[test]
+    fn a_complete_verified_part_is_reused_without_any_request() {
+        let dir = std::env::temp_dir().join(format!("kindled-api-part-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("T.azw3");
+        let part = destination.with_extension("part");
+        fs::write(&part, b"book-bytes").unwrap();
+
+        let config = Config {
+            // Nothing listens here: any request would fail the call.
+            server_url: "http://127.0.0.1:1".into(),
+            api_token: String::new(),
+            document_dir: dir.clone(),
+            state_file: dir.join("state.json"),
+            poll_interval_secs: 300,
+            fast_poll_secs: 30,
+            auto_download: true,
+            thumbnail_dir: dir.join("thumbs"),
+            clippings_path: dir.join("clippings"),
+            hardening: false,
+        };
+        let item = ManifestItem {
+            id: "a".into(),
+            title: "T".into(),
+            author: None,
+            format: "azw3".into(),
+            filename: "T.azw3".into(),
+            size: 10,
+            sha256: hex(&Sha256::digest(b"book-bytes")),
+            url: "/api/v1/books/a/file".into(),
+            thumbnail: None,
+            reading_state: None,
+        };
+
+        let got = Client::new(&config).download_book_part(&item, &destination).unwrap();
+        assert_eq!(got, part);
+        assert_eq!(fs::read(&part).unwrap(), b"book-bytes");
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

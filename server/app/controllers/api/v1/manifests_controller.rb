@@ -26,15 +26,27 @@ class Api::V1::ManifestsController < Api::V1::BaseController
       # changes the sha and re-triggers a re-fetch next poll.
       variant = deliveries_by_book.fetch(book.id).variant
 
+      # The daemon parses the manifest atomically: one item with a null
+      # required field would block every other book and removal. The
+      # prepared/OCR/text companions' size and sha columns are nullable, so
+      # a half-recorded companion is skipped (and logged) instead.
+      filename = file.delivery_filename(variant: variant)
+      size = file.delivery_size(variant: variant)
+      sha256 = file.delivery_sha256(variant: variant)
+      if filename.blank? || size.nil? || sha256.blank?
+        skipped("item", book, filename: filename, size: size, sha256: sha256)
+        next
+      end
+
       {
         id: book.public_id,
         title: book.title,
         author: book.author,
         series: book.series,
         format: file.delivery_format(variant: variant),
-        filename: file.delivery_filename(variant: variant),
-        size: file.delivery_size(variant: variant),
-        sha256: file.delivery_sha256(variant: variant),
+        filename: filename,
+        size: size,
+        sha256: sha256,
         url: api_v1_book_file_path(public_id: book.public_id, fmt: file.format),
         thumbnail: thumbnail_summary(book, file),
         reading_state: reading_state_summary(book)
@@ -90,16 +102,29 @@ class Api::V1::ManifestsController < Api::V1::BaseController
       file = book.kindle_file
       next unless file
 
+      filename = file.delivery_filename(variant: delivery.variant)
+      if filename.blank?
+        skipped("removal", book, filename: filename)
+        next
+      end
+
       identity = file.cde_identity
       thumbnail = identity[:asin].present? ? Library::Thumbnails.kindle_filename(identity[:asin], identity[:cde_type]) : nil
       {
         id: book.public_id,
         delivery_id: delivery.id,
-        filename: file.delivery_filename(variant: delivery.variant),
+        filename: filename,
         thumbnail_filename: thumbnail,
         reason: delivery.evict_reason,
         ack_url: api_v1_ack_removal_path(delivery)
       }
     end
+  end
+
+  def skipped(kind, book, fields)
+    missing = fields.select { |_, value| value.blank? }.keys.join(", ")
+    Rails.logger.warn(
+      "[manifest] skipping #{kind} for book #{book.public_id} on device #{current_device.id}: missing #{missing}"
+    )
   end
 end

@@ -1,6 +1,14 @@
 //! Device-side reconciliation of the reader/experiment policy the manifest
 //! carries (see docs/kindle-519-kpp-reader-routing.html).
 //!
+//! OPT-IN ONLY. This is the single module that reaches outside the
+//! userstore, and `sync::run` calls it only when the device's own config
+//! says `HARDENING=1` AND the manifest carries a `device_settings` object.
+//! Otherwise nothing here runs — neither the apply nor the revert half.
+//! It has only ever been exercised on a Paperwhite 11 on firmware 5.19.2;
+//! on any other hardware or firmware the paths, the marker semantics and
+//! the iptables `string` match are unverified.
+//!
 //! Two levers, both proven on firmware 5.19.2:
 //!   * modern_reader — the firmware opens a book in the modern KPP reader
 //!     (back/home buttons, page numbers) iff `/var/local/ENABLE_KPPREADER`
@@ -126,10 +134,8 @@ fn format_migration_enabled() -> Option<bool> {
 /// delete it. A marker that already exists is left untouched (touching an
 /// immutable file would fail anyway).
 fn ensure_present_immutable(path: &Path) {
-    if !path.exists() {
-        if std::fs::File::create(path).is_ok() {
-            eprintln!("hardening: created {}", path.display());
-        }
+    if !path.exists() && std::fs::File::create(path).is_ok() {
+        eprintln!("hardening: created {}", path.display());
     }
     set_immutable(path, true);
 }
@@ -209,21 +215,23 @@ fn run_ok(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Test scaffolding shared with sync.rs: points `VARLOCAL_DIR` at a
+/// scratch directory so no test ever touches the host's real /var/local.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod testenv {
+    use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
 
     // VARLOCAL_DIR is process-global; serialise the tests that set it.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    struct Scratch {
-        dir: PathBuf,
+    pub(crate) struct Scratch {
+        pub(crate) dir: PathBuf,
         _guard: MutexGuard<'static, ()>,
     }
 
     impl Scratch {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let dir = std::env::temp_dir().join(format!("kindled-hard-{tag}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -238,6 +246,12 @@ mod tests {
             std::fs::remove_dir_all(&self.dir).ok();
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testenv::{Scratch, ENV_LOCK};
+    use super::*;
 
     #[test]
     fn pins_reader_marker_when_enabled() {

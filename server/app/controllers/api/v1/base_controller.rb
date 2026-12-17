@@ -33,9 +33,15 @@ class Api::V1::BaseController < ActionController::API
   # download never breaks: if the manifest lists it, this finds it; the
   # moment eviction is requested (and the book drops out of `items` into
   # `removals`), it 404s here too.
-  def find_delivered_book!
-    delivery = current_device.deliveries.active.where(evict_requested_at: nil)
-      .joins(:book).find_by(books: { public_id: params[:public_id] })
+  #
+  # include_evicting: widens the scope to this device's evict-requested
+  # (still active) deliveries. Only the reading-state upload passes it: the
+  # daemon pushes a book's final sidecar right before deleting an evicted
+  # book, and a 404 there would stall the removal forever.
+  def find_delivered_book!(include_evicting: false)
+    scope = current_device.deliveries.active
+    scope = scope.where(evict_requested_at: nil) unless include_evicting
+    delivery = scope.joins(:book).find_by(books: { public_id: params[:public_id] })
     return delivery.book if delivery
 
     render json: { error: "book not found" }, status: :not_found
