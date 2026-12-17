@@ -6,7 +6,7 @@ on:
 
 jobs:
   server:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: server
@@ -38,7 +38,7 @@ jobs:
         run: bundle exec rspec
 
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       CI: true
     steps:
@@ -78,7 +78,7 @@ jobs:
           retention-days: 7
 
   kindled:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: kindled

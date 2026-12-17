@@ -125,8 +125,11 @@ mod tests {
 
     #[test]
     fn free_bytes_matches_statvfs() {
+        // Two separate statvfs calls, and other tests write to /tmp in
+        // between: equal up to that churn, not bit for bit.
         let (free, _total) = statvfs(Path::new("/tmp")).expect("statvfs on /tmp");
-        assert_eq!(free_bytes(Path::new("/tmp")), Some(free));
+        let again = free_bytes(Path::new("/tmp")).expect("free_bytes on /tmp");
+        assert!(free.abs_diff(again) < 64 * 1024 * 1024, "{free} vs {again}");
     }
 
     #[test]
