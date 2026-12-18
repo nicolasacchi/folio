@@ -25,6 +25,8 @@ class Delivery < ApplicationRecord
   validates :book_id, uniqueness: { scope: :device_id }
   validates :variant, inclusion: { in: VARIANTS }
 
+  before_create :claim_filename
+
   # Queue and on-device state ignores rows already removed from the device.
   scope :active, -> { where(removed_at: nil) }
   scope :pending, -> { active.where(delivered_at: nil, evict_requested_at: nil) }
@@ -62,7 +64,30 @@ class Delivery < ApplicationRecord
   end
 
   # "Send to Kindle" on a book that was previously removed re-arms the row.
+  # Its name is decided afresh, against what the other active deliveries hold
+  # now — never by taking a plain name another book already sits on. A row
+  # that is only evict-requested is still on the Kindle under its stored
+  # name: re-sending it just cancels the eviction and keeps that name.
   def reactivate!
+    was_removed = removed?
     update!(delivered_at: nil, evict_requested_at: nil, evict_reason: nil, removed_at: nil)
+    return unless was_removed
+
+    claim_filename
+    save! if disambiguated_changed?
+  end
+
+  private
+
+  # Decides whether this delivery gets the " [<first 6 of public_id>]" suffix:
+  # it does when the plain name's stem is already held by another active
+  # delivery of the device. The decision is stored (true or false; NULL while
+  # the book has no Kindle file yet — Device#delivery_filenames then takes it
+  # when a name first exists) and kept until the delivery is removed, so
+  # removing, re-sending or converting some other book later can never rename
+  # a book that is already on the Kindle.
+  def claim_filename
+    name = book&.kindle_file&.delivery_filename(variant: variant)
+    self.disambiguated = name.present? ? device.filename_stem_taken?(name, except: self) : nil
   end
 end

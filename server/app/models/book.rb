@@ -155,8 +155,14 @@ class Book < ApplicationRecord
     conversions.any?(&:failed?) && kindle_file.nil?
   end
 
-  def latest_reading_state
-    reading_states.order(content_mtime: :desc).first
+  # for_device: the Kindle about to be offered the state. The bundle the
+  # web reader writes back (Reader::KindleWriteback) is server-rewritten
+  # sidecar data, so only a device that opted in to reader_writeback is
+  # ever offered it; every other device sees physical-device states only.
+  def latest_reading_state(for_device: nil)
+    scope = reading_states
+    scope = scope.where.not(device_id: Device.web.select(:id)) if for_device && !for_device.reader_writeback?
+    scope.order(content_mtime: :desc).first
   end
 
   # Books someone is in the middle of, freshest activity first. "Finished"

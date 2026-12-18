@@ -14,6 +14,9 @@ class DevicesController < ApplicationController
     @removing = @device.deliveries.evict_requested.includes(:book).order(evict_requested_at: :desc)
     @removed = @device.deliveries.removed.includes(:book).order(removed_at: :desc).limit(10)
     @syncs = @device.device_syncs.recent.limit(15)
+    # Skipped entries carry a public id; show the title when we know it.
+    skipped_ids = @syncs.flat_map { |sync| Array(sync.skipped).filter_map { |entry| entry["id"] if entry.respond_to?(:key?) } }.uniq
+    @skipped_titles = Book.where(public_id: skipped_ids).pluck(:public_id, :title).to_h
     @reading = @device.reading_states.includes(:book).order(content_mtime: :desc).limit(8)
     @planner = Library::EvictionPlanner.new(@device)
     @plan = @planner.plan
@@ -75,7 +78,7 @@ class DevicesController < ApplicationController
 
   def device_settings_params
     permitted = params.expect(device: [ :name, :low_space_threshold_mb, :auto_evict,
-                                        :modern_reader_pinned, :freeze_experiments, :reader_writeback,
+                                        :modern_reader_pinned, :freeze_experiments, :reader_writeback, :paused,
                                         :main_user_id ])
     permitted[:main_user_id] = nil if permitted[:main_user_id].blank?
     permitted

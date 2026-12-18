@@ -4,6 +4,10 @@ RSpec.describe "API v1 manifest", type: :request do
   let!(:device) { create(:device) }
   let(:headers) { { "X-Api-Token" => device.raw_token } }
 
+  # Pending books are only listed once prepared (see manifest_v4_spec); these
+  # examples are about other fields.
+  before { allow_any_instance_of(BookFile).to receive(:needs_preparation?).and_return(false) }
+
   it "rejects requests without a device token" do
     get "/api/v1/manifest"
     expect(response).to have_http_status(:unauthorized)

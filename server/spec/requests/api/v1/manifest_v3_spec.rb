@@ -7,14 +7,18 @@ RSpec.describe "API v1 manifest (v3 fields)", type: :request do
   let!(:azw3) { create(:book_file, :on_disk, book: book, format: "azw3") }
   let!(:delivery) { create(:delivery, book: book, device: device) }
 
+  # Pending books are only listed once prepared (see manifest_v4_spec); these
+  # examples are about other fields.
+  before { allow_any_instance_of(BookFile).to receive(:needs_preparation?).and_return(false) }
+
   def manifest
     get "/api/v1/manifest", headers: headers
     response.parsed_body
   end
 
-  it "announces version 3 with status and clippings urls" do
+  it "announces version 4 with status and clippings urls" do
     body = manifest
-    expect(body["version"]).to eq(3)
+    expect(body["version"]).to eq(4)
     expect(body["status_url"]).to eq("/api/v1/device/status")
     expect(body["clippings_url"]).to eq("/api/v1/clippings")
     expect(body["removals"]).to eq([])

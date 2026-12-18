@@ -12,6 +12,7 @@ RSpec.describe "API v1 removals", type: :request do
     post "/api/v1/removals/#{delivery.id}/ack", headers: headers
 
     expect(response).to have_http_status(:ok)
+    expect(response.parsed_body).to include("ok" => true)
     expect(delivery.reload).to be_removed
   end
 

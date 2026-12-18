@@ -1,0 +1,544 @@
+//! `kindled doctor [--online]`: a pre-flight report that changes nothing.
+//!
+//! Offline by default. Reads only: access(2) checks (no probe file is ever
+//! created), stat/statvfs, /proc/mounts, /proc via uname, PATH lookups
+//! WITHOUT running anything found there. `--online` adds one manifest GET.
+//! Every line ends in OK / WARN / BLOCK; any BLOCK makes the exit status
+//! non-zero.
+
+use std::ffi::CString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::api::{Manifest, MAX_MANIFEST_VERSION, MIN_MANIFEST_VERSION};
+use crate::config::Config;
+use crate::state::State;
+use crate::{device, guard, hardening, lock, sync};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    Warn,
+    Block,
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Level::Ok => "OK",
+            Level::Warn => "WARN",
+            Level::Block => "BLOCK",
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub label: &'static str,
+    pub detail: String,
+    pub level: Level,
+}
+
+impl Check {
+    fn new(label: &'static str, level: Level, detail: impl Into<String>) -> Check {
+        Check { label, detail: detail.into(), level }
+    }
+
+    /// `label  detail  LEVEL` — the level is always last on the line.
+    pub fn line(&self) -> String {
+        format!("{:<16} {}  {}", self.label, self.detail, self.level)
+    }
+}
+
+/// What the machine looks like, injectable so tests need no real device.
+pub struct Env {
+    pub firmware: Option<String>,
+    pub mounts: String,
+    pub machine: String,
+    pub path_dirs: Vec<PathBuf>,
+    /// `st_dev` of `/`.
+    pub root_dev: Option<u64>,
+}
+
+impl Env {
+    pub fn real() -> Env {
+        Env {
+            firmware: device::firmware_version(),
+            mounts: std::fs::read_to_string("/proc/mounts").unwrap_or_default(),
+            machine: machine(),
+            path_dirs: std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect())
+                .unwrap_or_default(),
+            root_dev: guard::device_of(Path::new("/")).ok(),
+        }
+    }
+}
+
+/// `uname -m` through the syscall (no process).
+fn machine() -> String {
+    let mut info: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut info) } != 0 {
+        return String::new();
+    }
+    info.machine
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8 as char)
+        .collect()
+}
+
+/// The result of the optional manifest fetch.
+pub type Online = Result<Manifest, String>;
+
+fn access(path: &Path, mode: libc::c_int) -> bool {
+    CString::new(path.as_os_str().as_encoded_bytes())
+        .map(|c| unsafe { libc::access(c.as_ptr(), mode) == 0 })
+        .unwrap_or(false)
+}
+
+/// First `name` found as an executable file in `dirs` — never run.
+fn find_in_path(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(name)).find(|candidate| {
+        candidate.is_file() && access(candidate, libc::X_OK)
+    })
+}
+
+fn dir_check(label: &'static str, path: &Path, needed: bool) -> Check {
+    let shown = path.display();
+    if path.is_dir() {
+        if access(path, libc::W_OK) {
+            Check::new(label, Level::Ok, format!("{shown} exists, writable"))
+        } else {
+            let level = if needed { Level::Block } else { Level::Warn };
+            Check::new(label, level, format!("{shown} exists but is NOT writable"))
+        }
+    } else {
+        let parent_ok = path.parent().is_some_and(|p| p.is_dir() && access(p, libc::W_OK));
+        if parent_ok {
+            Check::new(label, Level::Warn, format!("{shown} does not exist yet (parent is writable)"))
+        } else {
+            let level = if needed { Level::Block } else { Level::Warn };
+            Check::new(label, level, format!("{shown} does not exist and cannot be created"))
+        }
+    }
+}
+
+pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check> {
+    let mut out = Vec::new();
+
+    out.push(if access(&config.config_path, libc::R_OK) {
+        Check::new("config", Level::Ok, format!("{} readable", config.config_path.display()))
+    } else {
+        Check::new("config", Level::Block, format!("{} NOT readable", config.config_path.display()))
+    });
+    out.push(dir_check("base-dir", &config.base_dir, true));
+    out.push(dir_check("document-dir", &config.document_dir, true));
+    out.push(dir_check("thumbnail-dir", &config.thumbnail_dir, config.thumbnails));
+    out.push(match std::fs::metadata(&config.clippings_path) {
+        Ok(_) if access(&config.clippings_path, libc::R_OK) => Check::new(
+            "clippings",
+            Level::Ok,
+            format!("{} readable", config.clippings_path.display()),
+        ),
+        Ok(_) => Check::new(
+            "clippings",
+            Level::Warn,
+            format!("{} exists but is NOT readable", config.clippings_path.display()),
+        ),
+        Err(_) => Check::new(
+            "clippings",
+            Level::Ok,
+            format!("{} absent (no highlights yet)", config.clippings_path.display()),
+        ),
+    });
+    out.push(if config.state_file.is_file() {
+        Check::new("state-file", Level::Ok, format!("{} present", config.state_file.display()))
+    } else {
+        Check::new(
+            "state-file",
+            Level::Warn,
+            format!("{} absent (a first pass starts blank)", config.state_file.display()),
+        )
+    });
+
+    // Userstore: separate mount?
+    let anchor = guard::nearest_existing(&config.document_dir);
+    let anchor_dev = anchor.as_deref().and_then(|a| guard::device_of(a).ok());
+    let fs_info = anchor
+        .as_deref()
+        .and_then(|a| std::fs::canonicalize(a).ok())
+        .and_then(|a| guard::filesystem_for(&a, &env.mounts));
+    let fs_text = fs_info
+        .map(|(mount, kind)| format!("{mount} type {kind}"))
+        .unwrap_or_else(|| "mount unknown".to_string());
+    out.push(match (anchor_dev, env.root_dev) {
+        (Some(dev), Some(root)) if dev != root => {
+            Check::new("userstore", Level::Ok, format!("separate mount ({fs_text})"))
+        }
+        (Some(_), Some(_)) => Check::new(
+            "userstore",
+            Level::Block,
+            format!("DOCUMENT_DIR is on the root filesystem ({fs_text}); the userstore is not mounted"),
+        ),
+        _ => Check::new("userstore", Level::Block, "cannot determine the device of DOCUMENT_DIR or /"),
+    });
+
+    // Free space.
+    let free = anchor.as_deref().and_then(device::free_bytes);
+    out.push(match free {
+        Some(bytes) if bytes >= config.min_free_bytes() => Check::new(
+            "free-space",
+            Level::Ok,
+            format!("{} MB free (MIN_FREE_MB={})", bytes / (1024 * 1024), config.min_free_mb),
+        ),
+        Some(bytes) => Check::new(
+            "free-space",
+            Level::Warn,
+            format!(
+                "{} MB free, below MIN_FREE_MB={}: downloads would be skipped",
+                bytes / (1024 * 1024),
+                config.min_free_mb
+            ),
+        ),
+        None => Check::new("free-space", Level::Block, "statvfs failed: downloads are refused (fail-closed)"),
+    });
+
+    // Firmware + fingerprint.
+    let recorded = State::read_quiet(&config.state_file).and_then(|state| state.firmware);
+    out.push(match (&env.firmware, &recorded) {
+        (None, None) => Check::new("firmware", Level::Warn, "unreadable and nothing recorded"),
+        (None, Some(was)) => Check::new(
+            "firmware",
+            Level::Block,
+            format!("unreadable; recorded {was:?} - writes are refused"),
+        ),
+        (Some(now), None) => Check::new(
+            "firmware",
+            Level::Ok,
+            format!("{now:?} (will be recorded after the first successful pass)"),
+        ),
+        (Some(now), Some(was)) if now == was => {
+            Check::new("firmware", Level::Ok, format!("{now:?} matches the recorded fingerprint"))
+        }
+        (Some(now), Some(was)) => Check::new(
+            "firmware",
+            Level::Block,
+            format!("{now:?} differs from recorded {was:?}; run `kindled accept-firmware` after checking"),
+        ),
+    });
+    out.push(Check::new(
+        "architecture",
+        if env.machine.is_empty() || !env.machine.starts_with(std::env::consts::ARCH) {
+            Level::Warn
+        } else {
+            Level::Ok
+        },
+        format!("machine {:?}, binary built for {}", env.machine, std::env::consts::ARCH),
+    ));
+
+    // lipc binaries: looked up, never executed.
+    for name in ["lipc-get-prop", "lipc-set-prop"] {
+        let found = find_in_path(name, &env.path_dirs);
+        out.push(match (&found, config.lipc) {
+            (Some(path), true) => Check::new("lipc", Level::Ok, format!("{name} at {}", path.display())),
+            (None, true) => Check::new(
+                "lipc",
+                Level::Warn,
+                format!("{name} not in PATH although LIPC=1 (calls will silently do nothing)"),
+            ),
+            (Some(path), false) => {
+                Check::new("lipc", Level::Ok, format!("{name} at {} (unused: LIPC=0)", path.display()))
+            }
+            (None, false) => Check::new("lipc", Level::Ok, format!("{name} not in PATH (unused: LIPC=0)")),
+        });
+    }
+
+    // Switches.
+    for (name, on) in [
+        ("AUTO_DOWNLOAD", config.auto_download),
+        ("SDR_PUSH", config.sdr_push),
+        ("SDR_APPLY", config.sdr_apply),
+        ("REMOVALS", config.removals),
+        ("THUMBNAILS", config.thumbnails),
+        ("CLIPPINGS", config.clippings),
+        ("LIPC", config.lipc),
+    ] {
+        out.push(Check::new("switch", Level::Ok, format!("{name}={}", u8::from(on))));
+    }
+    out.push(match (config.hardening, hardening::COMPILED) {
+        (false, false) => Check::new("hardening", Level::Ok, "off; not compiled into this binary"),
+        (false, true) => Check::new("hardening", Level::Ok, "off (HARDENING not set); compiled in"),
+        (true, false) => Check::new(
+            "hardening",
+            Level::Warn,
+            "HARDENING=1 is set but this binary was built without the `hardening` feature: ignored",
+        ),
+        (true, true) => Check::new(
+            "hardening",
+            Level::Warn,
+            "ENABLED and compiled in: writes /var/local and iptables on a verified firmware only",
+        ),
+    });
+
+    out.push(if guard::locally_paused(config) {
+        Check::new("pause", Level::Warn, format!("{} exists: passes do nothing", guard::pause_file(config).display()))
+    } else {
+        Check::new("pause", Level::Ok, format!("no {}", guard::pause_file(config).display()))
+    });
+
+    out.extend(lock_checks(&lock::default_paths()));
+    out.push(Check::new(
+        "pid-file",
+        Level::Ok,
+        "/var/run/kindled.pid, else /tmp/kindled.pid (written by the KUAL script, not by kindled)",
+    ));
+
+    if let Some(online) = online {
+        out.extend(online_checks(online));
+    }
+    out
+}
+
+/// One line per candidate lock directory, and a BLOCK when none is writable:
+/// no pass can ever run then.
+fn lock_checks(paths: &[PathBuf]) -> Vec<Check> {
+    let mut out = Vec::new();
+    let mut any_usable = false;
+    for path in paths {
+        let writable = path.parent().is_some_and(|p| p.is_dir() && access(p, libc::W_OK));
+        any_usable |= writable;
+        out.push(Check::new(
+            "lock-file",
+            if writable { Level::Ok } else { Level::Warn },
+            format!("{} (tmpfs, {})", path.display(), if writable { "directory writable" } else { "directory not writable" }),
+        ));
+    }
+    if !any_usable {
+        out.push(Check::new(
+            "lock-file",
+            Level::Block,
+            "no lock directory is writable: every pass refuses to run unlocked",
+        ));
+    }
+    out
+}
+
+fn online_checks(online: &Online) -> Vec<Check> {
+    let manifest = match online {
+        Ok(manifest) => manifest,
+        Err(error) => return vec![Check::new("manifest", Level::Block, format!("fetch failed: {error}"))],
+    };
+    let mut out = Vec::new();
+    out.push(match manifest.check_version() {
+        Ok(()) => Check::new(
+            "manifest-version",
+            Level::Ok,
+            manifest.version.map_or(String::new(), |version| version.to_string()),
+        ),
+        Err(_) => Check::new(
+            "manifest-version",
+            Level::Block,
+            format!(
+                "{} is not one of the {MIN_MANIFEST_VERSION}..={MAX_MANIFEST_VERSION} this \
+                 kindled understands (every pass would do nothing)",
+                manifest.version.map_or("<missing>".to_string(), |version| version.to_string())
+            ),
+        ),
+    });
+    out.push(if manifest.paused {
+        Check::new("server-paused", Level::Warn, "the server asks this device to stand still")
+    } else {
+        Check::new("server-paused", Level::Ok, "false")
+    });
+    let skew = manifest.clock_skew_secs(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    );
+    out.push(match skew {
+        Some(secs) if sync::clock_ok(Some(secs)) => {
+            Check::new("clock-skew", Level::Ok, format!("{secs}s (device minus server)"))
+        }
+        Some(secs) => Check::new(
+            "clock-skew",
+            Level::Warn,
+            format!("{secs}s: server reading state is not applied while the clock is this far off (local state is still pushed)"),
+        ),
+        None => Check::new("clock-skew", Level::Warn, "unknown (manifest has no generated_at)"),
+    });
+    out
+}
+
+/// Print the report; `true` when nothing blocks.
+pub fn report(checks: &[Check]) -> bool {
+    for check in checks {
+        println!("{}", check.line());
+    }
+    !checks.iter().any(|c| c.level == Level::Block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn fixture(tag: &str) -> (PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("kindled-doctor-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("base")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("base/config"), "SERVER_URL=http://h:1\n").unwrap();
+        let mut config = Config::defaults("http://h:1", &root.join("base"), &root.join("docs/PC"));
+        config.thumbnail_dir = root.join("thumbs");
+        config.clippings_path = root.join("docs/My Clippings.txt");
+        (root, config)
+    }
+
+    fn env(root: &Path, separate_mount: bool) -> Env {
+        let dev = guard::device_of(root).unwrap();
+        Env {
+            firmware: Some("Kindle 5.19.2".into()),
+            mounts: format!("rootfs / ext3 rw 0 0\n/dev/x {} vfat rw 0 0\n", root.display()),
+            machine: std::env::consts::ARCH.to_string(),
+            path_dirs: vec![],
+            root_dev: Some(if separate_mount { dev + 1 } else { dev }),
+        }
+    }
+
+    fn level(checks: &[Check], label: &str, containing: &str) -> Level {
+        checks
+            .iter()
+            .find(|c| c.label == label && c.detail.contains(containing))
+            .unwrap_or_else(|| panic!("no {label} check containing {containing:?}: {checks:#?}"))
+            .level
+    }
+
+    #[test]
+    fn every_line_ends_in_a_level() {
+        let (root, config) = fixture("lines");
+        for check in checks(&config, &env(&root, true), None) {
+            let line = check.line();
+            assert!(
+                line.ends_with("  OK") || line.ends_with("  WARN") || line.ends_with("  BLOCK"),
+                "{line}"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn no_writable_lock_directory_blocks() {
+        let missing = vec![PathBuf::from("/nonexistent-kindled-dir/a.lock")];
+        assert!(lock_checks(&missing).iter().any(|c| c.level == Level::Block));
+        let tmp = vec![std::env::temp_dir().join("kindled-doctor-test.lock")];
+        assert!(lock_checks(&tmp).iter().all(|c| c.level != Level::Block));
+    }
+
+    #[test]
+    fn a_healthy_userstore_has_no_block() {
+        let (root, config) = fixture("healthy");
+        let found = checks(&config, &env(&root, true), None);
+        assert!(!found.iter().any(|c| c.level == Level::Block), "{found:#?}");
+        assert_eq!(level(&found, "userstore", "separate mount"), Level::Ok);
+        assert!(report(&found));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_userstore_on_the_root_device_blocks() {
+        let (root, config) = fixture("rootfs");
+        let found = checks(&config, &env(&root, false), None);
+        assert_eq!(level(&found, "userstore", "root filesystem"), Level::Block);
+        assert!(!report(&found));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn doctor_creates_nothing() {
+        let (root, config) = fixture("readonly");
+        let before: Vec<_> = walk(&root);
+        checks(&config, &env(&root, true), None);
+        assert_eq!(walk(&root), before);
+        assert!(!config.document_dir.exists()); // missing dir is reported, not created
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut found = vec![];
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            found.push(entry.path());
+            if entry.path().is_dir() {
+                found.extend(walk(&entry.path()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn firmware_fingerprint_mismatch_blocks() {
+        let (root, config) = fixture("fp");
+        State { firmware: Some("Kindle 5.18.0".into()), ..Default::default() }
+            .save(&config.state_file)
+            .unwrap();
+        let found = checks(&config, &env(&root, true), None);
+        assert_eq!(level(&found, "firmware", "differs"), Level::Block);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lipc_binaries_are_found_but_never_run() {
+        let (root, mut config) = fixture("lipc");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let marker = root.join("ran");
+        let script = bin.join("lipc-get-prop");
+        fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut e = env(&root, true);
+        e.path_dirs = vec![bin];
+        config.lipc = true;
+        let found = checks(&config, &e, None);
+        assert_eq!(level(&found, "lipc", "lipc-get-prop at"), Level::Ok);
+        assert_eq!(level(&found, "lipc", "lipc-set-prop not in PATH"), Level::Warn);
+        assert!(!marker.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn switches_pause_and_hardening_are_listed() {
+        let (root, config) = fixture("switches");
+        fs::write(root.join("base/PAUSE"), b"").unwrap();
+        let found = checks(&config, &env(&root, true), None);
+        for name in ["SDR_PUSH=1", "SDR_APPLY=0", "REMOVALS=0", "THUMBNAILS=0", "CLIPPINGS=1", "LIPC=0", "AUTO_DOWNLOAD=1"] {
+            assert_eq!(level(&found, "switch", name), Level::Ok);
+        }
+        assert_eq!(level(&found, "pause", "exists"), Level::Warn);
+        assert!(found.iter().any(|c| c.label == "hardening"));
+        assert!(found.iter().any(|c| c.label == "lock-file" && c.detail.contains("/var/run/kindled.lock")));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn online_checks_report_version_pause_and_skew() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"version": 4, "paused": true, "generated_at": 1000000000, "items": []}"#,
+        )
+        .unwrap();
+        let found = online_checks(&Ok(manifest));
+        assert_eq!(level(&found, "manifest-version", "4"), Level::Ok);
+        assert_eq!(level(&found, "server-paused", "stand still"), Level::Warn);
+        assert_eq!(level(&found, "clock-skew", "not applied"), Level::Warn);
+
+        let future: Manifest = serde_json::from_str(r#"{"version": 5, "items": []}"#).unwrap();
+        assert_eq!(level(&online_checks(&Ok(future)), "manifest-version", "not one of"), Level::Block);
+        let none: Manifest = serde_json::from_str(r#"{"items": []}"#).unwrap();
+        assert_eq!(level(&online_checks(&Ok(none)), "manifest-version", "<missing>"), Level::Block);
+        assert_eq!(level(&online_checks(&Err("down".into())), "manifest", "down"), Level::Block);
+    }
+}

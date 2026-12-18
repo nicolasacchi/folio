@@ -47,4 +47,30 @@ RSpec.describe "Device API rate limiting", type: :request do
     get "/api/v1/queue_version", headers: { "X-Api-Token" => other_device.raw_token }
     expect(response).to have_http_status(:ok)
   end
+
+  describe "book file path" do
+    let(:file_path) { "/api/v1/books/nope/file" }
+
+    it "counts GETs against their own, larger budget and not against the general one" do
+      Rack::Attack::DEVICE_API_LIMIT.times { get file_path, headers: headers }
+      get "/api/v1/queue_version", headers: headers
+      expect(response).to have_http_status(:ok)
+    end
+
+    it "does not leave HEAD requests unthrottled (the general bucket counts every non-GET)" do
+      Rack::Attack::DEVICE_API_LIMIT.times { head file_path, headers: headers }
+      expect(response).not_to have_http_status(:too_many_requests)
+
+      head file_path, headers: headers
+      expect(response).to have_http_status(:too_many_requests)
+    end
+
+    it "throttles GETs once the file budget is spent" do
+      Rack::Attack::FILE_LIMIT.times { get file_path, headers: headers }
+      expect(response).not_to have_http_status(:too_many_requests)
+
+      get file_path, headers: headers
+      expect(response).to have_http_status(:too_many_requests)
+    end
+  end
 end

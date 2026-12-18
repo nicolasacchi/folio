@@ -7,7 +7,7 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
   def show
     book = find_delivered_book! or return
 
-    state = book.latest_reading_state
+    state = book.latest_reading_state(for_device: current_device)
     if state.nil? || !File.exist?(state.absolute_path)
       return render json: { error: "no reading state" }, status: :not_found
     end
@@ -28,6 +28,11 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
 
     mtime = request.headers["X-Sdr-Mtime"].to_i
     return render json: { error: "X-Sdr-Mtime header required" }, status: :unprocessable_content if mtime <= 0
+
+    # A Kindle with a fast clock must not win "latest mtime wins" for good:
+    # nothing is newer than the server's own clock (plus the skew we
+    # tolerate everywhere else).
+    mtime = [ mtime, Time.current.to_i + Device::CLOCK_SKEW_WARNING_SECS ].min
 
     # Rewind in case a middleware (e.g. form parsing) already read the body.
     request.body.rewind if request.body.respond_to?(:rewind)

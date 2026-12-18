@@ -40,6 +40,48 @@
   </div>
 </div>
 
+<% if @device.paused? || @device.daemon_paused? %>
+  <p class="small">
+    <span class="stamp stamp--pending">paused</span>
+    <% if @device.paused? && @device.daemon_paused? %>
+      Sync is paused; the daemon confirmed it is idle.
+    <% elsif @device.paused? %>
+      Sync is paused; the daemon has not confirmed yet (it picks this up on its next poll).
+    <% else %>
+      Unpause requested; the daemon has not picked it up yet (it checks on its next poll).
+    <% end %>
+  </p>
+<% end %>
+
+<% if @device.clock_skew_secs.present? %>
+  <p class="small <%= "danger-text" if @device.clock_skewed? %>">
+    <% if @device.clock_skew_secs.zero? %>
+      Clock: device is <b>in sync</b> with the server.
+    <% else %>
+      Clock: device is <b><%= @device.clock_skew_secs.abs %> s</b> <%= @device.clock_skew_secs.negative? ? "behind" : "ahead of" %> the server.
+    <% end %>
+    <% if @device.clock_skewed? %>
+      <b>More than <%= Device::CLOCK_SKEW_WARNING_SECS %> s off</b> — reading positions may be ordered wrongly until the clock is fixed.
+    <% end %>
+  </p>
+<% end %>
+
+<% if @device.daemon_features.present? %>
+  <p class="small muted">
+    Daemon features on: <%= @device.enabled_daemon_features.any? ? safe_join(@device.enabled_daemon_features.map { |f| tag.code(f) }, ", ") : "none" %>
+    <% if @device.disabled_daemon_features.any? %>
+      · off: <%= safe_join(@device.disabled_daemon_features.map { |f| tag.code(f) }, ", ") %>
+    <% end %>
+  </p>
+<% end %>
+
+<% if @device.orphans.present? %>
+  <p class="section-label">On the Kindle but unknown to Folio (<%= @device.orphans.size %>)</p>
+  <% @device.orphans.each do |orphan| %>
+    <div class="file-row"><span class="grow small muted"><%= orphan["filename"] %> <code><%= orphan["id"] %></code></span></div>
+  <% end %>
+<% end %>
+
 <p class="section-label">Storage</p>
 <% if @device.storage_known? %>
   <span class="storage-bar storage-bar--wide <%= "storage-bar--low" if @device.low_space? %>" role="img"
@@ -71,6 +113,10 @@
       <%= form.label :main_user_id, "Main user" %>
       <%= form.collection_select :main_user_id, @users, :id, :email_address,
             { include_blank: "— none —" } %>
+    </span>
+    <span class="settings-check">
+      <%= form.check_box :paused %>
+      <%= form.label :paused, "Pause sync (the daemon does nothing until unpaused)" %>
     </span>
     <span class="settings-check">
       <%= form.check_box :auto_evict %>
@@ -261,6 +307,12 @@
       </span>
       <% if sync.error_count.positive? %><span class="stamp stamp--failed">errors</span><% end %>
     </div>
+    <% Array(sync.error_messages).each do |message| %>
+      <div class="small danger-text">&nbsp;&nbsp;<%= message %></div>
+    <% end %>
+    <% Array(sync.skipped).each do |entry| %>
+      <div class="small muted">&nbsp;&nbsp;skipped <%= @skipped_titles[entry["id"]].presence || tag.code(entry["id"]) %> — <%= entry["reason"].to_s.tr("_", " ") %></div>
+    <% end %>
   <% end %>
 <% end %>
 

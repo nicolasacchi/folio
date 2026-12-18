@@ -26,9 +26,14 @@ through `.sdr` sidecar bundles on the private server, not WhisperSync.
   ~1 MB). Mirrors the manifest with SHA-256 verification and atomic
   writes, performs server-requested removals with an ack handshake,
   reports device status (statvfs/battery/firmware plus the on-disk book
-  list), uploads My Clippings.txt, triggers the LIPC ingestion hooks
-  (pre- and post-5.19 property sets), and syncs reading state
-  latest-mtime-wins with local backups. Ships with a KUAL extension.
+  list), uploads My Clippings.txt, and syncs reading state
+  latest-mtime-wins with local backups. Every risky feature has its own
+  config switch (`SDR_APPLY`, `REMOVALS`, `THUMBNAILS`, `LIPC` default
+  **off**), there are read-only `kindled doctor` and `kindled sync
+  --dry-run` commands, a `PAUSE` file and a server pause switch, and by
+  default nothing outside `/mnt/us` is touched except two lock files and
+  read-only reads (full list in `kindled/README.md`). Ships with a KUAL
+  extension. Version 0.3.0 has not been run on any real Kindle.
 
   Cover fix, verified live on firmware 5.19.2 (all three conditions are
   required):

@@ -39,6 +39,15 @@
                     "exitmenu": false,
                     "refresh": true,
                     "internal": "status Folio: refreshing library"
+                },
+                {
+                    "name": "Status (written to the log)",
+                    "priority": 5,
+                    "action": "bin/kindled.sh",
+                    "params": "status",
+                    "exitmenu": false,
+                    "refresh": false,
+                    "internal": "status Folio: status appended to kindled.log"
                 }
             ]
         }

@@ -21,11 +21,21 @@ module Library
     end
 
     # Bytes that must be freed to honor the threshold once pending
-    # downloads land. Zero (or storage unknown) → empty plan.
+    # downloads land and the evictions already asked for have happened.
+    # Zero (or storage unknown) → empty plan.
     def needed_bytes
       return 0 unless @device.storage_known?
-      shortfall = @device.low_space_threshold_bytes + @device.pending_bytes - @device.free_bytes
+      shortfall = @device.low_space_threshold_bytes + @device.pending_bytes -
+        @device.free_bytes - requested_bytes
       [ shortfall, 0 ].max
+    end
+
+    # What the evictions already requested (not yet acked) will free. Without
+    # this every status report would pick the next batch while the daemon is
+    # still working through — or, with REMOVALS off, never starting — the
+    # last one.
+    def requested_bytes
+      @device.deliveries.evict_requested.includes(book: :book_files).sum { |d| d.book.kindle_file&.size.to_i }
     end
 
     def plan

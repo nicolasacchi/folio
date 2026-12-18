@@ -14,7 +14,16 @@ It is not hardened for public internet exposure:
   it).
 - The Kindle daemon runs on a jailbroken device and intentionally
   interacts with firmware internals; only run it against servers you
-  control.
+  control. It is conservative by default: every feature that deletes
+  books, writes server reading state or covers into the device, or calls
+  the firmware's `lipc` is a separate off-by-default switch; it refuses to
+  act when the userstore is not mounted, when a `PAUSE` file or the server
+  pause is set, and after a firmware change until `kindled accept-firmware`.
+  The system-modifying "hardening" code is a cargo feature that is absent
+  from the default build. Outside `/mnt/us` the default build touches two
+  lock files on tmpfs and reads a few `/etc`, `/proc` and `/sys` files; the
+  exact inventory is in `kindled/README.md`. None of this has been run on a
+  Paperwhite 12.
 
 Security reports are in scope for issues that break this model — for
 example token leakage, authentication bypass on the device API or web UI,

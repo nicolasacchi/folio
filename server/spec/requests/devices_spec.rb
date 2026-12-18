@@ -9,6 +9,69 @@ RSpec.describe "Device settings", type: :request do
 
   before { sign_in(user) }
 
+  describe "pause, daemon report" do
+    it "flips paused via PATCH" do
+      device = create(:device, kind: "kindle")
+
+      patch device_path(device), params: { device: { paused: "1" } }
+
+      expect(device.reload.paused).to be true
+    end
+
+    it "shows the pause checkbox" do
+      get device_path(create(:device, kind: "kindle"))
+
+      expect(response.body).to include("Pause sync")
+    end
+
+    it "shows the daemon-reported state, clock-skew warning, features, errors and skips" do
+      device = create(:device, kind: "kindle", daemon_paused: true, clock_skew_secs: 400,
+                      daemon_features: { "lipc" => true, "removals" => false },
+                      orphans: [ { "id" => "o1", "filename" => "Stray.azw3" } ])
+      device.device_syncs.create!(error_count: 1, error_messages: [ "write failed: <b>x</b>" ],
+                                  skipped: [ { "id" => "bk1", "reason" => "low_space" } ])
+
+      get device_path(device)
+
+      expect(response.body).to include("Unpause requested")
+      expect(response.body).not_to include("paused locally")
+      expect(response.body).to include("More than 120 s off")
+      expect(response.body).to include("<code>lipc</code>").and include("<code>removals</code>")
+      expect(response.body).to include("Stray.azw3")
+      expect(response.body).to include("write failed: &lt;b&gt;x&lt;/b&gt;")
+      expect(response.body).to include("low space")
+    end
+
+    it "does not warn about a small clock skew" do
+      device = create(:device, kind: "kindle", clock_skew_secs: 30)
+
+      get device_path(device)
+
+      expect(response.body).not_to include("More than 120 s off")
+    end
+
+    it "words a negative skew as behind (no minus sign) and zero as in sync" do
+      device = create(:device, kind: "kindle", clock_skew_secs: -30)
+      get device_path(device)
+      expect(response.body).to include("<b>30 s</b> behind the server")
+      expect(response.body).not_to include("-30")
+
+      device.update!(clock_skew_secs: 0)
+      get device_path(device)
+      expect(response.body).to include("<b>in sync</b>")
+    end
+
+    it "names a skipped book by its title" do
+      book = create(:book, title: "Dune Messiah")
+      device = create(:device, kind: "kindle")
+      device.device_syncs.create!(skipped: [ { "id" => book.public_id, "reason" => "low_space" } ])
+
+      get device_path(device)
+
+      expect(response.body).to include("skipped Dune Messiah")
+    end
+  end
+
   describe "reader write-back toggle" do
     it "shows the toggle on a physical device's page" do
       device = create(:device, kind: "kindle")

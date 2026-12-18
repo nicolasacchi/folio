@@ -17,6 +17,11 @@ pub struct State {
     /// Unix mtime of the My Clippings.txt we last uploaded.
     #[serde(default)]
     pub clippings_pushed_mtime: u64,
+    /// Firmware string recorded on the first successful real pass. A later
+    /// pass that sees a different one refuses every write until
+    /// `kindled accept-firmware` re-records it.
+    #[serde(default)]
+    pub firmware: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +41,20 @@ pub struct BookState {
     pub thumbnail_filename: Option<String>,
     #[serde(default)]
     pub thumbnail_size: u64,
+    /// Sidecar mtime whose upload the server definitively refused (a 4xx
+    /// other than 404/408/429, or a bundle over the client-side cap). Not
+    /// retried until the sidecar changes again. 0 = none.
+    #[serde(default)]
+    pub rejected_sdr_mtime: u64,
+    /// The refusal above was our own size cap (reported as `too_large`).
+    #[serde(default)]
+    pub rejected_too_large: bool,
+    /// The last complete, successful pass found this book in neither the
+    /// manifest's items nor its removals. Orphans are reported to the
+    /// server and left alone: no fast-poll wake-ups, and their files are
+    /// never deleted automatically.
+    #[serde(default)]
+    pub orphan: bool,
 }
 
 impl State {
@@ -51,6 +70,12 @@ impl State {
         Self::load_checked(path).0
     }
 
+    /// The primary file only: no backup fallback, no stderr noise. For the
+    /// read-only commands (`doctor`).
+    pub fn read_quiet(path: &Path) -> Option<State> {
+        Self::try_load(path).ok()
+    }
+
     /// `load`, plus whether the state came straight from the primary file.
     /// `false` (backup or blank fallback) tells the caller that what it
     /// holds is NOT what `state.json` contains, so it must be saved.
@@ -58,7 +83,7 @@ impl State {
         match Self::try_load(path) {
             Ok(state) => return (state, true),
             Err(error) => {
-                eprintln!(
+                logln!(
                     "WARNING: state file {} is missing or corrupt ({error}); trying backup",
                     path.display()
                 );
@@ -68,11 +93,11 @@ impl State {
         let backup = backup_path(path);
         match Self::try_load(&backup) {
             Ok(state) => {
-                eprintln!("WARNING: recovered sync state from backup {}", backup.display());
+                logln!("WARNING: recovered sync state from backup {}", backup.display());
                 (state, false)
             }
             Err(error) => {
-                eprintln!(
+                logln!(
                     "WARNING: backup state file {} is also missing or corrupt ({error}); \
                      starting from a blank state (books will be re-checked and any \
                      un-acked removals retried)",
@@ -98,14 +123,13 @@ impl State {
     /// copied: it would overwrite the one good generation `load` just
     /// recovered from.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
+        // No `create_dir_all`: the base directory is created by `kindled
+        // init` only. If it is gone (userstore not mounted) the save fails
+        // instead of building a tree on the rootfs.
         if Self::try_load(path).is_ok() {
             let backup = backup_path(path);
             if let Err(error) = fs::copy(path, &backup) {
-                eprintln!(
+                logln!(
                     "WARNING: could not refresh state backup {}: {error}",
                     backup.display()
                 );
@@ -113,12 +137,26 @@ impl State {
         }
 
         let tmp = path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp)?;
+        let mut file = create_nofollow(&tmp)?;
         file.write_all(&serde_json::to_vec_pretty(self)?)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)
     }
+}
+
+/// Creates (or truncates) `path` for writing without following a symbolic
+/// link at that name: a planted link must not get our bytes written through
+/// it to whatever it points at. Used for every temp file the daemon writes
+/// on the userstore.
+pub fn create_nofollow(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -238,6 +276,29 @@ mod tests {
         assert_eq!(State::try_load(&path).unwrap().clippings_pushed_mtime, 8);
         assert!(!path.with_extension("json.tmp").exists());
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_never_creates_a_missing_base_directory() {
+        let dir = temp_dir("no-mkdir");
+        let base = dir.join("privatecloud-not-mounted");
+        let path = base.join("state.json");
+        assert!(State::default().save(&path).is_err());
+        assert!(!base.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn firmware_fingerprint_roundtrips_and_old_files_lack_it() {
+        let dir = temp_dir("fingerprint");
+        let path = dir.join("state.json");
+        fs::write(&path, br#"{"books":{}, "clippings_pushed_mtime": 3}"#).unwrap();
+        assert_eq!(State::load(&path).firmware, None);
+
+        let state = State { firmware: Some("Kindle 5.19.2".into()), ..Default::default() };
+        state.save(&path).unwrap();
+        assert_eq!(State::load(&path).firmware.as_deref(), Some("Kindle 5.19.2"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

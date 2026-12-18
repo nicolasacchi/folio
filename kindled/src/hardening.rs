@@ -1,6 +1,12 @@
 //! Device-side reconciliation of the reader/experiment policy the manifest
 //! carries (see docs/kindle-519-kpp-reader-routing.html).
 //!
+//! COMPILED OUT BY DEFAULT: this whole module exists only in a binary built
+//! with `--features hardening` (see `hardening_off.rs` for what every other
+//! build gets). The Paperwhite 12 binary is built without it, so none of
+//! the code below — the only code that writes under /var/local or runs
+//! chattr/iptables — is even present on that device.
+//!
 //! OPT-IN ONLY. This is the single module that reaches outside the
 //! userstore, and `sync::run` calls it only when the device's own config
 //! says `HARDENING=1` AND the manifest carries a `device_settings` object.
@@ -31,6 +37,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const DEFAULT_VAR_LOCAL: &str = "/var/local";
+/// Firmware versions the paths and marker semantics below were verified on.
+/// Anything else: this module refuses to touch the device.
+const SUPPORTED_FIRMWARE: &[&str] = &["5.19.2"];
+
+/// Is this firmware string (the first line of `/etc/prettyversion.txt`)
+/// one the module was verified on? A version token must match exactly
+/// (`5.19.2`, not `5.19.20`); an unreadable firmware is unsupported.
+pub fn firmware_supported(firmware: Option<&str>) -> bool {
+    firmware.is_some_and(|text| {
+        text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map(|token| token.trim_matches('.'))
+            .any(|token| SUPPORTED_FIRMWARE.contains(&token))
+    })
+}
+
+/// Compiled in (always true in this file; false in `hardening_off.rs`).
+pub const COMPILED: bool = true;
 const ENABLE_MARKER: &str = "ENABLE_KPPREADER";
 const WEBLAB_BYPASS_MARKER: &str = "DISABLE_KPPREADER_WEBLAB";
 const WEBLAB_CACHE: &str = "kindleforeink_weblabs.json";
@@ -65,14 +88,32 @@ pub struct Policy {
     pub freeze_experiments: bool,
 }
 
+/// `/var/local`. Only unit tests may redirect it (`VARLOCAL_DIR`); a
+/// release binary has no such override.
 fn var_local() -> PathBuf {
-    std::env::var_os("VARLOCAL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_VAR_LOCAL))
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("VARLOCAL_DIR") {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from(DEFAULT_VAR_LOCAL)
 }
 
 /// Bring the device in line with `policy` and report what actually holds.
-pub fn reconcile(policy: Policy) -> ReaderStatus {
+/// Refuses (touches nothing, reports "unknown") on a firmware that is not
+/// in the compiled allowlist.
+pub fn reconcile(policy: Policy, firmware: Option<&str>) -> ReaderStatus {
+    if !firmware_supported(firmware) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            logln!(
+                "hardening: firmware {:?} is not in the verified list {SUPPORTED_FIRMWARE:?}; \
+                 refusing to touch /var/local or iptables",
+                firmware.unwrap_or("<unreadable>")
+            );
+        }
+        return ReaderStatus::default();
+    }
     let base = var_local();
     // Not a Kindle (dev host / tests): nothing to touch, nothing to claim.
     if !base.is_dir() {
@@ -135,7 +176,7 @@ fn format_migration_enabled() -> Option<bool> {
 /// immutable file would fail anyway).
 fn ensure_present_immutable(path: &Path) {
     if !path.exists() && std::fs::File::create(path).is_ok() {
-        eprintln!("hardening: created {}", path.display());
+        logln!("hardening: created {}", path.display());
     }
     set_immutable(path, true);
 }
@@ -145,7 +186,7 @@ fn ensure_absent(path: &Path) {
     if path.exists() {
         set_immutable(path, false);
         if std::fs::remove_file(path).is_ok() {
-            eprintln!("hardening: removed {}", path.display());
+            logln!("hardening: removed {}", path.display());
         }
     }
 }
@@ -158,7 +199,7 @@ fn set_immutable(path: &Path, want: bool) {
     }
     let flag = if want { "+i" } else { "-i" };
     if run_ok("chattr", &[flag, &path.to_string_lossy()]) {
-        eprintln!("hardening: chattr {flag} {}", path.display());
+        logln!("hardening: chattr {flag} {}", path.display());
     }
 }
 
@@ -201,7 +242,7 @@ fn set_weblab_block(enable: bool) {
     let mut args = vec![verb.to_string()];
     args.extend(weblab_rule_spec());
     if run_ok("iptables", &args.iter().map(String::as_str).collect::<Vec<_>>()) {
-        eprintln!("hardening: iptables {verb} weblab block");
+        logln!("hardening: iptables {verb} weblab block");
     }
 }
 
@@ -253,10 +294,35 @@ mod tests {
     use super::testenv::{Scratch, ENV_LOCK};
     use super::*;
 
+    const FW: Option<&str> = Some("Kindle 5.19.2 (3213340011)");
+
+    #[test]
+    fn only_listed_firmware_versions_are_supported() {
+        assert!(firmware_supported(FW));
+        assert!(firmware_supported(Some("5.19.2")));
+        assert!(!firmware_supported(Some("5.19.20")));
+        assert!(!firmware_supported(Some("Kindle 5.19.3")));
+        assert!(!firmware_supported(Some("")));
+        assert!(!firmware_supported(None));
+    }
+
+    #[test]
+    fn unsupported_firmware_touches_nothing() {
+        let s = Scratch::new("fw-refuse");
+        std::fs::File::create(s.dir.join(ENABLE_MARKER)).unwrap();
+        for firmware in [None, Some("Kindle 6.0.1"), Some("")] {
+            let status = reconcile(Policy { modern_reader: false, freeze_experiments: true }, firmware);
+            assert_eq!(status, ReaderStatus::default());
+        }
+        // The marker a revert would have removed is still there.
+        assert!(s.dir.join(ENABLE_MARKER).exists());
+        assert!(!s.dir.join(WEBLAB_BYPASS_MARKER).exists());
+    }
+
     #[test]
     fn pins_reader_marker_when_enabled() {
         let s = Scratch::new("pin");
-        let status = reconcile(Policy { modern_reader: true, freeze_experiments: false });
+        let status = reconcile(Policy { modern_reader: true, freeze_experiments: false }, FW);
         assert!(s.dir.join(ENABLE_MARKER).exists());
         assert!(s.dir.join(WEBLAB_BYPASS_MARKER).exists());
         // Marker present but the format-migration gate is unknown off-device,
@@ -268,7 +334,7 @@ mod tests {
     fn removes_reader_marker_when_disabled() {
         let s = Scratch::new("unpin");
         std::fs::File::create(s.dir.join(ENABLE_MARKER)).unwrap();
-        let status = reconcile(Policy { modern_reader: false, freeze_experiments: false });
+        let status = reconcile(Policy { modern_reader: false, freeze_experiments: false }, FW);
         assert!(!s.dir.join(ENABLE_MARKER).exists());
         assert_eq!(status.reader_mode, "legacy");
     }
@@ -277,7 +343,7 @@ mod tests {
     fn reports_unknown_off_device() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("VARLOCAL_DIR", "/nonexistent-kindled-var-local");
-        let status = reconcile(Policy { modern_reader: true, freeze_experiments: true });
+        let status = reconcile(Policy { modern_reader: true, freeze_experiments: true }, FW);
         std::env::remove_var("VARLOCAL_DIR");
         assert_eq!(status.reader_mode, "unknown");
         assert!(!status.experiments_frozen);

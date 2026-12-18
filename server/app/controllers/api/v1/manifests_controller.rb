@@ -7,30 +7,70 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   #   items[].thumbnail — Library cover for /mnt/us/system/thumbnails
   #   removals[]        — evictions the daemon should perform and ack
   #   status_url        — where to POST device telemetry after each pass
+  #
+  # v4 additions (all optional for the reader; daemons accept 3 and 4):
+  #   paused            — the owner paused this device; the daemon does nothing
+  #   items[]           — a book not yet delivered is omitted while its Kindle
+  #                       file still needs preparation (for at most
+  #                       PREPARATION_GRACE, then the raw file is listed as
+  #                       before), so the daemon normally never downloads the
+  #                       raw file and then the prepared one. Exception: a
+  #                       text-variant delivery whose AZW3 companion is still
+  #                       being built is listed with the file it falls back
+  #                       to (BookFile#delivery_path) and re-delivers when the
+  #                       companion lands.
+  #   filenames         — unique per device across items and removals
+  #                       (Device#delivery_filenames)
+  MANIFEST_VERSION = 4
+
+  # How long an undelivered book waits for its prepared Kindle file before
+  # the raw one is offered after all. Preparation can fail for good (a full
+  # disk, a corrupt file) or sit behind long conversion jobs; waiting
+  # forever would leave the delivery "queued" with no explanation.
+  PREPARATION_GRACE = 15.minutes
+
   def show
     deliveries = current_device.deliveries.active.where(evict_requested_at: nil)
       .includes(book: [ :book_files, :reading_states ])
     books = deliveries.map(&:book).sort_by { |book| book.title.to_s.downcase }
     deliveries_by_book = deliveries.index_by(&:book_id)
+    @filenames = current_device.delivery_filenames
+    # Web-reader write-back bundles are only offered to a device that opted
+    # in (Device#reader_writeback); see Book#latest_reading_state.
+    @hidden_state_devices = current_device.reader_writeback? ? [] : Device.web.pluck(:id)
 
     items = books.filter_map do |book|
       file = book.kindle_file
       next unless file
 
-      # A missing/stale delivery copy heals itself: serve the raw file now,
-      # rebuild in the background; the sha change re-delivers next poll.
-      PrepareKindleFileJob.perform_later(book.id) if file.needs_preparation?
+      # A missing/stale delivery copy heals itself: rebuild in the background
+      # (a book already on the device keeps its raw listing meanwhile and
+      # re-delivers on the sha change)...
+      preparing = file.needs_preparation?
+      PrepareKindleFileJob.perform_later(book.id) if preparing
+
+      # ...but do not advertise the raw file of a book the device has not
+      # received yet while the prepared copy is on its way: the sha change
+      # would make the daemon download twice (and replace a book that may
+      # already be open). Already-delivered books stay listed as before, and
+      # so does everything once the grace period has run out.
+      delivery = deliveries_by_book.fetch(book.id)
+      # The grace runs from when preparation became pending: the later of the
+      # queueing and the Kindle file's last change (a conversion that lands
+      # long after "Send" must not find its grace already used up).
+      next if preparing && !delivery.delivered? &&
+        [ delivery.updated_at, file.updated_at ].max > PREPARATION_GRACE.ago
 
       # This device's own variant choice (Delivery#variant) — passed into
       # delivery_format/filename/size/sha256 so a variant switch alone
       # changes the sha and re-triggers a re-fetch next poll.
-      variant = deliveries_by_book.fetch(book.id).variant
+      variant = delivery.variant
 
       # The daemon parses the manifest atomically: one item with a null
       # required field would block every other book and removal. The
       # prepared/OCR/text companions' size and sha columns are nullable, so
       # a half-recorded companion is skipped (and logged) instead.
-      filename = file.delivery_filename(variant: variant)
+      filename = @filenames[book.id]
       size = file.delivery_size(variant: variant)
       sha256 = file.delivery_sha256(variant: variant)
       if filename.blank? || size.nil? || sha256.blank?
@@ -54,7 +94,8 @@ class Api::V1::ManifestsController < Api::V1::BaseController
     end
 
     render json: {
-      version: 3,
+      version: MANIFEST_VERSION,
+      paused: current_device.paused,
       generated_at: Time.current.to_i,
       items: items,
       removals: removals,
@@ -67,7 +108,7 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   private
 
   def reading_state_summary(book)
-    state = book.reading_states.max_by(&:content_mtime)
+    state = book.reading_states.reject { |s| @hidden_state_devices.include?(s.device_id) }.max_by(&:content_mtime)
     return nil unless state
 
     {
@@ -102,7 +143,7 @@ class Api::V1::ManifestsController < Api::V1::BaseController
       file = book.kindle_file
       next unless file
 
-      filename = file.delivery_filename(variant: delivery.variant)
+      filename = @filenames[book.id]
       if filename.blank?
         skipped("removal", book, filename: filename)
         next

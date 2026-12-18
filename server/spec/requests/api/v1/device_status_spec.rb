@@ -33,6 +33,91 @@ RSpec.describe "API v1 device status", type: :request do
     expect(sync.free_bytes).to eq(4_000_000_000)
   end
 
+  describe "v4 report fields" do
+    def post_status(body)
+      post "/api/v1/device/status", headers: headers, params: body.to_json
+    end
+
+    it "stores error messages and skipped items on the sync, answering ok" do
+      post_status(sync: {
+        errors: 2, error_messages: [ "disk full", "bad sha" ],
+        skipped: [ { id: "abc", reason: "low_space" }, { id: "def", reason: "filename_collision" } ]
+      })
+
+      expect(response.parsed_body).to include("ok" => true)
+      sync = device.device_syncs.last
+      expect(sync.error_count).to eq(2)
+      expect(sync.error_messages).to eq([ "disk full", "bad sha" ])
+      expect(sync.skipped).to eq([ { "id" => "abc", "reason" => "low_space" },
+                                   { "id" => "def", "reason" => "filename_collision" } ])
+    end
+
+    it "caps and sanitizes error messages server-side" do
+      post_status(sync: {
+        errors: 30,
+        error_messages: Array.new(25) { |i| "e#{i}\u0000#{'x' * 500}" } + [ { "a" => 1 } ]
+      })
+
+      messages = device.device_syncs.last.error_messages
+      expect(messages.size).to eq(10)
+      expect(messages).to all(satisfy { |m| m.length <= 300 && !m.include?("\u0000") })
+    end
+
+    it "caps skipped items and drops unknown reasons or blank ids" do
+      skipped = Array.new(80) { |i| { id: "id#{i}", reason: "too_large" } }
+      post_status(sync: { skipped: [ { id: "x", reason: "made_up" }, { id: "", reason: "low_space" } ] + skipped })
+
+      stored = device.device_syncs.last.skipped
+      expect(stored.size).to eq(50)
+      expect(stored.map { |e| e["reason"] }.uniq).to eq([ "too_large" ])
+    end
+
+    it "survives malformed shapes without a 500" do
+      post_status(sync: { error_messages: "oops", skipped: { id: "a" } },
+                  clock_skew_secs: { a: 1 }, features: "yes", orphans: "no")
+
+      expect(response).to have_http_status(:ok)
+      sync = device.device_syncs.last
+      expect(sync.error_messages).to eq([])
+      expect(sync.skipped).to eq([])
+      expect(device.reload.clock_skew_secs).to be_nil
+    end
+
+    it "stores clock skew, pause state, features and orphans on the device" do
+      post_status(
+        paused: true, clock_skew_secs: -300,
+        features: { sdr_push: true, lipc: false, hardening: "true", bogus: true },
+        orphans: [ { id: "o1", filename: "Old Book.azw3" }, { id: "", filename: "x" } ]
+      )
+
+      device.reload
+      expect(device.daemon_paused).to be(true)
+      expect(device.clock_skew_secs).to eq(-300)
+      expect(device.clock_skewed?).to be(true)
+      expect(device.daemon_features).to eq("sdr_push" => true, "lipc" => false, "hardening" => true)
+      expect(device.orphans).to eq([ { "id" => "o1", "filename" => "Old Book.azw3" } ])
+    end
+
+    it "caps orphans at 50 and clamps absurd clock skew" do
+      post_status(clock_skew_secs: 10**15,
+                  orphans: Array.new(70) { |i| { id: "o#{i}", filename: "f#{i}" } })
+
+      device.reload
+      expect(device.orphans.size).to eq(50)
+      expect(device.clock_skew_secs).to eq(Api::V1::DeviceStatusesController::MAX_CLOCK_SKEW)
+    end
+
+    it "leaves earlier daemon-reported fields alone when a later report omits them" do
+      post_status(paused: true, clock_skew_secs: 5, features: { lipc: true })
+      post_status(free_bytes: 1)
+
+      device.reload
+      expect(device.daemon_paused).to be(true)
+      expect(device.clock_skew_secs).to eq(5)
+      expect(device.daemon_features).to eq("lipc" => true)
+    end
+  end
+
   it "records the reader/experiment state the daemon reconciled" do
     device.update!(modern_reader_pinned: true, freeze_experiments: true)
 
@@ -59,6 +144,10 @@ RSpec.describe "API v1 device status", type: :request do
   describe "on-device reconciliation" do
     let!(:book_on_device) { create(:book) }
     let!(:book_gone) { create(:book) }
+    before do
+      [ book_on_device, book_gone ].each { |book| create(:book_file, book: book, format: "azw3") }
+    end
+
     let!(:kept) { create(:delivery, :delivered, book: book_on_device, device: device, delivered_at: 2.days.ago) }
     let!(:vanished) { create(:delivery, :delivered, book: book_gone, device: device, delivered_at: 2.days.ago) }
 
@@ -76,6 +165,49 @@ RSpec.describe "API v1 device status", type: :request do
       expect(pending.reload).to be_delivered
     end
 
+    it "queues a delivery again, instead of closing it, when the daemon reports it skipped" do
+      post "/api/v1/device/status", headers: headers, params: {
+        books: [ { id: book_on_device.public_id } ],
+        sync: { skipped: [ { id: book_gone.public_id, reason: "auto_download_off" } ] }
+      }.to_json
+
+      expect(vanished.reload.removed_at).to be_nil
+      expect(vanished).not_to be_delivered
+    end
+
+    it "never closes a delivery whose book the daemon reports as an orphan (omitted from the manifest once)" do
+      post "/api/v1/device/status", headers: headers, params: {
+        books: [ { id: book_on_device.public_id } ],
+        orphans: [ { id: book_gone.public_id, filename: "Gone.azw3" } ]
+      }.to_json
+
+      expect(vanished.reload.removed_at).to be_nil
+    end
+
+    it "never closes a delivery whose book has no Kindle file (the server could not list it)" do
+      book_gone.book_files.destroy_all
+
+      post "/api/v1/device/status", headers: headers, params: { books: [] }.to_json
+
+      expect(vanished.reload.removed_at).to be_nil
+    end
+
+    it "concludes nothing when the report carries no books list (paused, frozen or first pass)" do
+      post "/api/v1/device/status", headers: headers, params: { paused: true }.to_json
+      post "/api/v1/device/status", headers: headers, params: { free_bytes: 1 }.to_json
+
+      expect(vanished.reload.removed_at).to be_nil
+    end
+
+    it "concludes nothing from a paused report even if it carries a list" do
+      post "/api/v1/device/status", headers: headers, params: { paused: true, books: [] }.to_json
+
+      expect(vanished.reload.removed_at).to be_nil
+      expect(device.reload.last_sync_at).to be_nil
+      expect(device.device_syncs).to be_empty
+      expect(device.daemon_paused).to be(true)
+    end
+
     it "does not close very recent deliveries (in-flight sync)" do
       vanished.update!(delivered_at: 5.minutes.ago)
 
@@ -87,7 +219,57 @@ RSpec.describe "API v1 device status", type: :request do
     end
   end
 
+  describe "hostile or malformed fields" do
+    it "answers 200 and keeps going for odd types instead of raising" do
+      post "/api/v1/device/status", headers: headers, params: {
+        free_bytes: [ 1 ], total_bytes: { a: 1 }, battery_percent: 10**30,
+        books: [ "x", 5, nil, { id: [ 1 ] }, { id: "ok" } ],
+        sync: { downloaded: 10**30, errors: [ 1 ], duration_ms: "abc" }
+      }.to_json
+
+      expect(response).to have_http_status(:ok)
+      sync = device.reload.device_syncs.last
+      expect(sync.downloaded_count).to eq(Api::V1::DeviceStatusesController::MAX_COUNT)
+      expect(sync.error_count).to eq(0)
+      expect(device.battery_percent).to eq(100)
+    end
+  end
+
   describe "auto-eviction" do
+    it "does not pile up more requests while earlier ones are still pending" do
+      device.update!(auto_evict: true)
+      3.times do |n|
+        book = create(:book)
+        create(:book_file, book: book, format: "azw3", size: 300.megabytes)
+        create(:reading_state, book: book, device: device, progress_percent: 100, content_mtime: (3 + n).days.ago)
+        create(:delivery, :delivered, book: book, device: device, delivered_at: 2.weeks.ago)
+      end
+      # 400 MB must be freed in total: one 300 MB book is not enough, two are
+      # (a third would be the pile-up).
+      body = { free_bytes: 100.megabytes, total_bytes: 6_000_000_000 }
+
+      post "/api/v1/device/status", headers: headers, params: body.to_json
+      expect(device.deliveries.evict_requested.count).to eq(2)
+
+      # Same report again: what is already requested is counted as freed.
+      post "/api/v1/device/status", headers: headers, params: body.to_json
+      expect(device.deliveries.evict_requested.count).to eq(2)
+    end
+
+    it "asks for nothing while the daemon reports its removals switch off" do
+      device.update!(auto_evict: true)
+      finished = create(:book)
+      create(:book_file, book: finished, format: "azw3", size: 300.megabytes)
+      create(:reading_state, book: finished, device: device, progress_percent: 100, content_mtime: 3.days.ago)
+      create(:delivery, :delivered, book: finished, device: device, delivered_at: 2.weeks.ago)
+
+      post "/api/v1/device/status", headers: headers, params: {
+        free_bytes: 100.megabytes, total_bytes: 6_000_000_000, features: { removals: false }
+      }.to_json
+
+      expect(device.deliveries.evict_requested).to be_empty
+    end
+
     it "queues plan suggestions when enabled and space is low" do
       device.update!(auto_evict: true)
       finished = create(:book)

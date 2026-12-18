@@ -3,9 +3,12 @@
 # active sync it bursts: one manifest fetch, N book + thumbnail downloads,
 # a device/status POST, a clippings PUT, and a reading-state PUT per book
 # whose progress changed — realistically well under 40 requests inside
-# that burst. The limits below are set generously above that (~10x) so a
-# real device is never throttled in normal operation; they exist only to
-# stop a runaway or abusive client (a bug in a daemon fork, a leaked token
+# that burst, EXCLUDING book files: the daemon fetches those in 4 MiB Range
+# chunks (a 1 GB book is ~256 requests), so file downloads count against
+# their own, larger budget below instead of starving everything else. The
+# limits are set generously above real traffic (~10x for the rest) so a real
+# device is never throttled in normal operation; they exist only to stop a
+# runaway or abusive client (a bug in a daemon fork, a leaked token
 # replayed by a script, etc).
 #
 # Do NOT tighten these without first re-measuring real daemon traffic —
@@ -20,8 +23,19 @@ class Rack::Attack
   DEVICE_API_LIMIT = 300
   DEVICE_API_PERIOD = 1.minute
 
+  # Book file downloads (chunked, see above): a separate counter.
+  FILE_PATH = %r{\A/api/v1/books/[^/]+/file\z}
+  FILE_LIMIT = 1200
+  FILE_PERIOD = 1.minute
+
   throttle("device_api/token", limit: DEVICE_API_LIMIT, period: DEVICE_API_PERIOD) do |req|
-    if req.path.start_with?("/api/v1/")
+    if req.path.start_with?("/api/v1/") && !(req.get? && req.path.match?(FILE_PATH))
+      req.get_header("HTTP_X_API_TOKEN").presence || req.ip
+    end
+  end
+
+  throttle("device_api/files", limit: FILE_LIMIT, period: FILE_PERIOD) do |req|
+    if req.get? && req.path.match?(FILE_PATH)
       req.get_header("HTTP_X_API_TOKEN").presence || req.ip
     end
   end

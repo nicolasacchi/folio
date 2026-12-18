@@ -1,6 +1,6 @@
 [package]
 name = "kindled"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2021"
 description = "Private-cloud sync daemon for jailbroken Kindles"
 license = "AGPL-3.0-only"
@@ -17,6 +17,11 @@ sha2 = "0.10"
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2" # statvfs for the free-space report
+
+[features]
+# hardening.rs: the only code that writes under /var/local and runs
+# chattr/iptables. OFF by default and absent from the Paperwhite 12 build.
+hardening = []
 
 [profile.release]
 opt-level = "z"

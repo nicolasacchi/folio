@@ -4,19 +4,35 @@
 //! and cron-ish usage:
 //!
 //!   kindled init <server-url> <api-token>   write the config file
-//!   kindled sync                            one reconciliation pass
+//!   kindled sync [--dry-run]                one reconciliation pass (or its plan)
 //!   kindled daemon                          sync in a loop (POLL_INTERVAL)
+//!   kindled stop                            stop the running daemon (SIGTERM, waits)
 //!   kindled list                            print the server manifest
 //!   kindled status                          config + local state overview
+//!   kindled doctor [--online]               read-only pre-flight report
+//!   kindled accept-firmware                 re-record the firmware fingerprint
 //!   kindled version                         print version (+ git sha)
 
+#[macro_use]
+mod log;
 mod api;
 mod config;
 mod device;
+mod doctor;
+mod guard;
+#[cfg(feature = "hardening")]
 mod hardening;
+// Without the feature the module still exists, as an inert stub, so the
+// call sites need no cfg; it contains no code that touches the device.
+#[cfg(not(feature = "hardening"))]
+#[path = "hardening_off.rs"]
+mod hardening;
+mod lastsync;
 mod lipc;
 mod lock;
+mod plan;
 mod sdr;
+mod signals;
 mod state;
 mod sync;
 
@@ -25,7 +41,6 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use api::Client;
@@ -54,13 +69,18 @@ fn version_string(package: &str, git_sha: Option<&str>) -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
+    if command == "stop" {
+        return cmd_stop();
+    }
 
     let result = match command {
         "init" => cmd_init(&args[1..]),
-        "sync" => cmd_sync(),
+        "sync" => cmd_sync(&args[1..]),
         "daemon" => cmd_daemon(),
         "list" => cmd_list(),
         "status" => cmd_status(),
+        "doctor" => cmd_doctor(&args[1..]),
+        "accept-firmware" => cmd_accept_firmware(),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -75,7 +95,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("kindled: {message}");
+            logln!("kindled: {message}");
             ExitCode::FAILURE
         }
     }
@@ -86,27 +106,64 @@ fn print_usage() {
         "kindled {}\n\
          usage:\n  \
          kindled init <server-url> <api-token>\n  \
-         kindled sync\n  \
+         kindled sync [--dry-run]\n  \
          kindled daemon\n  \
+         kindled stop\n  \
          kindled list\n  \
          kindled status\n  \
+         kindled doctor [--online]\n  \
+         kindled accept-firmware\n  \
          kindled version",
         version()
     );
 }
 
+/// Loads the config without touching the file (read-only commands).
 fn load_config() -> Result<Config, String> {
     Config::load()
-        .map_err(|e| format!("cannot read {} ({e}); run kindled init", Config::path().display()))
+        .map_err(|e| format!("cannot use {} ({e}); run kindled init", Config::path().display()))
+}
+
+/// The two things a command that acts on the device does before its pass:
+/// the config permission fix-up (it holds the API token) and the log
+/// rotation. Both write to the userstore, so both come AFTER the config was
+/// loaded and validated, the userstore guard passed and no PAUSE file
+/// exists — a paused or unmounted device is left exactly as it is.
+/// `status`, `doctor`, `list` and the dry-run never call this.
+fn housekeeping(config: &Config) {
+    if guard::userstore_check(config).is_err() || guard::locally_paused(config) {
+        return;
+    }
+    // Once per process: a filesystem that cannot hold 0600 would otherwise
+    // get a chmod attempt and a log line on every pass.
+    static TIGHTENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    config::tighten_permissions_once(&TIGHTENED, &config.config_path);
+    rotate_daemon_log(config);
 }
 
 fn cmd_init(args: &[String]) -> Result<(), String> {
     let [server_url, api_token] = args else {
         return Err("usage: kindled init <server-url> <api-token>".into());
     };
+    // `/mnt/us` exists as an empty mount point even when the userstore is
+    // not mounted; writing the config (with the API token) there would put
+    // it on the root filesystem. The nearest existing ancestor of the base
+    // directory must sit on another device than `/`.
+    let base = Config::base_dir();
+    let anchor = guard::nearest_existing(&base)
+        .ok_or_else(|| format!("{} has no existing ancestor", base.display()))?;
+    let root_dev = guard::device_of(Path::new("/")).map_err(|e| format!("cannot stat /: {e}"))?;
+    let anchor_dev = guard::device_of(&anchor).map_err(|e| format!("cannot stat {}: {e}", anchor.display()))?;
+    if anchor_dev == root_dev {
+        return Err(format!(
+            "{} is on the root filesystem: the userstore does not look mounted; nothing written",
+            anchor.display()
+        ));
+    }
     let path = Config::write_initial(server_url, api_token).map_err(|e| e.to_string())?;
     println!("wrote {}", path.display());
 
+    config::tighten_permissions(&path);
     let config = Config::load().map_err(|e| e.to_string())?;
     Client::new(&config)
         .healthz()
@@ -115,24 +172,54 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_sync() -> Result<(), String> {
+fn cmd_sync(args: &[String]) -> Result<(), String> {
+    match args {
+        [] => {}
+        [flag] if flag == "--dry-run" => return plan::run(&load_config()?),
+        _ => return Err("usage: kindled sync [--dry-run]".into()),
+    }
     let config = load_config()?;
+    signals::install();
+    housekeeping(&config);
     let report = sync::run(&config).map_err(|e| e.to_string())?;
+    if report.interrupted {
+        println!("stopped on request; state saved");
+        return Ok(());
+    }
     if report.skipped_locked {
         println!("another sync is running; nothing done");
         return Ok(());
     }
+    if report.halted {
+        println!("stopped: the PAUSE file appeared or the userstore went away; state saved");
+        return Ok(());
+    }
+    if report.skipped_guard {
+        println!("userstore guard failed (see log); nothing done");
+        return Err("userstore guard failed".into());
+    }
+    if report.paused_locally {
+        println!("paused ({} exists); nothing done", guard::pause_file(&config).display());
+        return Ok(());
+    }
+    if report.paused {
+        println!("paused by the server; only the status report was sent");
+    }
     println!(
-        "sync done: {} downloaded, {} removed, {} states pushed, {} states applied, {} errors{}",
+        "sync done: {} downloaded, {} removed, {} states pushed, {} states applied, {} errors, {} skipped{}",
         report.downloaded,
         report.removed,
         report.pushed_states,
         report.applied_states,
         report.errors.len(),
+        report.skipped.len(),
         if report.clippings_pushed { ", clippings uploaded" } else { "" }
     );
+    for (id, reason) in &report.skipped {
+        println!("  skipped {id}: {}", reason.as_str());
+    }
     for error in &report.errors {
-        eprintln!("  error: {error}");
+        logln!("  error: {error}");
     }
     if report.errors.is_empty() {
         Ok(())
@@ -167,53 +254,128 @@ fn rotate_log(log: &Path, max_bytes: u64) -> io::Result<bool> {
     let keep = (|| -> io::Result<()> {
         let mut source = fs::File::open(log)?;
         source.seek(SeekFrom::Start(len - max_bytes))?;
-        let mut target = fs::File::create(&rotated)?;
+        let mut target = state::create_nofollow(Path::new(&rotated))?;
         io::copy(&mut source.take(max_bytes), &mut target)?;
         target.flush()
     })();
 
     // Truncate even when the copy failed (a full userstore is the likely
     // reason, and the oversized log is part of the problem).
-    fs::OpenOptions::new().write(true).open(log)?.set_len(0)?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(log)?
+            .set_len(0)?;
+    }
     keep.map(|()| true)
 }
 
-fn cmd_daemon() -> Result<(), String> {
-    let config = load_config()?;
-    match rotate_log(&Config::base_dir().join("kindled.log"), LOG_MAX_BYTES) {
-        Ok(true) => eprintln!("log rotated (previous tail kept in kindled.log.1)"),
+/// Rotates `kindled.log` when it is over the cap. Cheap (one stat), so the
+/// daemon calls it on every loop iteration and `kindled sync` before it
+/// writes anything.
+fn rotate_daemon_log(config: &Config) {
+    match rotate_log(&config.base_dir.join("kindled.log"), LOG_MAX_BYTES) {
+        Ok(true) => logln!("log rotated (previous tail kept in kindled.log.1)"),
         Ok(false) => {}
-        Err(error) => eprintln!("log rotation incomplete: {error}"),
+        Err(error) => logln!("log rotation incomplete: {error}"),
     }
-    eprintln!(
+}
+
+/// `kindled stop`. Exit status: 0 stopped, 3 no daemon holds the lock (the
+/// KUAL script then falls back to its pidfile), 2 could not stop it.
+fn cmd_stop() -> ExitCode {
+    let outcome = lock::stop_daemon(
+        &lock::daemon_paths(),
+        &lock::proc_is_kindled_daemon,
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+    );
+    match outcome {
+        Ok(lock::Stopped::Gone(pid)) => {
+            println!("daemon (pid {pid}) stopped");
+            ExitCode::SUCCESS
+        }
+        Ok(lock::Stopped::NotRunning(why)) => {
+            println!("no daemon is running ({why})");
+            ExitCode::from(3)
+        }
+        Err(message) => {
+            println!("could not stop the daemon: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_daemon() -> Result<(), String> {
+    // One daemon per device, for its whole life; the lock goes when the
+    // process does, however it ends.
+    let _daemon_lock: std::fs::File = match lock::acquire_daemon(&lock::daemon_paths()) {
+        lock::DaemonLock::Held(file) => file,
+        lock::DaemonLock::Busy(pid) => {
+            return Err(match pid {
+                Some(pid) => format!("another kindled daemon is already running (pid {pid}); exiting"),
+                None => "another kindled daemon is already running; exiting".to_string(),
+            })
+        }
+        // Fail closed: two daemons would interleave deletes and state writes.
+        lock::DaemonLock::Unavailable => {
+            return Err("no daemon lock file could be opened or locked (/var/run, /tmp); \
+                        not starting without the singleton lock"
+                .into());
+        }
+    };
+    signals::install();
+    let config = load_config()?;
+    logln!(
         "kindled {} daemon: polling {} every {}s (fast probe {}s while awake)",
         version(),
         config.server_url,
         config.poll_interval_secs,
         config.fast_poll_secs
     );
-    eprintln!("{}", hardening_notice(&config));
+    for line in startup_notice(&config) {
+        logln!("{line}");
+    }
 
     let mut last_version: Option<u64> = None;
     let mut memory = WakeMemory::default();
     let mut consecutive_failures: u32 = 0;
-    loop {
+    while !signals::stopping() {
+        log::flush_repeats();
+        housekeeping(&config);
+        // True when the pass ended without contacting the server (lock
+        // busy, userstore guard, local PAUSE): no probes either.
+        let mut quiet = false;
         match sync::run(&config) {
             // Another kindled (a manual "Sync now") holds the pass lock: it
             // is doing the work, so this is neither a success to snapshot
-            // nor a failure to back off from.
-            Ok(report) if report.skipped_locked => {}
+            // nor a failure to back off from. The same goes for the
+            // userstore guard and the local PAUSE file: not failures.
+            Ok(report)
+                if report.skipped_locked
+                    || report.skipped_guard
+                    || report.paused_locally
+                    || report.halted =>
+            {
+                quiet = true;
+            }
+            Ok(report) if report.interrupted => break,
             Ok(report) => {
                 if report.downloaded + report.removed + report.pushed_states + report.applied_states > 0 {
-                    eprintln!(
+                    logln!(
                         "sync: {} downloaded, {} removed, {} pushed, {} applied",
                         report.downloaded, report.removed, report.pushed_states, report.applied_states
                     );
                 }
                 for error in &report.errors {
-                    eprintln!("sync error: {error}");
+                    logln!("sync error: {error}");
                 }
                 consecutive_failures = 0;
+                // A server-paused or frozen device is standing still: no
+                // fast poll, so no lipc-get-prop every FAST_POLL seconds.
+                quiet = report.paused || report.frozen;
                 // Snapshot after a successful pass: "unchanged" now means
                 // "a sync would do nothing".
                 last_version = Client::new(&config).queue_version().ok();
@@ -221,24 +383,56 @@ fn cmd_daemon() -> Result<(), String> {
             // Wifi drops are normal Kindle life; keep polling.
             Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                eprintln!("sync failed ({consecutive_failures} in a row): {error}");
+                logln!("sync failed ({consecutive_failures} in a row): {error}");
             }
         }
-        wait_for_work(&config, last_version, &mut memory, consecutive_failures);
+        if signals::stopping() {
+            break;
+        }
+        wait_for_work(&config, last_version, &mut memory, consecutive_failures, quiet);
     }
+    logln!("daemon: stop requested; state is saved, exiting");
+    Ok(())
 }
 
-/// The one line the daemon logs at start about the hardening opt-in.
-fn hardening_notice(config: &Config) -> String {
-    if config.hardening {
-        "hardening: ENABLED (HARDENING=1) — the server's reader/experiment policy will be \
-         applied to /var/local and iptables"
-            .to_string()
+/// What the daemon logs at start about everything that reaches beyond its
+/// own directory. Honest by construction: it lists lipc and the hardening
+/// state instead of claiming "nothing outside the userstore is touched".
+fn startup_notice(config: &Config) -> Vec<String> {
+    let hardening = match (config.hardening, hardening::COMPILED) {
+        (true, true) => "hardening: ENABLED (HARDENING=1) — the server's reader/experiment policy \
+             will be applied to /var/local and iptables on a verified firmware"
+            .to_string(),
+        (true, false) => "hardening: HARDENING=1 is IGNORED — this build has no hardening code".to_string(),
+        (false, true) => {
+            "hardening: disabled (default); compiled in — set HARDENING=1 to opt in".to_string()
+        }
+        (false, false) => "hardening: not compiled into this binary".to_string(),
+    };
+    let lipc = if config.lipc {
+        "lipc: ENABLED (LIPC=1) — lipc-set-prop (library rescan) and lipc-get-prop (awake, \
+         battery) will be run"
     } else {
-        "hardening: disabled (default) — nothing outside the userstore is touched; \
-         set HARDENING=1 in the config to opt in"
-            .to_string()
-    }
+        "lipc: disabled (LIPC=0) — no lipc process is ever spawned; no fast poll, battery from /sys"
+    };
+    vec![
+        "outside the userstore the daemon only reads (/etc, /proc, /sys) and keeps its lock \
+         file on tmpfs (/var/run or /tmp)"
+            .to_string(),
+        lipc.to_string(),
+        hardening,
+        format!(
+            "features: AUTO_DOWNLOAD={} SDR_PUSH={} SDR_APPLY={} REMOVALS={} THUMBNAILS={} \
+             CLIPPINGS={} MIN_FREE_MB={}",
+            u8::from(config.auto_download),
+            u8::from(config.sdr_push),
+            u8::from(config.sdr_apply),
+            u8::from(config.removals),
+            u8::from(config.thumbnails),
+            u8::from(config.clippings),
+            config.min_free_mb
+        ),
+    ]
 }
 
 /// Why `wait_for_work` cut the sleep short — purely for the log line, the
@@ -247,6 +441,8 @@ fn hardening_notice(config: &Config) -> String {
 enum WakeReason {
     ServerVersion,
     LocalSidecar,
+    /// After a failed pass: the server answers a probe again.
+    ServerReachable,
 }
 
 /// What has ALREADY caused an early sync. Without it, anything a pass
@@ -271,32 +467,161 @@ fn backoff_interval(interval: u64, failures: u32) -> u64 {
     interval.saturating_mul(factor)
 }
 
+/// After a failed pass the tick loop may start an early retry once this
+/// many seconds have passed: FAST_POLL for the first failure, doubling per
+/// further failure, never past the backoff interval itself. A server that
+/// answers the cheap probe but fails the real pass is therefore retried ever
+/// less eagerly instead of every 30 s.
+fn retry_floor(tick: u64, failures: u32, backoff: u64) -> u64 {
+    let factor = 1u64 << failures.saturating_sub(1).min(8);
+    tick.saturating_mul(factor).min(backoff)
+}
+
+/// What the tick loop looks at; real in the daemon, scripted in tests.
+trait Ticker {
+    /// Sleeps `secs` (returns early when a stop is requested).
+    fn sleep(&mut self, secs: u64);
+    fn stopping(&self) -> bool;
+    fn awake(&self) -> bool;
+    /// The light queue-version probe; `None` when it fails.
+    fn probe(&self) -> Option<u64>;
+    /// Sidecars newer than the watermarks (a handful of `stat`s).
+    fn pending(&self) -> HashMap<String, u64>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitEnd {
+    /// The whole wait passed: run the regular pass.
+    Elapsed,
+    /// Run a pass now.
+    Wake(WakeReason),
+    Stopped,
+}
+
+/// The wait between two passes, in FAST_POLL ticks.
+///
+/// Normal (no failed pass pending): each tick checks the local sidecars
+/// whether or not the device is awake (the minutes between screen-off and
+/// suspend are when the last reading position gets written); when awake it
+/// also probes the server. A local change is only acted on after a
+/// successful probe — with the network down a pass would just fail — and a
+/// failed probe changes nothing: it is not a failed pass and the same
+/// sidecar triggers again on a later tick. A sidecar change seen while the
+/// device is NOT awake runs a pass directly (no probe, the radio may still
+/// be up for a moment).
+///
+/// After a failed pass the loop keeps ticking instead of sleeping the
+/// whole backoff: when awake it only probes, and the first probe that
+/// succeeds ends the wait (subject to `retry_floor`); while not awake a
+/// local sidecar change does the same. The backoff interval remains the
+/// upper bound.
+fn tick_loop(
+    interval: u64,
+    tick: u64,
+    failures: u32,
+    last_version: Option<u64>,
+    memory: &mut WakeMemory,
+    env: &mut dyn Ticker,
+) -> WaitEnd {
+    let failing = failures > 0;
+    let total = if failing { backoff_interval(interval, failures) } else { interval };
+    let floor = if failing { retry_floor(tick, failures, total) } else { 0 };
+    let mut waited = 0;
+    while waited < total {
+        env.sleep(tick);
+        waited += tick;
+        if env.stopping() {
+            return WaitEnd::Stopped;
+        }
+        let awake = env.awake();
+        if failing {
+            if waited < floor {
+                continue;
+            }
+            if awake {
+                if env.probe().is_some() {
+                    return WaitEnd::Wake(WakeReason::ServerReachable);
+                }
+            } else if local_wake(&env.pending(), memory) {
+                return WaitEnd::Wake(WakeReason::LocalSidecar);
+            }
+            continue;
+        }
+
+        // Free (no network) local check first.
+        let pending = env.pending();
+        let fresh = fresh_sidecars(&pending, memory);
+        if !awake {
+            if fresh {
+                remember_sidecars(&pending, memory);
+                return WaitEnd::Wake(WakeReason::LocalSidecar);
+            }
+            continue;
+        }
+        let probed = env.probe();
+        if fresh {
+            if probed.is_some() {
+                remember_sidecars(&pending, memory);
+                return WaitEnd::Wake(WakeReason::LocalSidecar);
+            }
+            // No network yet: stay in the loop, the sidecar is not spent.
+            continue;
+        }
+        if probed.is_some_and(|version| version_wake(version, last_version, memory)) {
+            return WaitEnd::Wake(WakeReason::ServerVersion);
+        }
+    }
+    WaitEnd::Elapsed
+}
+
+struct RealTicker<'a> {
+    config: &'a Config,
+    state: State,
+}
+
+impl Ticker for RealTicker<'_> {
+    fn sleep(&mut self, secs: u64) {
+        signals::sleep(Duration::from_secs(secs));
+    }
+    fn stopping(&self) -> bool {
+        signals::stopping()
+    }
+    fn awake(&self) -> bool {
+        device::awake(self.config)
+    }
+    fn probe(&self) -> Option<u64> {
+        Client::new(self.config).queue_version().ok()
+    }
+    fn pending(&self) -> HashMap<String, u64> {
+        pending_sidecars(&self.state)
+    }
+}
+
 /// Sleep until the next full sync is due — but while the device is awake,
 /// every FAST_POLL seconds both probe the tiny queue-version endpoint AND
 /// stat the tracked books' `.sdr` sidecars, cutting the wait short as soon
 /// as either the server has something new or the firmware has written a
-/// fresh reading position locally (outbound near-realtime: the device's own
-/// position updates no longer wait for the full POLL_INTERVAL). ~1 KB per
-/// server probe, a handful of `stat`s for the local check, and zero extra
-/// wakeups: a suspended Kindle freezes this process, so probes only ever
-/// run when the radio/CPU is already up.
+/// fresh reading position locally (see `tick_loop` for the exact rules,
+/// including the failed-pass case). ~1 KB per server probe, a handful of
+/// `stat`s for the local check, and zero extra wakeups: a suspended Kindle
+/// freezes this process, so probes only ever run when the radio/CPU is
+/// already up.
 ///
-/// After a failed pass there is no fast path at all: plain sleeps, backed
-/// off (see `backoff_interval`), until a pass succeeds again.
+/// Without LIPC (no way to know the device is awake), with FAST_POLL=0, or
+/// when the guard/PAUSE/lock made the pass `quiet`, there is no tick loop:
+/// one plain sleep, backed off after failed passes.
 fn wait_for_work(
     config: &Config,
     last_version: Option<u64>,
     memory: &mut WakeMemory,
     consecutive_failures: u32,
+    quiet: bool,
 ) {
     let interval = config.poll_interval_secs.max(30);
-    if consecutive_failures > 0 {
-        thread::sleep(Duration::from_secs(backoff_interval(interval, consecutive_failures)));
-        return;
-    }
+    let plain = if quiet { interval } else { backoff_interval(interval, consecutive_failures) };
     let tick = config.fast_poll_secs;
-    if tick == 0 || tick >= interval {
-        thread::sleep(Duration::from_secs(interval));
+    if quiet || !config.lipc || guard::locally_paused(config) || tick == 0 || tick >= interval {
+        signals::sleep(Duration::from_secs(plain));
         return;
     }
 
@@ -305,39 +630,18 @@ fn wait_for_work(
     // state.json while the daemon sleeps — the pass lock only keeps two
     // passes from overlapping. Worst case the stale watermarks cause one
     // early sync that finds nothing to do; `memory` stops it repeating.
-    let state = State::load(&config.state_file);
-
-    let mut waited = 0;
-    while waited < interval {
-        thread::sleep(Duration::from_secs(tick));
-        waited += tick;
-        if !device::awake() {
-            continue;
+    let mut env = RealTicker { config, state: State::load(&config.state_file) };
+    match tick_loop(interval, tick, consecutive_failures, last_version, memory, &mut env) {
+        WaitEnd::Wake(WakeReason::ServerVersion) => {
+            logln!("fast-poll: server version changed — syncing early")
         }
-
-        // Local check first: it's free (no network) and if it already says
-        // "sync now" there's no point spending a probe on the server too.
-        let reason = if local_wake(&pending_sidecars(&state), memory) {
-            Some(WakeReason::LocalSidecar)
-        } else {
-            Client::new(config)
-                .queue_version()
-                .ok()
-                .filter(|version| version_wake(*version, last_version, memory))
-                .map(|_| WakeReason::ServerVersion)
-        };
-
-        if let Some(reason) = reason {
-            match reason {
-                WakeReason::ServerVersion => {
-                    eprintln!("fast-poll: server version changed — syncing early")
-                }
-                WakeReason::LocalSidecar => {
-                    eprintln!("fast-poll: local reading state changed — syncing early")
-                }
-            }
-            return;
+        WaitEnd::Wake(WakeReason::LocalSidecar) => {
+            logln!("fast-poll: local reading state changed — syncing early")
         }
+        WaitEnd::Wake(WakeReason::ServerReachable) => {
+            logln!("fast-poll: server reachable again after a failed pass — retrying early")
+        }
+        WaitEnd::Elapsed | WaitEnd::Stopped => {}
     }
 }
 
@@ -349,6 +653,7 @@ fn pending_sidecars(state: &State) -> HashMap<String, u64> {
     state
         .books
         .iter()
+        .filter(|(_, book)| !book.orphan)
         .filter_map(|(id, book)| {
             let sdr_dir = sdr::sdr_dir_for(&book.path);
             sdr::latest_mtime(&sdr_dir)
@@ -365,13 +670,20 @@ fn pending_sidecars(state: &State) -> HashMap<String, u64> {
 /// does not fire again on the next tick. A book left open with the
 /// firmware touching the sidecar still gets one early sync per new mtime.
 fn local_wake(pending: &HashMap<String, u64>, memory: &mut WakeMemory) -> bool {
-    let fresh = pending
-        .iter()
-        .any(|(id, mtime)| memory.sidecars.get(id) != Some(mtime));
+    let fresh = fresh_sidecars(pending, memory);
     if fresh {
-        memory.sidecars = pending.clone();
+        remember_sidecars(pending, memory);
     }
     fresh
+}
+
+/// Is any pending sidecar at an mtime that has not triggered before?
+fn fresh_sidecars(pending: &HashMap<String, u64>, memory: &WakeMemory) -> bool {
+    pending.iter().any(|(id, mtime)| memory.sidecars.get(id) != Some(mtime))
+}
+
+fn remember_sidecars(pending: &HashMap<String, u64>, memory: &mut WakeMemory) {
+    memory.sidecars = pending.clone();
 }
 
 /// Should a probed queue version cut the wait short? Only when it differs
@@ -404,10 +716,31 @@ fn cmd_status() -> Result<(), String> {
     println!("documents:     {}", config.document_dir.display());
     println!("poll:          {}s", config.poll_interval_secs);
     println!("auto-download: {}", config.auto_download);
-    println!("hardening:     {}", if config.hardening { "ENABLED" } else { "disabled" });
+    println!(
+        "hardening:     {}",
+        match (config.hardening, hardening::COMPILED) {
+            (true, true) => "ENABLED",
+            (true, false) => "requested but not compiled in (ignored)",
+            (false, _) => "disabled",
+        }
+    );
+    println!("features:      {}", sync::features(&config));
+    println!("min free:      {} MB", config.min_free_mb);
+    println!(
+        "pause file:    {}",
+        if guard::locally_paused(&config) { "PRESENT (passes do nothing)" } else { "absent" }
+    );
     println!("version:       {}", version());
 
-    let info = device::collect(&config.document_dir);
+    // No lipc process on a paused device or one whose firmware changed
+    // since it was recorded: those are exactly the states in which the
+    // daemon promises to spawn nothing.
+    let state = State::load(&config.state_file);
+    let firmware_ok = matches!(
+        guard::firmware_gate(state.firmware.as_deref(), device::firmware_version().as_deref()),
+        guard::FirmwareGate::Match
+    );
+    let info = device::collect(&config, config.lipc && !guard::locally_paused(&config) && firmware_ok);
     if let (Some(free), Some(total)) = (info.free_bytes, info.total_bytes) {
         println!(
             "storage:       {:.1} GB free of {:.1} GB",
@@ -422,16 +755,71 @@ fn cmd_status() -> Result<(), String> {
         println!("firmware:      {firmware}");
     }
 
-    let state = State::load(&config.state_file);
-    println!("tracked books: {}", state.books.len());
+    println!("firmware seal: {}", state.firmware.as_deref().unwrap_or("not recorded yet"));
+    let orphans = state.books.values().filter(|book| book.orphan).count();
+    println!("tracked books: {} ({orphans} orphaned: the server no longer lists them)", state.books.len());
     for (id, book) in &state.books {
         let exists = if book.path.exists() { "ok" } else { "MISSING" };
-        println!("  {id}  {}  [{exists}]", book.path.display());
+        let orphan = if book.orphan { " ORPHAN" } else { "" };
+        println!("  {id}  {}  [{exists}]{orphan}", book.path.display());
+    }
+    match fs::read_to_string(lastsync::path(&config)) {
+        Ok(text) => print!("last sync:\n{text}"),
+        Err(_) => println!("last sync:     no pass has been recorded yet"),
     }
 
     match Client::new(&config).healthz() {
         Ok(()) => println!("server health: ok"),
         Err(error) => println!("server health: unreachable ({error})"),
+    }
+    Ok(())
+}
+
+fn cmd_doctor(args: &[String]) -> Result<(), String> {
+    let online = match args {
+        [] => false,
+        [flag] if flag == "--online" => true,
+        _ => return Err("usage: kindled doctor [--online]".into()),
+    };
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(message) => {
+            println!("{:<16} {message}  BLOCK", "config");
+            return Err("doctor found blocking problems".into());
+        }
+    };
+    let fetched = online.then(|| Client::new(&config).manifest().map_err(|e| e.to_string()));
+    let found = doctor::checks(&config, &doctor::Env::real(), fetched.as_ref());
+    if doctor::report(&found) {
+        Ok(())
+    } else {
+        Err("doctor found blocking problems".into())
+    }
+}
+
+/// Re-records the firmware string as the trusted one, ending the
+/// write-refusal that follows a firmware change. A deliberate manual step.
+fn cmd_accept_firmware() -> Result<(), String> {
+    let config = load_config()?;
+    guard::userstore_check(&config).map_err(|reason| format!("userstore guard: {reason}"))?;
+    config::tighten_permissions(&config.config_path);
+    let firmware = device::firmware_version()
+        .ok_or("cannot read the firmware string (/etc/prettyversion.txt); nothing recorded")?;
+    // Not while a pass is mid-flight: it would overwrite state.json.
+    let _lock = match lock::acquire(&lock::default_paths()) {
+        lock::PassLock::Held(file) => file,
+        lock::PassLock::Busy => return Err("a sync is running; try again in a moment".into()),
+        lock::PassLock::Unavailable => {
+            return Err("no usable lock file (/var/run, /tmp); not touching state.json unlocked".into())
+        }
+    };
+    let (mut state, _) = State::load_checked(&config.state_file);
+    let previous = state.firmware.replace(firmware.clone());
+    state.save(&config.state_file).map_err(|e| format!("cannot save state: {e}"))?;
+    match previous {
+        Some(was) if was == firmware => println!("firmware already recorded: {firmware}"),
+        Some(was) => println!("firmware fingerprint {was:?} -> {firmware:?}"),
+        None => println!("firmware fingerprint recorded: {firmware}"),
     }
     Ok(())
 }
@@ -581,16 +969,28 @@ mod tests {
     }
 
     #[test]
-    fn hardening_notice_states_the_mode() {
+    fn startup_notice_is_honest_about_lipc_and_hardening() {
         let dir = temp_dir("notice");
         let path = dir.join("config");
         fs::write(&path, "SERVER_URL=http://h:1\n").unwrap();
         let off = Config::load_from(&path).unwrap();
-        assert!(hardening_notice(&off).contains("disabled"));
+        let text = startup_notice(&off).join("\n");
+        // The old line claimed nothing outside the userstore was touched.
+        assert!(!text.contains("nothing outside the userstore is touched"));
+        assert!(text.contains("lipc: disabled (LIPC=0)"));
+        assert!(text.contains("SDR_APPLY=0"));
+        assert!(text.contains("MIN_FREE_MB=200"));
+        assert!(text.contains("not compiled") || text.contains("disabled (default)"));
 
-        fs::write(&path, "SERVER_URL=http://h:1\nHARDENING=1\n").unwrap();
+        fs::write(&path, "SERVER_URL=http://h:1\nHARDENING=1\nLIPC=1\n").unwrap();
         let on = Config::load_from(&path).unwrap();
-        assert!(hardening_notice(&on).contains("ENABLED"));
+        let text = startup_notice(&on).join("\n");
+        assert!(text.contains("lipc: ENABLED (LIPC=1)"));
+        if hardening::COMPILED {
+            assert!(text.contains("ENABLED (HARDENING=1)"));
+        } else {
+            assert!(text.contains("IGNORED"));
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -632,5 +1032,329 @@ mod tests {
         assert_eq!(fs::read(&log).unwrap(), b"after");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- the tick loop: virtual time, scripted probes ----
+
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    /// A scripted environment. Time is the sum of the `sleep` arguments, so
+    /// nothing here really waits.
+    #[derive(Default)]
+    struct Script {
+        slept: u64,
+        ticks: u32,
+        /// `awake()` per tick (the last value repeats).
+        awake: Vec<bool>,
+        /// `probe()` answers in order (empty = always fails).
+        probes: RefCell<VecDeque<Option<u64>>>,
+        probes_made: RefCell<u32>,
+        pending: HashMap<String, u64>,
+        stop_after_ticks: Option<u32>,
+    }
+
+    impl Ticker for Script {
+        fn sleep(&mut self, secs: u64) {
+            self.slept += secs;
+            self.ticks += 1;
+        }
+        fn stopping(&self) -> bool {
+            self.stop_after_ticks.is_some_and(|n| self.ticks >= n)
+        }
+        fn awake(&self) -> bool {
+            let at = (self.ticks as usize).saturating_sub(1).min(self.awake.len().saturating_sub(1));
+            self.awake.get(at).copied().unwrap_or(true)
+        }
+        fn probe(&self) -> Option<u64> {
+            *self.probes_made.borrow_mut() += 1;
+            self.probes.borrow_mut().pop_front().flatten()
+        }
+        fn pending(&self) -> HashMap<String, u64> {
+            self.pending.clone()
+        }
+    }
+
+    fn script(probes: &[Option<u64>]) -> Script {
+        Script { probes: RefCell::new(probes.iter().copied().collect()), ..Script::default() }
+    }
+
+    fn dirty() -> HashMap<String, u64> {
+        HashMap::from([("book".to_string(), 100)])
+    }
+
+    #[test]
+    fn a_quiet_wait_runs_the_whole_interval_in_ticks() {
+        let mut env = script(&[Some(1)]);
+        env.probes = RefCell::new(std::iter::repeat_n(Some(7), 100).collect());
+        let end = tick_loop(300, 30, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!((env.slept, env.ticks), (300, 10));
+        assert_eq!(*env.probes_made.borrow(), 10);
+    }
+
+    #[test]
+    fn a_new_server_version_wakes_once() {
+        let mut env = script(&[Some(7), Some(8)]);
+        let mut memory = WakeMemory::default();
+        let end = tick_loop(300, 30, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::ServerVersion));
+        assert_eq!(env.ticks, 2);
+    }
+
+    #[test]
+    fn after_a_failed_pass_the_loop_keeps_ticking_and_retries_when_a_probe_succeeds() {
+        // Failed pass #1: backoff would be 300 s. The wifi comes back on the
+        // fourth tick (probes fail, fail, fail, succeed).
+        let mut env = script(&[None, None, None, Some(1)]);
+        let end = tick_loop(300, 30, 1, Some(0), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::ServerReachable));
+        assert_eq!(env.slept, 120); // 4 ticks, not a blind 300 s sleep
+        assert_eq!(*env.probes_made.borrow(), 4);
+    }
+
+    #[test]
+    fn a_failed_probe_never_counts_as_a_failed_pass() {
+        // Nothing but failing probes for the whole backoff: the loop ends
+        // with Elapsed (the regular, backed-off retry) and has no way to
+        // report a failure — only a pass can.
+        let mut env = script(&[]);
+        let end = tick_loop(300, 30, 2, Some(0), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(env.slept, 600); // backoff_interval(300, 2)
+        assert_eq!(*env.probes_made.borrow(), 19); // 20 ticks, none before the 60 s floor
+    }
+
+    #[test]
+    fn the_early_retry_floor_grows_with_failures_and_is_capped() {
+        assert_eq!(retry_floor(30, 1, 300), 30);
+        assert_eq!(retry_floor(30, 2, 600), 60);
+        assert_eq!(retry_floor(30, 3, 1200), 120);
+        assert_eq!(retry_floor(30, 20, 1200), 1200);
+        // Probes before the floor are not even sent.
+        let mut env = script(&[Some(1)]);
+        let end = tick_loop(300, 30, 3, None, &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::ServerReachable));
+        assert_eq!(env.slept, 120);
+        assert_eq!(*env.probes_made.borrow(), 1);
+    }
+
+    #[test]
+    fn a_sidecar_changing_while_the_device_is_not_awake_runs_a_pass_without_a_probe() {
+        let mut env = script(&[]);
+        env.awake = vec![false];
+        env.pending = dirty();
+        let mut memory = WakeMemory::default();
+        let end = tick_loop(300, 30, 0, Some(1), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
+        assert_eq!(env.ticks, 1);
+        assert_eq!(*env.probes_made.borrow(), 0);
+        // The same mtime does not fire again.
+        let mut again = script(&[]);
+        again.awake = vec![false];
+        again.pending = dirty();
+        assert_eq!(tick_loop(300, 30, 0, Some(1), &mut memory, &mut again), WaitEnd::Elapsed);
+    }
+
+    #[test]
+    fn a_local_change_while_awake_waits_for_a_probe_that_works() {
+        // Probe fails twice (no network yet), then succeeds: the sidecar is
+        // acted on at the third tick, and it was not "spent" by the failures.
+        let mut env = script(&[None, None, Some(1)]);
+        env.pending = dirty();
+        let mut memory = WakeMemory::default();
+        let end = tick_loop(300, 30, 0, Some(1), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
+        assert_eq!(env.ticks, 3);
+        assert_eq!(memory.sidecars, dirty());
+    }
+
+    #[test]
+    fn after_a_failed_pass_a_local_change_while_not_awake_also_runs_a_pass() {
+        let mut env = script(&[]);
+        env.awake = vec![false];
+        env.pending = dirty();
+        let end = tick_loop(300, 30, 1, Some(1), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
+        assert_eq!(*env.probes_made.borrow(), 0);
+    }
+
+    #[test]
+    fn a_stop_request_ends_the_wait_at_once() {
+        let mut env = script(&[]);
+        env.stop_after_ticks = Some(2);
+        let end = tick_loop(300, 30, 0, None, &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Stopped);
+        assert_eq!(env.slept, 60);
+    }
+
+    #[test]
+    fn orphaned_books_never_wake_the_fast_poll() {
+        let root = temp_dir("orphan-pending");
+        let (mut state, _) = tracked(&root, 0, 0);
+        assert!(!pending_sidecars(&state).is_empty());
+        for book in state.books.values_mut() {
+            book.orphan = true;
+        }
+        assert!(pending_sidecars(&state).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    // ---- inventory of everything the daemon can reach outside /mnt/us ----
+
+    /// Absolute paths a string literal in non-test code may start with.
+    /// Anything else outside the userstore fails the build until a human
+    /// adds it HERE, on purpose, after thinking about the device.
+    const ALLOWED_PATHS: &[&str] = &[
+        "/", // st_dev of the root, for the userstore guard
+        "/mnt/us", // the userstore itself
+        "/api/", // server URL paths, not filesystem paths
+        "/healthz",
+        "/var/run/kindled.lock", // pass lock, tmpfs
+        "/tmp/kindled.lock",
+        "/var/run/kindled-daemon.lock", // daemon singleton + pid, tmpfs
+        "/tmp/kindled-daemon.lock",
+        "/proc", // `kindled stop` reads /proc/<pid>/cmdline, read-only
+        "/var/run/kindled.pid", // doctor text only: the KUAL script writes it
+        "/tmp/kindled.pid",
+        "/etc/prettyversion.txt", // firmware string, read-only
+        "/etc/version.txt",
+        "/proc/usid", // serial, read-only
+        "/proc/mounts", // doctor, read-only
+        "/sys/class/power_supply", // battery, read-only
+        "/var/local", // hardening.rs only (feature `hardening`)
+        "/var/log/messages", // hardening.rs only, read via grep
+    ];
+
+    /// Programs that may be spawned. `lipc-*` only from lipc.rs behind the
+    /// LIPC switch; the rest only from hardening.rs (feature `hardening`).
+    const ALLOWED_PROGRAMS: &[&str] =
+        &["lipc-set-prop", "lipc-get-prop", "grep", "chattr", "lsattr", "iptables"];
+
+    /// The part of a source file that ships: everything before its test
+    /// module(s), which are always at the end.
+    fn shipped_source(text: &str) -> &str {
+        let cut = ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "]
+            .iter()
+            .filter_map(|marker| text.find(marker))
+            .min()
+            .unwrap_or(text.len());
+        &text[..cut]
+    }
+
+    fn rust_files() -> Vec<(String, String)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read_to_string(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The string literals of a source text, skipping comment lines.
+    fn string_literals(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for line in source.lines() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            // Drop a trailing `// comment` (no URL-in-literal here uses it).
+            let code = line.split(" // ").next().unwrap_or(line);
+            let mut parts = code.split('"');
+            parts.next();
+            for (i, part) in parts.enumerate() {
+                if i % 2 == 0 {
+                    found.push(part.to_string());
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn no_absolute_path_outside_the_userstore_appears_unlisted() {
+        let mut offenders = Vec::new();
+        let mut seen_userstore = false;
+        for (file, text) in rust_files() {
+            for literal in string_literals(shipped_source(&text)) {
+                let looks_like_path = literal.starts_with('/')
+                    && literal.len() > 1
+                    && literal[1..].chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && !literal.contains(' ');
+                if literal == "/" || looks_like_path {
+                    seen_userstore |= literal.starts_with("/mnt/us");
+                    let allowed = ALLOWED_PATHS.iter().any(|ok| {
+                        literal == *ok
+                            || (*ok != "/" && literal.starts_with(&format!("{}/", ok.trim_end_matches('/'))))
+                    });
+                    if !allowed {
+                        offenders.push(format!("{file}: {literal:?}"));
+                    }
+                }
+            }
+        }
+        assert!(seen_userstore, "the scanner found no /mnt/us literal: it is broken");
+        assert!(
+            offenders.is_empty(),
+            "absolute paths outside /mnt/us that are not in ALLOWED_PATHS: {offenders:#?}"
+        );
+    }
+
+    #[test]
+    fn only_listed_programs_are_ever_spawned() {
+        let mut programs = std::collections::BTreeSet::new();
+        let mut offenders = Vec::new();
+        for (file, text) in rust_files() {
+            let source = shipped_source(&text);
+            for marker in ["Command::new(", "run_ok(", "run_capture("] {
+                for chunk in source.split(marker).skip(1) {
+                    let arg: String = chunk.chars().take_while(|c| *c != ')' && *c != ',').collect();
+                    let arg = arg.trim();
+                    // Definitions (`fn run_ok(program: &str`) and variables
+                    // are not call sites with a literal; a variable handed
+                    // to Command::new is only fine inside a helper that is
+                    // itself called with literals (checked by the marker
+                    // search above).
+                    if let Some(name) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
+                        programs.insert(name.to_string());
+                        if !ALLOWED_PROGRAMS.contains(&name) {
+                            offenders.push(format!("{file}: {name}"));
+                        }
+                    } else if marker == "Command::new(" && arg != "program" {
+                        offenders.push(format!("{file}: Command::new({arg})"));
+                    }
+                }
+            }
+        }
+        assert!(programs.contains("lipc-set-prop"), "scanner is broken: {programs:?}");
+        assert!(
+            offenders.is_empty(),
+            "programs spawned that are not in ALLOWED_PROGRAMS: {offenders:#?}"
+        );
+    }
+
+    #[test]
+    fn lipc_programs_are_only_spawned_from_lipc_rs() {
+        for (file, text) in rust_files() {
+            // doctor.rs only LOOKS the names up in PATH (never executes);
+            // `only_listed_programs_are_ever_spawned` covers what spawns.
+            if file == "lipc.rs" || file == "doctor.rs" {
+                continue;
+            }
+            for literal in string_literals(shipped_source(&text)) {
+                assert!(
+                    !literal.starts_with("lipc-"),
+                    "{file} mentions {literal:?}: lipc must go through lipc.rs (LIPC switch)"
+                );
+            }
+        }
     }
 }

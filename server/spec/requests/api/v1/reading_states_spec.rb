@@ -20,6 +20,27 @@ RSpec.describe "API v1 reading states", type: :request do
       expect(File.binread(state.absolute_path)).to eq("sdr-bundle-bytes")
     end
 
+    it "answers ok with the mtime and the sha256 of the stored body" do
+      put "/api/v1/books/#{book.public_id}/reading_state",
+        params: "sdr-bundle-bytes",
+        headers: headers.merge("X-Sdr-Mtime" => "1752150000")
+
+      expect(response.parsed_body).to eq(
+        "ok" => true, "mtime" => 1_752_150_000, "sha256" => Digest::SHA256.hexdigest("sdr-bundle-bytes")
+      )
+    end
+
+    it "clamps an mtime from the future to the server clock plus the tolerated skew" do
+      far = 1.year.from_now.to_i
+      put "/api/v1/books/#{book.public_id}/reading_state", params: "sdr-bundle-bytes",
+        headers: headers.merge("X-Sdr-Mtime" => far.to_s)
+
+      expect(response).to have_http_status(:ok)
+      stored = book.reading_states.find_by(device: device).content_mtime.to_i
+      expect(stored).to be <= Time.current.to_i + Device::CLOCK_SKEW_WARNING_SECS
+      expect(response.parsed_body["mtime"]).to eq(stored)
+    end
+
     it "requires the X-Sdr-Mtime header" do
       put "/api/v1/books/#{book.public_id}/reading_state",
         params: "sdr-bundle-bytes", headers: headers

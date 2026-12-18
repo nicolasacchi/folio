@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_17_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_18_120002) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -125,6 +125,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_17_120000) do
     t.datetime "removed_at"
     t.datetime "updated_at", null: false
     t.string "variant", default: "auto", null: false
+    t.boolean "disambiguated"
     t.index ["book_id", "device_id"], name: "index_deliveries_on_book_id_and_device_id", unique: true
     t.index ["book_id"], name: "index_deliveries_on_book_id"
     t.index ["device_id", "evict_requested_at"], name: "index_deliveries_on_device_active", where: "removed_at IS NULL"
@@ -142,6 +143,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_17_120000) do
     t.integer "removed_count", default: 0, null: false
     t.integer "sdr_applied_count", default: 0, null: false
     t.integer "sdr_pushed_count", default: 0, null: false
+    t.json "error_messages"
+    t.json "skipped"
     t.index ["device_id", "created_at"], name: "index_device_syncs_on_device_id_and_created_at"
     t.index ["device_id"], name: "index_device_syncs_on_device_id"
   end
@@ -170,6 +173,11 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_17_120000) do
     t.string "token_digest", null: false
     t.bigint "total_bytes"
     t.datetime "updated_at", null: false
+    t.boolean "paused", default: false, null: false
+    t.boolean "daemon_paused"
+    t.integer "clock_skew_secs"
+    t.json "daemon_features"
+    t.json "orphans"
     t.index ["kind"], name: "index_devices_on_kind"
     t.index ["main_user_id"], name: "index_devices_on_main_user_id"
     t.index ["token_digest"], name: "index_devices_on_token_digest", unique: true

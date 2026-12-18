@@ -5,7 +5,8 @@
 use std::ffi::CString;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use crate::config::Config;
+use crate::lipc;
 
 #[derive(Debug, Default)]
 pub struct DeviceInfo {
@@ -16,15 +17,17 @@ pub struct DeviceInfo {
     pub serial: Option<String>,
 }
 
-pub fn collect(document_dir: &Path) -> DeviceInfo {
-    let (free_bytes, total_bytes) = match statvfs(document_dir) {
+/// `allow_lipc` is false for passes that must not spawn anything (paused,
+/// frozen): the battery then comes from /sys only.
+pub fn collect(config: &Config, allow_lipc: bool) -> DeviceInfo {
+    let (free_bytes, total_bytes) = match statvfs(&config.document_dir) {
         Some(pair) => (Some(pair.0), Some(pair.1)),
         None => (None, None),
     };
     DeviceInfo {
         free_bytes,
         total_bytes,
-        battery_percent: battery_percent(),
+        battery_percent: battery_percent(config, allow_lipc),
         firmware_version: firmware_version(),
         serial: serial(),
     }
@@ -41,7 +44,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 // The `as u64` casts are no-ops on a 64-bit host but required on the
 // 32-bit armv7 device, where these libc fields are narrower.
 #[allow(clippy::unnecessary_cast)]
-fn statvfs(path: &Path) -> Option<(u64, u64)> {
+pub fn statvfs(path: &Path) -> Option<(u64, u64)> {
     let c_path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) };
@@ -53,9 +56,13 @@ fn statvfs(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// The powerd LIPC property is authoritative on every firmware we have
-/// seen (verified on 5.19.2); /sys is the fallback.
-fn battery_percent() -> Option<i64> {
-    if let Some(output) = run_capture("lipc-get-prop", &["com.lab126.powerd", "battLevel"]) {
+/// seen (verified on 5.19.2); /sys is the fallback and the only source with
+/// `LIPC=0` (a plain file read — nothing is spawned).
+fn battery_percent(config: &Config, allow_lipc: bool) -> Option<i64> {
+    let from_lipc = allow_lipc
+        .then(|| lipc::get_prop(config, "com.lab126.powerd", "battLevel"))
+        .flatten();
+    if let Some(output) = from_lipc {
         if let Ok(level) = output.trim().parse::<i64>() {
             return Some(level);
         }
@@ -70,7 +77,7 @@ fn battery_percent() -> Option<i64> {
     None
 }
 
-fn firmware_version() -> Option<String> {
+pub fn firmware_version() -> Option<String> {
     for path in ["/etc/prettyversion.txt", "/etc/version.txt"] {
         if let Ok(text) = fs::read_to_string(path) {
             let line = text.lines().next().unwrap_or("").trim();
@@ -93,21 +100,21 @@ fn serial() -> Option<String> {
     }
 }
 
-fn run_capture(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
-
 /// Is the device awake (screen on, radio likely up)? The fast-poll loop
 /// only probes the server in this state — a suspended Kindle freezes the
 /// process anyway, and screen-saver dozing shouldn't keep the radio busy.
-/// Off-device (no lipc) this says awake, which is right for dev boxes.
-pub fn awake() -> bool {
-    match run_capture("lipc-get-prop", &["com.lab126.powerd", "state"]) {
-        Some(state) => state.trim().eq_ignore_ascii_case("active"),
+///
+/// Asks powerd through lipc. With `LIPC=0` there is no way to ask, so the
+/// answer is a firm "not awake": the daemon then sticks to the plain
+/// POLL_INTERVAL schedule (no fast poll) instead of guessing. When lipc is
+/// on but the call fails (binary missing, dev host) it says awake, which is
+/// right for dev boxes and harmless on a device.
+pub fn awake(config: &Config) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    match lipc::get_prop(config, "com.lab126.powerd", "state") {
+        Some(state) => state.eq_ignore_ascii_case("active"),
         None => true,
     }
 }
@@ -134,7 +141,20 @@ mod tests {
 
     #[test]
     fn collect_never_panics_off_device() {
-        let info = collect(Path::new("/tmp"));
+        let config = Config::defaults("http://h:1", Path::new("/tmp"), Path::new("/tmp"));
+        let info = collect(&config, false);
         assert!(info.total_bytes.is_some());
+    }
+
+    #[test]
+    fn awake_is_false_without_lipc_and_spawns_nothing() {
+        let config = Config::defaults("http://h:1", Path::new("/tmp"), Path::new("/tmp"));
+        let before = lipc::SPAWNS.with(|n| n.get());
+        assert!(!awake(&config));
+        assert_eq!(lipc::SPAWNS.with(|n| n.get()), before);
+
+        let mut on = config;
+        on.lipc = true;
+        assert!(awake(&on)); // lipc unavailable (stubbed in tests) -> awake
     }
 }

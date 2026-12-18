@@ -3,7 +3,7 @@
 //! archives of that directory, exchanged with the server.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,13 +40,87 @@ pub fn latest_mtime(dir: &Path) -> Option<u64> {
     newest
 }
 
+/// Largest bundle the server accepts (and the largest one we upload or
+/// fetch): 20 MiB.
+pub const MAX_BUNDLE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Largest total size a restored bundle may declare, whatever the free space.
+pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Error planted in the encoder's output when the bundle outgrows its cap.
+#[derive(Debug)]
+struct CapExceeded;
+
+impl std::fmt::Display for CapExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "bundle larger than the cap")
+    }
+}
+
+impl std::error::Error for CapExceeded {}
+
+/// A `Vec` sink that refuses to grow past `cap` bytes.
+struct CappedVec {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl io::Write for CappedVec {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len() + data.len() > self.cap {
+            return Err(io::Error::other(CapExceeded));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The first symbolic link found anywhere inside `dir`, if any.
+fn find_link(dir: &Path) -> Option<PathBuf> {
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path).ok()?.file_type();
+        if kind.is_symlink() {
+            return Some(path);
+        }
+        if kind.is_dir() {
+            if let Some(found) = find_link(&path) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Tars and gzips the sidecar directory. Entry paths are relative to the
 /// directory itself, so bundles restore cleanly next to any book file.
-pub fn pack(dir: &Path) -> io::Result<Vec<u8>> {
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+/// `Ok(None)` means the compressed bundle would exceed `max_bytes`: packing
+/// stops there, so memory use is bounded by the cap.
+pub fn pack(dir: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    if let Some(link) = find_link(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is a link inside the sidecar; not uploading it", link.display()),
+        ));
+    }
+    let encoder = GzEncoder::new(CappedVec { buf: Vec::new(), cap: max_bytes }, Compression::default());
     let mut archive = tar::Builder::new(encoder);
-    archive.append_dir_all(".", dir)?;
-    archive.into_inner()?.finish()
+    // A link inside a sidecar is archived as a link, never followed: the
+    // upload must not carry whatever a planted link points at.
+    archive.follow_symlinks(false);
+    let packed = archive
+        .append_dir_all(".", dir)
+        .and_then(|()| archive.into_inner())
+        .and_then(|encoder| encoder.finish());
+    match packed {
+        Ok(sink) => Ok(Some(sink.buf)),
+        Err(error) if error.get_ref().is_some_and(|inner| inner.is::<CapExceeded>()) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Restores a bundle into the sidecar directory, atomically. The bundle is
@@ -60,22 +134,42 @@ pub fn pack(dir: &Path) -> io::Result<Vec<u8>> {
 /// a corrupt/truncated bundle, a tar-slip entry, a mid-unpack I/O error —
 /// leaves the existing sidecar completely untouched. The conflict policy is
 /// latest-wins but never destroy local state without a backup.
+#[cfg(test)]
 pub fn unpack(bundle: &[u8], dir: &Path) -> io::Result<Option<PathBuf>> {
-    validate_bundle(bundle).map_err(|error| {
-        eprintln!("sdr unpack for {} rejected: {error}", dir.display());
+    unpack_limited(bundle, dir, MAX_UNPACKED_BYTES)
+}
+
+/// [`unpack`], refusing a bundle that declares more than `max_unpacked`
+/// bytes in total (the caller passes the free space minus its reserve).
+pub fn unpack_limited(
+    bundle: &[u8],
+    dir: &Path,
+    max_unpacked: u64,
+) -> io::Result<Option<PathBuf>> {
+    validate_bundle(bundle, max_unpacked).map_err(|error| {
+        logln!("sdr unpack for {} rejected: {error}", dir.display());
         error
     })?;
 
+    // Never `create_dir_all`: if the userstore went away since the caller
+    // looked, that would rebuild DOCUMENT_DIR on whatever lies under the
+    // mount point. The parent is the folder the book lives in; it exists or
+    // there is nothing to restore next to.
     let parent = dir.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    if !parent.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} does not exist; not creating it", parent.display()),
+        ));
+    }
     let scratch = scratch_path(dir);
     // A stale scratch dir from a previous killed attempt would collide.
     let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch)?;
+    fs::create_dir(&scratch)?;
 
-    if let Err(error) = unpack_into(bundle, &scratch) {
+    if let Err(error) = unpack_into(bundle, &scratch, max_unpacked) {
         let _ = fs::remove_dir_all(&scratch);
-        eprintln!(
+        logln!(
             "sdr unpack for {} failed ({error}); leaving existing sidecar untouched",
             dir.display()
         );
@@ -250,24 +344,65 @@ fn scratch_path(dir: &Path) -> PathBuf {
     ))
 }
 
-fn unpack_into(bundle: &[u8], scratch: &Path) -> io::Result<()> {
-    let mut archive = tar::Archive::new(GzDecoder::new(bundle));
-    archive.unpack(scratch)
+/// How much of the decompressed stream is ever read: the budget plus room
+/// for tar's own headers and padding. A gzip bomb is cut off here, during
+/// the scan as much as during the unpack.
+fn read_limit(max_unpacked: u64) -> u64 {
+    max_unpacked.saturating_mul(2).saturating_add(1024 * 1024)
 }
 
-/// Pre-scans every entry in the bundle before extraction: rejects absolute
-/// paths, any `..` component (tar-slip), and any symlink/hardlink entry
-/// (a `.sdr` sidecar is plain files and directories only — a link entry has
-/// no legitimate use here and, if followed later, could point outside the
-/// sidecar). `tar` itself already skips `..`/absolute entries on unpack
-/// (see its crate-level `# Security` docs), but that's "silently drop the
-/// bad entry and keep going" — this is a fail-closed check that rejects the
-/// whole bundle instead, before anything is written to disk.
-fn validate_bundle(bundle: &[u8]) -> io::Result<()> {
-    let mut archive = tar::Archive::new(GzDecoder::new(bundle));
+fn open_archive(bundle: &[u8], max_unpacked: u64) -> tar::Archive<io::Take<GzDecoder<&[u8]>>> {
+    tar::Archive::new(GzDecoder::new(bundle).take(read_limit(max_unpacked)))
+}
+
+/// Extracts entry by entry (each already vetted by [`validate_bundle`]),
+/// counting the bytes the entries really carry and stopping past the budget
+/// — the budget is enforced while writing, not only by the pre-scan.
+fn unpack_into(bundle: &[u8], scratch: &Path, max_unpacked: u64) -> io::Result<()> {
+    let mut archive = open_archive(bundle, max_unpacked);
+    let mut written: u64 = 0;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        written = written.saturating_add(entry.size());
+        if written > max_unpacked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bundle carries more than {max_unpacked} bytes uncompressed"),
+            ));
+        }
+        if !entry.unpack_in(scratch)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bundle entry would land outside the sidecar directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-scans every entry in the bundle before extraction: rejects a total
+/// size over `max_unpacked` (the EFFECTIVE size — a PAX `size` record
+/// overrides the ustar field, and tar extracts by the former), absolute
+/// paths, any `..` component (tar-slip), and anything that is not a plain
+/// file or directory: a `.sdr` sidecar has no legitimate use for links,
+/// devices or sparse files. `tar` itself already skips `..`/absolute
+/// entries on unpack (see its crate-level `# Security` docs), but that's
+/// "silently drop the bad entry and keep going" — this is a fail-closed
+/// check that rejects the whole bundle instead, before anything is written
+/// to disk.
+fn validate_bundle(bundle: &[u8], max_unpacked: u64) -> io::Result<()> {
+    let mut archive = open_archive(bundle, max_unpacked);
     let entries = archive.entries()?;
+    let mut declared: u64 = 0;
     for entry in entries {
         let entry = entry?;
+        declared = declared.saturating_add(entry.size());
+        if declared > max_unpacked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bundle declares more than {max_unpacked} bytes uncompressed"),
+            ));
+        }
         let path = entry.path()?;
         if !is_contained_relative_path(&path) {
             return Err(io::Error::new(
@@ -276,10 +411,10 @@ fn validate_bundle(bundle: &[u8]) -> io::Result<()> {
             ));
         }
         let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
+        if !(kind.is_file() || kind.is_dir() || kind.is_contiguous()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("bundle contains an unexpected link entry: {}", path.display()),
+                format!("bundle contains an unexpected entry type: {}", path.display()),
             ));
         }
     }
@@ -322,7 +457,7 @@ mod tests {
         fs::write(sdr.join("Book.mbp1"), b"progress-bytes").unwrap();
         fs::write(sdr.join("Book.mbs"), b"more-state").unwrap();
 
-        let bundle = pack(&sdr).unwrap();
+        let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
         assert!(!bundle.is_empty());
 
         // Restore into a fresh location.
@@ -378,6 +513,31 @@ mod tests {
     }
 
     #[test]
+    fn link_entries_in_a_bundle_are_rejected_and_the_sidecar_is_untouched() {
+        for (tag, kind) in [("symlink", tar::EntryType::Symlink), ("hardlink", tar::EntryType::Link)] {
+            let root = temp_dir(&format!("tar-{tag}"));
+            let sdr = root.join("Book.sdr");
+            fs::create_dir_all(&sdr).unwrap();
+            fs::write(sdr.join("Book.mbp1"), b"original").unwrap();
+
+            let encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(0o644);
+            builder.append_link(&mut header, "link", "/etc/passwd").unwrap();
+            let bundle = builder.into_inner().unwrap().finish().unwrap();
+
+            let error = unpack(&bundle, &sdr).unwrap_err();
+            assert!(error.to_string().contains("unexpected entry type"), "{tag}: {error}");
+            assert_eq!(fs::read(sdr.join("Book.mbp1")).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "{tag}: leftovers");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
     fn tar_slip_parent_dir_entry_is_rejected_and_sidecar_untouched() {
         let root = temp_dir("tarslip-parent");
         let sdr = root.join("Book.sdr");
@@ -416,7 +576,7 @@ mod tests {
         fs::create_dir_all(&sdr).unwrap();
         fs::write(sdr.join("Book.mbp1"), b"original").unwrap();
 
-        let good = pack(&sdr).unwrap();
+        let good = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
         let truncated = &good[..good.len() / 2];
         assert!(unpack(truncated, &sdr).is_err());
 
@@ -455,7 +615,7 @@ mod tests {
         let root = temp_dir("backup-name");
         let sdr = root.join("My.Book v2.sdr");
         dir_with_file(&sdr);
-        let bundle = pack(&sdr).unwrap();
+        let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
         let backup = unpack(&bundle, &sdr).unwrap().expect("backup created");
 
         let found = backups_of(&sdr);
@@ -648,5 +808,112 @@ mod tests {
         assert_eq!(scratch.parent(), Some(Path::new("/docs")));
         let name = scratch.file_name().unwrap().to_str().unwrap().to_string();
         assert!(is_scratch_name(&name));
+    }
+
+    #[test]
+    fn pack_stops_at_its_cap_instead_of_buffering_everything() {
+        let root = temp_dir("pack-cap");
+        let sdr = root.join("Big.sdr");
+        fs::create_dir_all(&sdr).unwrap();
+        // Incompressible-ish bytes so the compressed size stays large.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let noise: Vec<u8> = (0..200_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect();
+        fs::write(sdr.join("Big.mbs"), &noise).unwrap();
+
+        assert!(pack(&sdr, 10_000).unwrap().is_none());
+        let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().expect("fits");
+        assert!(bundle.len() > 10_000);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unpack_refuses_a_bundle_declaring_more_than_the_limit() {
+        let root = temp_dir("unpack-limit");
+        let sdr = root.join("Book.sdr");
+        fs::create_dir_all(&sdr).unwrap();
+        fs::write(sdr.join("Book.mbs"), vec![0u8; 100_000]).unwrap(); // compresses to ~nothing
+        let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
+        assert!(bundle.len() < 10_000);
+
+        let target = root.join("Restored.sdr");
+        let error = unpack_limited(&bundle, &target, 50_000).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!target.exists(), "nothing is written for a refused bundle");
+        assert!(unpack_limited(&bundle, &target, 200_000).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unpack_never_builds_a_missing_parent_tree() {
+        // The userstore went away between the caller's check and the unpack:
+        // only the mount point is left. Nothing may be created beneath it.
+        let root = temp_dir("unpack-no-parent");
+        let sdr = root.join("source.sdr");
+        fs::create_dir_all(&sdr).unwrap();
+        fs::write(sdr.join("Book.mbs"), b"x").unwrap();
+        let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
+
+        let target = root.join("documents").join("PrivateCloud").join("Book.sdr");
+        let error = unpack_limited(&bundle, &target, MAX_UNPACKED_BYTES).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!root.join("documents").exists(), "no directory may be created");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tar.gz whose single entry says `size 0` in its ustar header but
+    /// carries a PAX `size` record of `pax_size` bytes, followed by that many
+    /// zero bytes: tar extracts by the PAX size.
+    fn pax_size_bundle(pax_size: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("size", pax_size.to_string().as_bytes())])
+            .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_path("big.bin").unwrap();
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder.append(&header, io::empty()).unwrap();
+        builder.get_mut().write_all(&vec![0u8; pax_size]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn a_pax_size_record_cannot_smuggle_past_the_unpack_budget() {
+        let root = temp_dir("unpack-pax");
+        let bundle = pax_size_bundle(1024 * 1024);
+        let target = root.join("Book.sdr");
+
+        let error = unpack_limited(&bundle, &target, 1024).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "no scratch dir left behind");
+        // The same bundle is fine with a budget that covers it.
+        assert!(unpack_limited(&bundle, &target, 2 * 1024 * 1024).is_ok());
+        assert_eq!(fs::metadata(target.join("big.bin")).unwrap().len(), 1024 * 1024);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sidecar_with_a_link_in_it_is_not_packed() {
+        let root = temp_dir("pack-link");
+        let sdr = root.join("Book.sdr");
+        fs::create_dir_all(&sdr).unwrap();
+        fs::write(root.join("secret.txt"), b"not a sidecar file").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), sdr.join("planted")).unwrap();
+        assert!(pack(&sdr, MAX_BUNDLE_BYTES).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -60,6 +60,18 @@ class Device < ApplicationRecord
     # Telemetry only — never fail a request because this write was locked out.
   end
 
+  # Beyond this the device's clock disagrees with the server enough to
+  # confuse "latest reading state wins" (sidecar mtimes) and token/TLS checks.
+  CLOCK_SKEW_WARNING_SECS = 120
+
+  def clock_skewed?
+    clock_skew_secs.present? && clock_skew_secs.abs > CLOCK_SKEW_WARNING_SECS
+  end
+
+  # Names of the daemon features its config reports as on / off.
+  def enabled_daemon_features = (daemon_features || {}).select { |_, on| on }.keys
+  def disabled_daemon_features = (daemon_features || {}).reject { |_, on| on }.keys
+
   def storage_known? = free_bytes.present? && total_bytes.present? && total_bytes.positive?
 
   def used_bytes
@@ -85,6 +97,70 @@ class Device < ApplicationRecord
 
   def eviction_plan
     Library::EvictionPlanner.new(self).plan
+  end
+
+  # book_id => the filename this device is told to store each active
+  # delivery under (manifest items, removals and the file download's
+  # Content-Disposition all use this one map). Two books on one Kindle must
+  # never share a destination or a sidecar: the daemon derives the .sdr and
+  # .part names from the filename stem, and the Kindle's userstore is a
+  # case-insensitive FAT volume, so uniqueness is judged on the lowercased
+  # stem.
+  #
+  # A name is STICKY: whether a delivery carries the " [<first 6 of
+  # public_id>]" suffix is decided once — when it becomes active with a Kindle
+  # file (Delivery#claim_filename), or, if the book had no file yet or the row
+  # predates the column (NULL), the first time a name exists for it, in
+  # creation order against the rows already decided here — and stored. It is
+  # kept until the delivery is removed. Deriving it from creation order on
+  # every request would rename a book already on the Kindle whenever another
+  # delivery was removed, re-sent or converted — and the daemon would
+  # overwrite or orphan it. If a stored plain name has since come to share a
+  # stem with another delivery (a changed variant or file), the later one is
+  # suffixed for as long as that lasts: two books never share a destination.
+  def delivery_filenames(except: nil)
+    rows = deliveries.active.includes(book: :book_files).order(:created_at, :id).to_a
+    rows.reject! { |delivery| delivery.book_id == except.book_id } if except
+    names = {}
+    taken = Set.new
+    plain_name = lambda do |delivery|
+      delivery.book.kindle_file&.delivery_filename(variant: delivery.variant).presence
+    end
+    suffixed = lambda do |delivery, name|
+      extension = File.extname(name)
+      "#{File.basename(name, extension)} [#{delivery.book.public_id.to_s.first(6)}]#{extension}"
+    end
+    claim = lambda do |delivery, name|
+      taken << filename_stem_key(name)
+      names[delivery.book_id] = name
+    end
+
+    # Suffixed ones first: they never claim a plain name.
+    rows.select { |delivery| delivery.disambiguated == true }.each do |delivery|
+      name = plain_name.(delivery)
+      claim.(delivery, suffixed.(delivery, name)) if name
+    end
+    # Then the plain ones decided earlier, then the undecided ones in creation
+    # order, which get their decision stored. Deciding after the others means
+    # an undecided older row can never take a plain name from a book already
+    # sitting on the Kindle.
+    decided_plain, undecided = rows.reject { |delivery| delivery.disambiguated == true }
+                                   .partition { |delivery| !delivery.disambiguated.nil? }
+    (decided_plain + undecided).each do |delivery|
+      name = plain_name.(delivery)
+      next unless name
+
+      collides = taken.include?(filename_stem_key(name))
+      delivery.update_columns(disambiguated: collides) if delivery.disambiguated.nil?
+      claim.(delivery, collides ? suffixed.(delivery, name) : name)
+    end
+    names
+  end
+
+  # Does another active delivery already hold a file name with this stem?
+  def filename_stem_taken?(name, except: nil)
+    key = filename_stem_key(name)
+    delivery_filenames(except: except).values.any? { |held| filename_stem_key(held) == key }
   end
 
   # The reader/experiment policy the manifest carries to the daemon, which
@@ -131,14 +207,26 @@ class Device < ApplicationRecord
   # full syncs to get near-realtime pickup without full manifest polls.
   def queue_version
     book_ids = deliveries.active.select(:book_id)
-    [
+    states = ReadingState.where(book_id: book_ids)
+    # Same consent filter as the manifest: web-reader write-backs do not
+    # wake a device that did not opt in to them.
+    states = states.where.not(device_id: Device.web.select(:id)) unless reader_writeback?
+    newest = [
       deliveries.maximum(:updated_at),
       BookFile.where(book_id: book_ids).maximum(:updated_at),
-      ReadingState.where(book_id: book_ids).maximum(:updated_at)
+      states.maximum(:updated_at)
     ].compact.max.to_i
+    # The pause switch is part of the fingerprint (low bit), so a pause can be
+    # picked up by the daemon's next probe (LIPC=1 with the fast poll on)
+    # instead of its next full pass. An unpause is not hurried: a daemon that
+    # saw `paused` sleeps one plain poll interval. Not `updated_at`: every
+    # status report touches that.
+    (newest * 2) + (paused? ? 1 : 0)
   end
 
   private
+
+  def filename_stem_key(name) = File.basename(name, ".*").downcase
 
   def main_user_only_on_physical
     return if kind == "kindle"
