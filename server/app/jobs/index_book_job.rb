@@ -37,7 +37,8 @@ class IndexBookJob < ApplicationJob
     return nil unless book.fulltext_enabled?
     return nil unless Calibre.available?
 
-    by_format = book.book_files.index_by(&:format)
+    # Protected files are never read for text.
+    by_format = book.usable_files.index_by(&:format)
     source = TEXT_SOURCE_PREFERENCE.filter_map { |format| by_format[format] }.first
     return nil unless source
 

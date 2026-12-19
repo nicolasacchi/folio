@@ -12,6 +12,14 @@ module BooksHelper
     end
   end
 
+  # What Folio does (and does not do) with a DRM-protected file. Shown on the
+  # book page and in the reader.
+  def drm_explanation
+    "This file is protected by DRM. Folio keeps it exactly as it is and lets you download that same file, " \
+      "but it will not convert it, open it in the reader, index its text, or send it to a Kindle, and it never " \
+      "tries to remove the protection. DRM-free or watermarked copies of the book work normally."
+  end
+
   def format_size(bytes)
     number_to_human_size(bytes, precision: 2)
   end

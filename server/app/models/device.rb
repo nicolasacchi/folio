@@ -124,7 +124,7 @@ class Device < ApplicationRecord
     names = {}
     taken = Set.new
     plain_name = lambda do |delivery|
-      delivery.book.kindle_file&.delivery_filename(variant: delivery.variant).presence
+      (delivery.book.kindle_file || delivery.book.protected_kindle_file)&.delivery_filename(variant: delivery.variant).presence
     end
     suffixed = lambda do |delivery, name|
       extension = File.extname(name)

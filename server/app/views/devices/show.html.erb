@@ -235,6 +235,7 @@
       <span class="grow small">
         <%= link_to delivery.book.title, book_path(delivery.book) %>
         <% if (file = delivery.book.kindle_file) %><span class="muted">· <%= format_size(file.size) %></span>
+        <% elsif delivery.book.drm_protected_files.any? %><span class="stamp stamp--failed" title="Folio does not deliver DRM-protected files">DRM-protected</span>
         <% else %><span class="stamp stamp--failed" title="No Kindle-readable file yet — conversion should be queued">no file</span><% end %>
       </span>
       <%= button_to "✕", delivery_path(delivery), method: :delete, class: "btn btn--quiet", title: "Remove from queue" %>

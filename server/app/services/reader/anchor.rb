@@ -85,6 +85,9 @@ module Reader
     # -- disk cache, content-addressed by book_file's sha256 -------------
 
     def load_or_build(book_file)
+      # Never reads a DRM-protected file's text: no snippet, no anchor.
+      return [ "", [] ] if book_file.drm_protected?
+
       path = cache_path(book_file.sha256)
       return Marshal.load(File.binread(path)) if File.exist?(path)
 

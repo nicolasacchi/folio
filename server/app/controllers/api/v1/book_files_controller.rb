@@ -27,6 +27,8 @@ class Api::V1::BookFilesController < Api::V1::BaseController
     book = find_delivered_book! or return
 
     file = params[:fmt].present? ? book.file_for(params[:fmt]) : book.kindle_file
+    # A protected file is never handed to a device, even by explicit format.
+    file = nil if file&.drm_protected?
     delivery = current_device.deliveries.find_by(book: book)
     # This device's own variant choice (see Delivery#variant) — same
     # variant both the existence check and send_file resolve, so they can

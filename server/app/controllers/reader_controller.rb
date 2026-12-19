@@ -139,8 +139,12 @@ class ReaderController < ApplicationController
       @initial_position = position_for_variant(@position_variant)
       @text_length = mobi_text_length
     else
-      ensure_epub_conversion
-      @preparing_conversion = @book.conversions.active.where(target_format: "epub").order(:created_at).first
+      @unreadable_reason = @book.conversion_blocker("epub") if @book.book_files.any?
+      unless @unreadable_reason
+        ensure_epub_conversion
+        @preparing_conversion = @book.conversions.active.where(target_format: "epub").order(:created_at).first
+        @failed_conversion = @book.conversions.where(target_format: "epub", status: "failed").order(:created_at).last unless @preparing_conversion
+      end
     end
   end
 
@@ -369,7 +373,7 @@ class ReaderController < ApplicationController
   end
 
   def anchor_source_file
-    ANCHOR_FORMATS.filter_map { |format| @book.file_for(format) }.find(&:available?)
+    ANCHOR_FORMATS.filter_map { |format| @book.usable_file_for(format) }.first
   end
 
   # Mirrors ConversionsController#create's source-picking, minus the
@@ -378,9 +382,11 @@ class ReaderController < ApplicationController
   def ensure_epub_conversion
     return if @book.conversions.active.where(target_format: "epub").exists?
 
-    by_format = @book.book_files.index_by(&:format)
-    source = Conversion::SOURCE_PREFERENCE.filter_map { |format| format == "epub" ? nil : by_format[format] }.first
+    source = @book.conversion_source_for("epub")
     return unless source
+    # Automatic (page loads, polling): an identical conversion that already
+    # failed is only retried by an explicit user action.
+    return if Conversion.failed_before?(source, "epub")
 
     conversion = @book.conversions.create!(book_file: source, target_format: "epub")
     ConvertBookJob.perform_later(conversion.id)
@@ -391,7 +397,7 @@ class ReaderController < ApplicationController
   # header). EPUB has no equivalent measure, so this is nil for epub-only
   # books and the reader JS falls back to percent + chapter title.
   def mobi_text_length
-    source = %w[azw3 mobi].filter_map { |format| @book.file_for(format) }.find(&:available?)
+    source = %w[azw3 mobi].filter_map { |format| @book.usable_file_for(format) }.first
     return nil unless source
 
     Library::Mobi.text_length(source.absolute_path)

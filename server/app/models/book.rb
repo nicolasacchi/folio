@@ -63,8 +63,88 @@ class Book < ApplicationRecord
     end
   end
 
+  # Files Folio may act on (deliver, convert, read, index): available and not
+  # DRM-protected. A protected file stays in the library and can be
+  # downloaded as-is, but is invisible to every picker below.
+  def usable_files
+    book_files.select { |file| file.available? && !file.drm_protected? }
+  end
+
+  def usable_file_for(format)
+    usable_files.find { |file| file.format == format }
+  end
+
+  def drm_protected_files
+    book_files.select(&:drm_protected?)
+  end
+
+  # Protected files are all there is to work with: nothing the reader, a
+  # conversion or a device can use.
+  def drm_only?
+    drm_protected_files.any? && usable_files.none?
+  end
+
+  # Nothing can be sent to a Kindle because of DRM: no deliverable file and
+  # nothing a conversion could start from (a mixed book with a usable file
+  # keeps working through it).
+  def kindle_blocked_by_drm?
+    drm_protected_files.any? && kindle_file.nil? &&
+      (kindle_conversion_target.nil? || conversion_source_for(kindle_conversion_target).nil?)
+  end
+
+  # The format an automatic "make it Kindle-readable" conversion produces: a
+  # joint MOBI, or AZW3 when a MOBI file already occupies the slot (a book
+  # holds one file per format, so a second MOBI could never be stored). nil
+  # when both slots are taken.
+  def kindle_conversion_target
+    %w[mobi azw3].find { |target| book_files.none? { |file| file.format == target } }
+  end
+
+  # The file a conversion to `target` would read from: richest usable format
+  # first, never a protected one and never one Calibre cannot read (KFX).
+  # preference lets a caller narrow the candidate formats.
+  def conversion_source_for(target, preference: Conversion::SOURCE_PREFERENCE)
+    # One file per format: a result could never be stored next to an
+    # existing file of the target format (protected or not).
+    return nil if book_files.any? { |file| file.format == target }
+
+    by_format = usable_files.index_by(&:format)
+    preference.filter_map { |format| format == target ? nil : by_format[format] }.first
+  end
+
+  # Why no conversion can start for this book, for a plain message; nil when
+  # a source exists.
+  def conversion_blocker(target)
+    return nil if conversion_source_for(target)
+
+    taken = book_files.find { |file| file.format == target }
+    if taken&.drm_protected?
+      "This book's #{target.upcase} file is DRM-protected, so a converted #{target.upcase} cannot be added next to it."
+    elsif taken
+      "Book already has a #{target.upcase} file."
+    elsif drm_protected_files.any?
+      "This book's only file is DRM-protected. Folio does not convert, read or send protected files."
+    elsif usable_files.any? { |file| file.format == "kfx" }
+      "KFX files cannot be converted (Calibre has no KFX input)."
+    else
+      "No convertible source file."
+    end
+  end
+
   def kindle_file
-    by_format = book_files.select(&:available?).index_by(&:format)
+    by_format = usable_files.index_by(&:format)
+    KINDLE_FORMATS.each do |format|
+      file = by_format[format]
+      return file if file
+    end
+    nil
+  end
+
+  # The protected counterpart of #kindle_file: only ever used to NAME what a
+  # past delivery put on a device (so it can still be removed) and to size
+  # it - never to read, prepare or send it.
+  def protected_kindle_file
+    by_format = book_files.select { |file| file.available? && file.drm_protected? }.index_by(&:format)
     KINDLE_FORMATS.each do |format|
       file = by_format[format]
       return file if file
@@ -80,8 +160,7 @@ class Book < ApplicationRecord
   # from, or nil when there's nothing eligible — used by
   # ConversionsController's kind=ocr guard and the (later) OCR button.
   def ocr_candidate_file
-    file = file_for("pdf")
-    file if file&.available?
+    usable_file_for("pdf")
   end
 
   # The pdf book_file a "text only" companion (see Library::TextCompanion,
@@ -132,7 +211,7 @@ class Book < ApplicationRecord
 
   # Best format for the in-browser reader, see READABLE_FORMATS.
   def readable_file
-    by_format = book_files.select(&:available?).index_by(&:format)
+    by_format = usable_files.index_by(&:format)
     READABLE_FORMATS.each do |format|
       file = by_format[format]
       return file if file
@@ -152,7 +231,11 @@ class Book < ApplicationRecord
   # BooksController#index's .includes(:book_files, :conversions)) so this
   # never issues a query of its own when called across a shelf of books.
   def conversion_failed_without_deliverable?
-    conversions.any?(&:failed?) && kindle_file.nil?
+    # A refusal (or an old failure) on a DRM-protected file is not a
+    # conversion problem: the file is deliberately left alone.
+    protected_ids = book_files.select(&:drm_protected?).map(&:id)
+    conversions.any? { |c| c.failed? && c.error != Conversion::DRM_REFUSAL && protected_ids.exclude?(c.book_file_id) } &&
+      kindle_file.nil?
   end
 
   # for_device: the Kindle about to be offered the state. The bundle the

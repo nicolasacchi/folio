@@ -14,17 +14,29 @@ class EnsureKindleFormatJob < ApplicationJob
   # source of truth.
   CONVERSION_SOURCE_PREFERENCE = (Conversion::SOURCE_PREFERENCE - Book::KINDLE_FORMATS).freeze
 
-  def perform(book_id)
+  # force: true is for an explicit user action ("Send to Kindle", "Convert
+  # all"): it retries an identical conversion that failed before, which the
+  # automatic entry points never do.
+  def perform(book_id, force: false)
     book = Book.find_by(id: book_id)
     return unless book
     return if book.kindle_file
-    return if book.conversions.active.where(target_format: TARGET_FORMAT).exists?
+    return if book.conversions.active.where(target_format: %w[mobi azw3]).exists?
 
-    by_format = book.book_files.index_by(&:format)
-    source = CONVERSION_SOURCE_PREFERENCE.filter_map { |format| by_format[format] }.first
+    # The target is MOBI, or AZW3 when a (protected) MOBI already holds that
+    # slot: a result of the same format as an existing file can't be stored.
+    # Protected files and KFX (no Calibre input) are never sources; a book
+    # left with none of them simply has nothing to convert.
+    target = book.kindle_conversion_target
+    return unless target
+
+    source = book.conversion_source_for(target, preference: CONVERSION_SOURCE_PREFERENCE)
     return unless source
+    # An identical conversion that already failed is only retried by an
+    # explicit user action (force), never from an automatic entry point.
+    return if !force && Conversion.failed_before?(source, target)
 
-    conversion = book.conversions.create!(book_file: source, target_format: TARGET_FORMAT)
+    conversion = book.conversions.create!(book_file: source, target_format: target)
     ConvertBookJob.perform_later(conversion.id)
   rescue ActiveRecord::RecordNotUnique
     # The active-scope check above is a cheap fast path, but it's still

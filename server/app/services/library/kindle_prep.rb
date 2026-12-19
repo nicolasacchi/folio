@@ -40,8 +40,10 @@ module Library
       Library.base_root.join("prepared")
     end
 
+    # A DRM-protected file is never touched: no transcode, no cover
+    # embedding, no store-identity patch — it is not delivered at all.
     def preparable?(book_file)
-      PATCHABLE_FORMATS.include?(book_file.format)
+      PATCHABLE_FORMATS.include?(book_file.format) && !book_file.drm_protected?
     end
 
     # Builds (or rebuilds) the prepared copy and records it on the row.

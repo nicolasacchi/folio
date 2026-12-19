@@ -10,7 +10,8 @@ class Conversion < ApplicationRecord
   # rows) — see TextCompanionJob.
   KINDS = %w[calibre ocr text].freeze
 
-  # Targets Calibre can produce without extra plugins. KFX is input-only.
+  # Targets Calibre can produce without extra plugins. KFX is neither a
+  # target nor a source (see UNCONVERTIBLE_SOURCE_FORMATS).
   TARGET_FORMATS = %w[epub azw3 mobi pdf txt docx].freeze
 
   # Targets the "Convert to" buttons on the book page offer, and the only
@@ -25,12 +26,24 @@ class Conversion < ApplicationRecord
   # rows and the validation above keep working.
   OFFERED_TARGET_FORMATS = TARGET_FORMATS - %w[txt]
 
+  # Stock Calibre (9.19.0 checked: its input formats list has no kfx) cannot
+  # read KFX, so every conversion from one fails. A KFX is never offered as a
+  # source; a KFX-only book is simply "cannot be converted".
+  UNCONVERTIBLE_SOURCE_FORMATS = %w[kfx].freeze
+
   # Richest formats first: converting from these loses the least. Shared by
   # ConversionsController (explicit user-picked target), ReaderController
   # (auto-queued epub conversion when a book has no browser-readable file),
   # and EnsureKindleFormatJob (filtered down to non-Kindle-native formats —
   # see CONVERSION_SOURCE_PREFERENCE there).
-  SOURCE_PREFERENCE = %w[epub azw3 kfx mobi azw fb2 docx html htmlz odt rtf lit pdf cbz cbr djvu txt].freeze
+  SOURCE_PREFERENCE = %w[epub azw3 mobi azw fb2 docx html htmlz odt rtf lit pdf cbz cbr djvu txt].freeze
+
+  # Outcome recorded (instead of running Calibre) when a conversion is asked
+  # of a DRM-protected file. Deterministic, so never retried.
+  DRM_REFUSAL = "Not converted: the source file is DRM-protected. Folio does not convert, read or process protected files.".freeze
+  # Error stamped by .sweep_stuck!; a worker crash says nothing about the
+  # file, so it does not count as a deterministic failure (see .failed_before?).
+  TIMEOUT_ERROR = "conversion timed out (worker stopped)".freeze
 
   # A conversion realistically finishes in minutes. A "running" row older
   # than this almost certainly means its worker crashed or was killed
@@ -45,6 +58,8 @@ class Conversion < ApplicationRecord
   validates :status, inclusion: { in: STATUSES }
   validates :kind, inclusion: { in: KINDS }
   validate :target_differs_from_source
+
+  before_validation :stamp_source_sha256, on: :create
 
   scope :active, -> { where(status: %w[pending running]) }
 
@@ -63,6 +78,21 @@ class Conversion < ApplicationRecord
     kind == "text"
   end
 
+  # True when an identical conversion — same source bytes (sha256), same
+  # target and kind — already failed for a reason about the file. Automatic
+  # entry points (reader page loads and polling, EnsureKindleFormatJob) check
+  # this and do not enqueue again; only an explicit user action retries.
+  # Rows from before source_sha256 existed (nil) match on the source row. A
+  # failure older than a completed identical conversion no longer counts.
+  def self.failed_before?(book_file, target_format, kind: "calibre")
+    identical = where(book_file_id: book_file.id, target_format: target_format, kind: kind)
+      .where("source_sha256 IS NULL OR source_sha256 = ?", book_file.sha256)
+    failures = identical.where(status: "failed").where("error IS NULL OR error != ?", TIMEOUT_ERROR)
+    last_success = identical.where(status: "completed").maximum(:created_at)
+    failures = failures.where("created_at > ?", last_success) if last_success
+    failures.exists?
+  end
+
   # Marks running conversions whose worker appears to have died as failed,
   # dropping them out of `active` scope so EnsureKindleFormatJob (and
   # ConversionsController) can retry them. A nil started_at — set only by
@@ -72,7 +102,7 @@ class Conversion < ApplicationRecord
     cutoff = Time.current - older_than
     swept = 0
     where(status: "running").where("started_at IS NULL OR started_at < ?", cutoff).find_each do |conversion|
-      conversion.mark_failed!("conversion timed out (worker stopped)")
+      conversion.mark_failed!(TIMEOUT_ERROR)
       swept += 1
     end
     swept
@@ -91,6 +121,10 @@ class Conversion < ApplicationRecord
   end
 
   private
+
+  def stamp_source_sha256
+    self.source_sha256 ||= book_file&.sha256
+  end
 
   def target_differs_from_source
     return unless book_file

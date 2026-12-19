@@ -36,7 +36,7 @@ class KindleWritebackJob < ApplicationJob
     exact = position.context["exact"]
     return if exact.blank?
 
-    source = ANCHOR_FORMATS.filter_map { |format| book.file_for(format) }.find(&:available?)
+    source = ANCHOR_FORMATS.filter_map { |format| book.usable_file_for(format) }.first
     return log("no anchorable source file for book #{book.id}") unless source
 
     offset = locate(source, exact, position.context)

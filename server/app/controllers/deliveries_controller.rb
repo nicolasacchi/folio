@@ -8,6 +8,11 @@ class DeliveriesController < ApplicationController
         alert: "No Kindle selected. Pick a device or set a preferred Kindle on the Devices page."
     end
 
+    if book.kindle_blocked_by_drm?
+      return redirect_back fallback_location: book_path(book),
+        alert: "Not queued: this book's file is DRM-protected, and Folio does not deliver protected files."
+    end
+
     delivery = Delivery.find_or_create_by!(book: book, device: device)
     # Captured now, before any further save on `delivery` below — AR's
     # own previously_new_record? tracks only the *most recent* save, so
@@ -55,7 +60,7 @@ class DeliveriesController < ApplicationController
     if book.kindle_file
       PrepareKindleFileJob.perform_later(book.id)
     else
-      EnsureKindleFormatJob.perform_later(book.id)
+      EnsureKindleFormatJob.perform_later(book.id, force: true)
     end
 
     redirect_back fallback_location: book_path(book),

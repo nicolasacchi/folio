@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_18_120002) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_19_120000) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -66,6 +66,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_18_120002) do
     t.integer "text_size"
     t.string "text_source_sha256"
     t.datetime "updated_at", null: false
+    t.string "drm"
+    t.datetime "drm_checked_at"
     t.index ["book_id", "format"], name: "index_book_files_on_book_id_and_format", unique: true
     t.index ["book_id"], name: "index_book_files_on_book_id"
     t.index ["path"], name: "index_book_files_on_path", unique: true
@@ -110,6 +112,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_18_120002) do
     t.string "status", default: "pending", null: false
     t.string "target_format", null: false
     t.datetime "updated_at", null: false
+    t.string "source_sha256"
     t.index ["book_file_id"], name: "index_conversions_on_book_file_id"
     t.index ["book_id", "target_format"], name: "index_conversions_on_active_book_target", unique: true, where: "status IN ('pending', 'running')"
     t.index ["book_id"], name: "index_conversions_on_book_id"

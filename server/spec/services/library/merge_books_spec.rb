@@ -59,4 +59,31 @@ RSpec.describe Library::MergeBooks do
   ensure
     FileUtils.rm_f(external)
   end
+
+  it "never drops the usable copy in favour of a protected one of the same format" do
+    target = create(:book, title: "Dune")
+    source = create(:book, title: "Dune")
+    create(:book_file, :on_disk, book: target, format: "epub", drm: "adept")
+    external = Rails.root.join("tmp", "external-dune-free.epub")
+    File.write(external, "drm free epub bytes")
+    free = create(:book_file, book: source, format: "epub", path: external.to_s, source: "scan", drm: "none")
+
+    described_class.call(source, target)
+
+    expect(BookFile.exists?(free.id)).to be(true)
+    expect(free.reload.book_id).to eq(source.id)
+    expect(File).to exist(external)
+  ensure
+    FileUtils.rm_f(external)
+  end
+
+  it "prefers a book with a usable file as the merge target" do
+    locked = create(:book, title: "Dune")
+    create(:book_file, book: locked, format: "epub", drm: "adept")
+    create(:book_file, book: locked, format: "azw3", drm: "mobi")
+    free = create(:book, title: "Dune")
+    create(:book_file, book: free, format: "epub", drm: "none")
+
+    expect(Library::DuplicateGroups.merge_target([ locked, free ])).to eq(free)
+  end
 end

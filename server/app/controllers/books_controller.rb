@@ -33,6 +33,8 @@ class BooksController < ApplicationController
       @author = params[:author].presence
       @series = params[:series].presence
       @format = params[:format].presence
+      # ?drm=1: only books with a DRM-protected file (see the library scan page).
+      @drm = params[:drm].present? ? "1" : nil
       @year = params[:year].presence&.to_i
       @language = params[:language].presence
       @added = parse_date(params[:added])
@@ -45,6 +47,7 @@ class BooksController < ApplicationController
       scope = scope.where(author: @author) if @author
       scope = scope.where(series: @series) if @series
       scope = scope.where(id: BookFile.where(format: @format).select(:book_id)) if @format
+      scope = scope.where(id: BookFile.drm_protected.select(:book_id)) if @drm
       scope = scope.where(published_year: @year) if @year
       scope = scope.where(language: @language) if @language
       scope = scope.where(created_at: @added.all_day) if @added

@@ -322,6 +322,18 @@
         <div class="reader-lookup-card__pane" data-reader-target="lookupWikipediaPane" hidden></div>
       </div>
     </div>
+  <% elsif @unreadable_reason %>
+    <div class="reader-empty">
+      <% if (protected_file = @book.drm_protected_files.first) %>
+        <p><span class="stamp stamp--failed"><%= protected_file.drm_label %></span></p>
+        <p>This book can't be opened in the browser reader.</p>
+        <p class="small"><%= drm_explanation %></p>
+      <% else %>
+        <p>This book can't be opened in the browser reader.</p>
+        <p class="small"><%= @unreadable_reason %></p>
+      <% end %>
+      <%= link_to "← Back to book", book_path(@book), class: "btn btn--quiet", data: { turbo: false } %>
+    </div>
   <% elsif @preparing_conversion %>
     <div class="reader-empty" data-controller="poll reader-preparing"
          data-poll-interval-value="4000"
@@ -337,6 +349,16 @@
         <p class="small">The conversion may have stalled. You can keep waiting, try again, or head back to the book.</p>
         <button type="button" class="btn" data-action="reader-preparing#retry">Try again</button>
       </div>
+      <%= link_to "← Back to book", book_path(@book), class: "btn btn--quiet", data: { turbo: false } %>
+    </div>
+  <% elsif @failed_conversion %>
+    <div class="reader-empty">
+      <p>Folio couldn't prepare a readable copy of this book.</p>
+      <% if @failed_conversion.error.present? %>
+        <p class="small muted mono"><%= truncate(@failed_conversion.error, length: 200) %></p>
+      <% end %>
+      <%# Not retried automatically: only this explicit button queues it again. %>
+      <%= button_to "Try again", book_conversions_path(@book, target_format: "epub"), class: "btn", data: { turbo: false } %>
       <%= link_to "← Back to book", book_path(@book), class: "btn btn--quiet", data: { turbo: false } %>
     </div>
   <% else %>

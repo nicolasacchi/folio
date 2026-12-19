@@ -79,6 +79,7 @@
     <%= form_with url: root_path, method: :get, class: "toolbar-form" do %>
       <%= hidden_field_tag :author, @author if @author %>
       <%= hidden_field_tag :series, @series if @series %>
+      <%= hidden_field_tag :drm, 1 if @drm %>
       <%= hidden_field_tag :year, @year if @year %>
       <%= hidden_field_tag :language, @language if @language %>
       <%= hidden_field_tag :added, @added.iso8601 if @added %>
@@ -148,7 +149,7 @@
     </nav>
   <% end %>
 
-  <% active_filters = { author: @author, series: @series, format: @format,
+  <% active_filters = { author: @author, series: @series, format: @format, drm: @drm.presence && "protected",
                         year: @year, language: @language, added: @added,
                         category: @category, category_root: @category_root }.compact %>
   <% if active_filters.any? %>

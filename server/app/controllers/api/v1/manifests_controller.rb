@@ -140,7 +140,10 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   def removals
     current_device.deliveries.evict_requested.includes(book: :book_files).filter_map do |delivery|
       book = delivery.book
-      file = book.kindle_file
+      # A book delivered before its file was found DRM-protected can still be
+      # removed from the device: the file only supplies a name here (the
+      # daemon removes by the path it recorded), its bytes are never read.
+      file = book.kindle_file || book.protected_kindle_file
       next unless file
 
       filename = @filenames[book.id]
@@ -149,7 +152,7 @@ class Api::V1::ManifestsController < Api::V1::BaseController
         next
       end
 
-      identity = file.cde_identity
+      identity = file.drm_protected? ? {} : file.cde_identity
       thumbnail = identity[:asin].present? ? Library::Thumbnails.kindle_filename(identity[:asin], identity[:cde_type]) : nil
       {
         id: book.public_id,

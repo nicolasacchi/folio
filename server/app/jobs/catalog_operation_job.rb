@@ -43,7 +43,7 @@ class CatalogOperationJob < ApplicationJob
     Book.includes(:book_files).find_each do |book|
       next if book.kindle_file
 
-      EnsureKindleFormatJob.perform_later(book.id)
+      EnsureKindleFormatJob.perform_later(book.id, force: true)
       queued += 1
       write_progress(operation: "convert_all", state: "running", queued: queued) if (queued % 500).zero?
     end

@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="kb-category" content="landscape">
+<meta name="kb-tags" content="status:reference, project:folio, drm, kindle, amazon, adobe-adept, lcp, watermark, legal, italy, web-reader, kindled">
+<meta name="kb-session" content="71b626f5-4727-4240-b448-14e39bbae4ee">
+<title>Folio e i libri acquistati con DRM: cosa si può servire (dicembre 2026)</title>
+<style>
+:root{
+  --bg:#f7f4ec;--surface:#ece7da;--fg:#1d1a14;--muted:#5c5546;
+  --rule:#d3ccb9;--accent:#0f5c63;--accent-fg:#ffffff;
+  --warn:#7a5200;--danger:#96281f;--ok:#1f5d3a;
+  --serif:ui-serif,Georgia,"Times New Roman",serif;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#14181a;--surface:#1d2326;--fg:#e7e3d8;--muted:#a59f90;
+    --rule:#2e373b;--accent:#7fcfd0;--accent-fg:#0d1516;
+    --warn:#e2b65a;--danger:#f2867c;--ok:#76cf9d;}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation-duration:.001ms!important;transition-duration:.001ms!important}
+}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.skip-link{position:absolute;left:-9999px;top:0;background:var(--fg);color:var(--bg);padding:.5rem 1rem;z-index:100;font:600 .85rem/1 var(--sans);text-decoration:none}
+.skip-link:focus{left:.5rem;top:.5rem}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:var(--serif);font-size:1.0625rem;line-height:1.6}
+.artifact{max-width:48rem;margin:0 auto;padding:2.5rem 1.25rem 5rem}
+h1,h2,h3{font-family:var(--sans);line-height:1.25;scroll-margin-top:24px}
+h1{font-size:1.85rem;margin:.2em 0 .4em}
+h2{font-size:1.3rem;margin:2.2em 0 .6em;padding-top:.5em;border-top:2px solid var(--rule)}
+h3{font-size:1.08rem;margin:1.5em 0 .4em}
+a{color:var(--accent);text-underline-offset:2px}
+.kicker,.meta{font-family:var(--sans);font-size:.82rem;color:var(--muted)}
+.kicker{letter-spacing:.06em;text-transform:uppercase}
+.lede{font-size:1.18rem;margin:.4em 0 1em}
+code{font-family:var(--mono);font-size:.86em;background:var(--surface);border-radius:4px;padding:.08em .3em}
+table{border-collapse:collapse;width:100%;font-family:var(--sans);font-size:.88rem;margin:1em 0}
+th,td{border:1px solid var(--rule);padding:.5em .65em;text-align:left;vertical-align:top}
+th{background:var(--surface)}
+.yes{color:var(--ok);font-weight:650}.no{color:var(--danger);font-weight:650}.maybe{color:var(--warn);font-weight:650}
+.callout{border:1px solid var(--rule);border-left:4px solid var(--accent);border-radius:6px;background:var(--surface);padding:.8em 1em;margin:1.2em 0}
+.callout-label{font-family:var(--sans);font-weight:650;font-size:.74rem;letter-spacing:.05em;text-transform:uppercase;color:var(--accent);display:block;margin-bottom:.3em}
+.callout--warn{border-left-color:var(--warn)}.callout--warn .callout-label{color:var(--warn)}
+.callout--danger{border-left-color:var(--danger)}.callout--danger .callout-label{color:var(--danger)}
+.callout--ok{border-left-color:var(--ok)}.callout--ok .callout-label{color:var(--ok)}
+.src li{font-size:.92rem;overflow-wrap:anywhere}
+</style>
+<template id="kb-prompt">
+QUESTION
+I libri acquistati con DRM possono essere serviti da Folio (server Rails + demone kindled su Kindle Paperwhite 12 sbloccato), verso il Kindle e verso il lettore web? Proprietario in Italia. Stato al 2026-12-19.
+
+WINNER
+No per i file cifrati (Amazon, Adobe ADEPT, LCP, FairPlay); sì, senza modifiche, per tutto cio' che e' senza DRM o con solo watermark, compresi gli EPUB/PDF che Amazon fa scaricare dal 2026-01-20 per i titoli resi DRM-free dall'editore.
+
+COMPARISON SUMMARY
+Folio non ha alcuna gestione del DRM: accetta i file per estensione, il lettore web (foliate-js) non ha chiavi, la conversione passa da Calibre che rifiuta i file cifrati, e il Kindle non apre ADEPT/LCP. Servire un file cifrato richiederebbe rimuovere la protezione, che in Italia non e' coperta dalla copia privata (art. 71-sexies l.d.a. riguarda fonogrammi e videogrammi; art. 174-ter prevede un illecito amministrativo). Il "pass-through" di un file Amazon legato al dispositivo non e' praticabile: nessun canale ufficiale di download dal 2025-02-26, libri KFX su piu' file con licenza nella cartella .sdr, nuovo DRM con segreto di account dal firmware 5.18.5.
+
+OTHERS CONSIDERED
+- Pass-through byte-per-byte di un file Amazon legato al PW12 — nessuna fonte del file, formato multi-file non trasportabile dal protocollo, comportamento sul dispositivo non verificato.
+- Rimozione del DRM — esclusa: illecito amministrativo in Italia secondo la lettura delle norme, vietata dalle condizioni d'uso; il documento non ne descrive le tecniche.
+- "Invia a Kindle" — rifiuta i file protetti di altri negozi.
+- Convivenza — gli acquisti Amazon restano nel lettore di serie del Kindle registrato; Folio serve il resto.
+
+LAVORO IN FOLIO (punti 1-4 implementati il 2026-12-19: Library::Drm, book_files.drm)
+1. Rilevatore DRM in sola lettura all'import (campo encryption di record0 per MOBI/AZW3; META-INF/encryption.xml con algoritmi diversi dall'offuscamento font per EPUB; /Encrypt per PDF; magic DRMION per KFX) e colonna su book_files.
+2. Per i file marcati: niente KindlePrep, niente conversioni, niente OCR, niente apertura nel lettore; etichetta chiara nella pagina del libro.
+3. Fermare il ciclo di conversioni ritentate senza limite (reader e invio al Kindle).
+4. Correggere il testo della pagina di upload (dice AZW3, il job produce MOBI congiunto) e il commento "KFX is input-only" (Calibre stock non ha input KFX).
+Verifica: bundle exec rspec in server/; un file di prova cifrato NON e' mai stato importato, serve una prova reale.
+
+WHEN TO REVISIT
+Se Amazon cambia la politica di download (oggi solo titoli DRM-free), se la legge italiana o una sentenza CGUE riconosce l'elusione per uso personale, se il PW12 viene osservato davvero con libri store presenti, o se si decide di aggiungere il supporto LCP al lettore web.
+
+NON VERIFICATO
+Nessun file DRM e' stato importato o aperto; nulla provato sul PW12; pagine Amazon (condizioni d'uso, aiuto) non leggibili (503); Calibre verificato sulla versione 9.19.0 dell'host, non su quella dell'immagine Docker.
+</template>
+</head>
+<body>
+<a class="skip-link" href="#main">Vai al contenuto</a>
+<main id="main">
+<article class="artifact">
+<header>
+  <div class="kicker">landscape · folio</div>
+  <h1>Folio e i libri acquistati con DRM: cosa si può servire (dicembre 2026)</h1>
+  <p class="lede">I file cifrati non si possono servire, né al Kindle né al lettore web. Tutto ciò che è senza DRM o con solo watermark funziona già oggi, compresi gli EPUB che Amazon lascia scaricare dal 20 gennaio 2026 per i titoli che l'editore ha reso DRM-free.</p>
+  <div class="meta">2026-12-19 · ricerca su codice e fonti web, con verifica indipendente di 44 affermazioni (21 confermate, 22 confermate in parte, 1 senza fonte) · non è consulenza legale</div>
+</header>
+
+<section>
+<h2 id="risposta">Risposta</h2>
+<p>Folio è una libreria privata: un server Rails che cataloga i file, un lettore nel browser e un demone (<code>kindled</code>) che copia i libri su un Kindle Paperwhite 12 sbloccato. La domanda è se i libri <em>comprati</em> con protezione possano passare da lì.</p>
+<ul>
+<li><strong>Con DRM vero (file cifrato):</strong> no. Folio non ha chiavi né licenze, il lettore web non decifra nulla, Calibre rifiuta di convertire, il Kindle non apre gli schemi degli altri negozi. Renderli leggibili significa togliere la protezione, cosa che in Italia non rientra nella copia privata.</li>
+<li><strong>Con watermark ("social DRM") o senza protezione:</strong> sì, senza toccare il codice. Sono EPUB e PDF normali.</li>
+<li><strong>Acquisti Amazon:</strong> restano nel lettore di serie del Kindle registrato, accanto ai libri di Folio. Fanno eccezione i titoli DRM-free, scaricabili come EPUB/PDF e quindi caricabili in Folio.</li>
+</ul>
+<div class="callout callout--warn"><span class="callout-label">Limite di questa ricerca</span>Nessun file con DRM è stato importato, convertito o aperto per prova, e nulla è stato eseguito sul Paperwhite 12. Il comportamento di Folio qui descritto viene dalla lettura del codice.</div>
+</section>
+
+<section>
+<h2 id="matrice">Matrice per provenienza</h2>
+<table>
+<thead><tr><th>Da dove viene il libro</th><th>Che file si ottiene</th><th>Kindle via Folio</th><th>Lettore web</th></tr></thead>
+<tbody>
+<tr><td>Editori e store DRM-free (Tor, Baen, No Starch, Manning, Leanpub, Verso, Smashwords…)</td><td>EPUB/PDF in chiaro</td><td class="yes">Sì (conversione automatica)</td><td class="yes">Sì</td></tr>
+<tr><td>Store italiani con watermark (titolo per titolo: Il Giardino dei Libri, Macrolibrarsi, Librerie.coop e altri)</td><td>EPUB in chiaro con i dati dell'acquirente</td><td class="yes">Sì</td><td class="yes">Sì</td></tr>
+<tr><td>Amazon, titolo reso DRM-free dall'editore</td><td>EPUB/PDF da "Gestisci contenuti e dispositivi" (dal 2026-01-20)</td><td class="yes">Sì</td><td class="yes">Sì</td></tr>
+<tr><td>Amazon, titolo con DRM</td><td>Nessun file scaricabile; solo consegna wireless, app e Kindle for Web</td><td class="no">No</td><td class="no">No (c'è Kindle for Web di Amazon)</td></tr>
+<tr><td>Adobe DRM: Kobo, Google Play, IBS, Feltrinelli, Mondadori Store</td><td>Ticket <code>.acsm</code>, poi EPUB cifrato legato all'account</td><td class="no">No</td><td class="no">No</td></tr>
+<tr><td>Readium LCP</td><td>EPUB cifrato con passphrase</td><td class="no">No</td><td class="no">No</td></tr>
+<tr><td>Apple Books</td><td>Nessuna esportazione</td><td class="no">No</td><td class="no">No</td></tr>
+<tr><td>Kobo, titolo marcato "DRM-Free"</td><td>EPUB in chiaro</td><td class="yes">Sì</td><td class="yes">Sì</td></tr>
+</tbody>
+</table>
+<p>Nei grandi store italiani nel 2026 prevale Adobe DRM: Mondadori Store etichetta i titoli "Epub3;DRM-Adobe", e un controllo a campione su IBS e laFeltrinelli ha trovato solo Adobe DRM. La protezione la sceglie l'editore ed è indicata nella scheda del prodotto: va guardata prima dell'acquisto. Non esiste un elenco aggiornato per editore.</p>
+</section>
+
+<section>
+<h2 id="amazon">Amazon a fine 2026</h2>
+<ul>
+<li><strong>Download via USB rimosso</strong> il 26 febbraio 2025. Per gli acquisti restano la consegna wireless a un Kindle registrato, le app e Kindle for Web.</li>
+<li><strong>Kindle for PC</strong> vecchio dismesso il 30 giugno 2026, sostituito da un'app su Microsoft Store.</li>
+<li><strong>Nuovo DRM dal firmware 5.18.5</strong> (settembre 2025), che riguarda anche la 12ª generazione: la chiave dipende da un "segreto di account" tenuto in un'area non accessibile, e si applica a ogni nuovo download. A marzo 2026 è stato esteso a modelli più vecchi senza aggiornamento firmware; le fonti non concordano su quali versioni.</li>
+<li><strong>Copia legata al dispositivo:</strong> un file copiato da un Kindle a un altro dello stesso account dà "licensed to a different user" (fonti 2013-2020, schema vecchio).</li>
+<li><strong>Titoli DRM-free scaricabili:</strong> dal 20 gennaio 2026 gli acquirenti verificati scaricano EPUB e PDF dei titoli confermati senza DRM, anche per acquisti passati. Per i titoli pubblicati prima del 9 dicembre 2025 l'editore deve confermare libro per libro. Sono esclusi i prestiti.</li>
+<li><strong>"Invia a Kindle"</strong> rifiuta i file protetti di altri negozi.</li>
+<li><strong>Condizioni d'uso:</strong> contenuto in licenza, non venduto, con divieto esplicito di aggirare il DRM. Il testo ufficiale non è stato letto direttamente (pagine Amazon in errore 503).</li>
+</ul>
+<p>Su amazon.com un titolo senza DRM si riconosce dalla dicitura "Simultaneous device usage: Unlimited". Che lo stesso indicatore compaia su amazon.it non è confermato.</p>
+</section>
+
+<section>
+<h2 id="folio-oggi">Cosa fa Folio oggi con un file cifrato</h2>
+<p>Folio non sa che cosa sia il DRM: non c'è rilevamento, colonna o messaggio dedicato. I formati sono accettati per sola estensione (<code>server/app/models/book_file.rb:4</code>, <code>server/app/services/library/ingest.rb:153</code>).</p>
+<table>
+<thead><tr><th>Passo</th><th>Cosa succede</th><th>Riferimento</th></tr></thead>
+<tbody>
+<tr><td>Import</td><td>Riesce come per un libro qualsiasi, senza avviso. Errori di metadati e copertina sono inghiottiti.</td><td><code>ingest.rb:54-98, 189-214</code></td></tr>
+<tr><td>Conversione EPUB/PDF cifrato</td><td>Fallisce con l'errore di Calibre mostrato nella pagina del libro, senza etichetta "DRM". Nessun limite ai tentativi.</td><td><code>convert_book_job.rb:37, 72</code></td></tr>
+<tr><td>Lettore web</td><td>Il file è servito grezzo a foliate-js, che conosce solo l'offuscamento dei font: i capitoli cifrati arrivano come dati casuali.</td><td><code>reader_controller.rb:147-193</code>, <code>public/reader/foliate-js-78914ae/epub.js:582-630</code></td></tr>
+<tr><td>Consegna Kindle di KFX, PDF, TXT</td><td>Byte per byte, nessuna preparazione.</td><td><code>kindle_prep.rb:34, 43-45</code>, <code>book_file.rb:89-121</code></td></tr>
+<tr><td>Consegna Kindle di AZW3/AZW/MOBI con DRM</td><td>Il transcode fallisce in silenzio, poi il file viene copiato e modificato: copertina reinserita, identità EBOK→PDOC, ASIN neutralizzato. Parte verso il Kindle alterato, senza alcun errore visibile.</td><td><code>kindle_prep.rb:60-82, 119-176, 206-216</code></td></tr>
+<tr><td>Demone <code>kindled</code></td><td>Indifferente al contenuto: controlla dimensione e sha256, scrive un solo file per libro nella propria cartella.</td><td><code>kindled/src/sync.rs:180-197</code></td></tr>
+</tbody>
+</table>
+<div class="callout callout--danger"><span class="callout-label">Il caso insidioso</span>Un AZW3 o MOBI cifrato caricato in Folio non produce nessun errore: viene modificato e consegnato. Se la copia alterata si apra ancora sul Kindle non è stato verificato; l'identità che la preparazione rimuove è proprio quella dello store.</div>
+<p>Altri difetti emersi, indipendenti dal DRM: Calibre di serie non ha un input KFX, quindi ogni conversione da KFX fallisce (il commento in <code>server/app/models/conversion.rb:13</code> dice il contrario); la pagina di upload promette AZW3 ma il job produce un MOBI congiunto (<code>ensure_kindle_format_job.rb:9</code>).</p>
+</section>
+
+<section>
+<h2 id="pass-through">Perché il pass-through non è una strada</h2>
+<p>L'idea: consegnare al Kindle, intatto, un file Amazon cifrato proprio per quel dispositivo. Non regge per quattro motivi.</p>
+<ol>
+<li><strong>Non c'è da dove prendere il file.</strong> Dal febbraio 2025 Amazon non offre più un download per il trasferimento manuale.</li>
+<li><strong>Un libro store non è un file solo.</strong> I libri KFX hanno un file principale più una cartella <code>.sdr</code> con risorse e un file di licenza ("voucher"). Il protocollo di Folio trasporta un file per libro.</li>
+<li><strong>La chiave non dipende solo dal dispositivo.</strong> Con il nuovo schema entra un segreto di account; se un file ricopiato sullo stesso Kindle si riapra non è documentato.</li>
+<li><strong>Non aggiunge nulla.</strong> Il Kindle registrato riceve già quei libri da Amazon; Folio farebbe solo da copia di un file che non può leggere altrove.</li>
+</ol>
+<div class="callout"><span class="callout-label">Convivenza</span><code>kindled</code> lavora solo nella propria sottocartella di <code>documents</code> e traccia solo i libri che ha consegnato, quindi non tocca i libri store né le loro cartelle <code>.sdr</code>. Resta un punto aperto: per ricevere gli acquisti il Kindle deve essere registrato e in rete con Amazon, e un aggiornamento automatico del firmware può togliere lo sblocco.</div>
+</section>
+
+<section>
+<h2 id="quadro-legale">Quadro legale in Italia</h2>
+<p>Riassunto delle norme lette; non è consulenza legale.</p>
+<ul>
+<li><strong>Direttiva 2001/29, art. 6:</strong> gli Stati devono vietare l'elusione consapevole delle misure tecnologiche e gli strumenti per farla. Le garanzie a favore delle eccezioni non valgono per i contenuti forniti on-demand su base contrattuale, cioè il caso tipico degli ebook.</li>
+<li><strong>Legge 633/1941, art. 71-sexies:</strong> la copia privata riguarda testualmente "fonogrammi e videogrammi", va esercitata "nel rispetto delle misure tecnologiche" ed esclude l'on-demand protetto. Non copre la rimozione del DRM da un ebook.</li>
+<li><strong>Art. 174-ter:</strong> per l'uso personale la riproduzione "anche avvalendosi di strumenti atti ad eludere le misure tecnologiche" è un illecito amministrativo: 154 euro, fino a 5.000 per recidiva o fatto grave.</li>
+<li><strong>Art. 171-ter:</strong> il penale richiede uso non personale e fine di lucro; riguarda chi distribuisce o condivide, non chi legge per sé.</li>
+<li><strong>Tribunale di Milano 8787/2009</strong> (su un DVD): la copia privata è un'eccezione, non un diritto da far valere contro il DRM.</li>
+<li><strong>CGUE Nintendo c. PC Box (C-355/12):</strong> la tutela deve essere proporzionata, ma la sentenza riguarda i dispositivi e non crea un'esenzione per l'uso personale. <strong>Tom Kabinet (C-263/18):</strong> per gli ebook non c'è esaurimento, quindi niente rivendita o cessione.</li>
+<li><strong>USA, per confronto:</strong> nessuna esenzione DMCA per il cambio di formato di ebook acquistati, né nel ciclo 2024-2027 né nelle proposte per il 2027-2030.</li>
+</ul>
+<p>Tenere su un server raggiungibile solo dal proprietario file senza DRM o con watermark è l'uso che i rivenditori stessi descrivono. Condividerli con altri non lo è, e il watermark identifica l'acquirente. Non è stata trovata alcuna decisione italiana che applichi l'art. 174-ter a un privato per ebook propri; l'assenza nei risultati non prova che non esista.</p>
+</section>
+
+<section>
+<h2 id="cosa-fare">Cosa fare in pratica</h2>
+<ol>
+<li>Comprare, quando si può scegliere, in versione watermark o DRM-free, guardando l'etichetta nella scheda del prodotto.</li>
+<li>Per gli acquisti Amazon già fatti, controllare in "Gestisci contenuti e dispositivi" quali titoli offrono il download EPUB/PDF e caricare quelli in Folio.</li>
+<li>Lasciare gli altri acquisti Amazon nel lettore di serie del Kindle e, nel browser, su Kindle for Web.</li>
+<li>Chi ha titoli Adobe DRM dovrebbe verificare l'accesso: nel giugno 2026 le autorizzazioni sono passate da Adobe ID a "ByteBooks ID" (1 giugno secondo Google, 23 giugno secondo OverDrive), e Google segnala l'esportazione non disponibile per gli EPUB già scaricati.</li>
+</ol>
+<h3 id="modifiche-folio">Modifiche utili a Folio</h3>
+<p>Servono a evitare che un file cifrato finisca in libreria senza che nessuno se ne accorga. Le prime tre sono state implementate il 2026-12-19 (<code>server/app/services/library/drm.rb</code>, colonna <code>book_files.drm</code>); la voce di catalogo senza file resta una proposta. I PDF con sola password del gestore standard sono marcati <code>pdf_password</code> e restano utilizzabili.</p>
+<ul>
+<li><strong>Rilevatore in sola lettura all'import</strong>, sul modello di <code>Library::MobiCde</code>: campo <code>encryption</code> di record0 per MOBI/AZW3, <code>META-INF/encryption.xml</code> con algoritmi diversi dall'offuscamento font per EPUB, dizionario <code>/Encrypt</code> per PDF, magic <code>DRMION</code> per KFX. Esito in una colonna di <code>book_files</code>.</li>
+<li><strong>Per i file marcati:</strong> nessuna preparazione Kindle, nessuna conversione, nessun OCR, nessuna apertura nel lettore; un'etichetta chiara nella pagina del libro.</li>
+<li><strong>Limite ai tentativi di conversione</strong>, che oggi ripartono a ogni invio e a ogni ricarica della pagina di attesa del lettore.</li>
+<li><strong>Voce di catalogo senza file</strong> per gli acquisti Amazon, con rimando a Kindle for Web, per avere l'elenco completo in un posto solo.</li>
+</ul>
+</section>
+
+<section>
+<h2 id="non-verificato">Cosa non è verificato</h2>
+<ul>
+<li>Il comportamento reale di Folio con un file cifrato: tutto dedotto dal codice.</li>
+<li>Calibre: verificato sul sorgente 9.19.0 dell'host; l'immagine di produzione usa il pacchetto di Debian bookworm, più vecchio.</li>
+<li>Dove stiano, su un PW12 con firmware 5.19, i file degli acquisti consegnati in wireless, e se siano visibili.</li>
+<li>Se la deregistrazione cancelli le copie locali degli acquisti: nessuna fonte verificabile.</li>
+<li>Il testo attuale delle condizioni d'uso su amazon.it e degli store italiani.</li>
+<li>Art. 71-quinquies e 102-quater della legge sul diritto d'autore e il Codice del consumo sui contenuti digitali: non esaminati.</li>
+<li>Se gli EPUB DRM-free di Amazon contengano un watermark.</li>
+</ul>
+</section>
+
+<section>
+<h2 id="fonti">Fonti principali</h2>
+<ul class="src">
+<li>Amazon KDP, download EPUB/PDF dei titoli DRM-free: <a href="https://kdp.amazon.com/en_US/help/topic/GDDXGH9VR22ACM8U">kdp.amazon.com/…/GDDXGH9VR22ACM8U</a></li>
+<li>Rimozione del download via USB (2025-02-12): <a href="https://blog.the-ebook-reader.com/2025/02/12/download-transfer-for-kindle-ebooks-going-away-on-february-26/">blog.the-ebook-reader.com</a></li>
+<li>Nuovo DRM con firmware 5.18.5 (2025-09-23): <a href="https://blog.the-ebook-reader.com/2025/09/23/new-drm-added-to-kindles-with-5-18-5-update-breaking-drm-removal/">blog.the-ebook-reader.com</a></li>
+<li>Fine di Kindle for PC (2026-04-16): <a href="https://blog.the-ebook-reader.com/2026/04/16/amazon-pulling-the-plug-on-kindle-for-pc-on-june-30th/">blog.the-ebook-reader.com</a></li>
+<li>Manuale Calibre sul DRM: <a href="https://manual.calibre-ebook.com/drm.html">manual.calibre-ebook.com/drm.html</a></li>
+<li>Google Play Books, esportazione e ByteBooks ID: <a href="https://support.google.com/googleplay/answer/179863?hl=en">support.google.com/googleplay/answer/179863</a></li>
+<li>OverDrive, passaggio a ByteBooks ID: <a href="https://help.overdrive.com/en-us/2336.htm">help.overdrive.com/en-us/2336.htm</a></li>
+<li>Kobo, esportazione dei libri: <a href="https://help.kobo.com/hc/en-us/articles/360019527954-Download-books-from-your-Kobo-account-to-export-to-another-device-or-app">help.kobo.com</a></li>
+<li>Readium LCP: <a href="https://www.edrlab.org/readium-lcp/">edrlab.org/readium-lcp</a></li>
+<li>Store DRM-free (aggiornata 2026-11-23): <a href="https://getbookshelves.app/guides/drm-free-ebook-stores/">getbookshelves.app</a></li>
+<li>Direttiva 2001/29, art. 6: <a href="https://www.legislation.gov.uk/eudr/2001/29/article/6">legislation.gov.uk/eudr/2001/29/article/6</a></li>
+<li>Legge 633/1941, art. 71-sexies: <a href="https://www.brocardi.it/legge-diritto-autore/titolo-i/capo-v/sezione-ii/art71sexies.html">brocardi.it</a>; art. 174-ter: <a href="https://www.brocardi.it/legge-diritto-autore/titolo-iii/capo-iii/sezione-ii/art174ter.html">brocardi.it</a>; art. 171-ter: <a href="https://www.brocardi.it/legge-diritto-autore/titolo-iii/capo-iii/sezione-ii/art171ter.html">brocardi.it</a></li>
+<li>Tribunale di Milano 8787/2009: <a href="https://ictlex.net/?p=1102">ictlex.net/?p=1102</a></li>
+<li>CGUE C-355/12, comunicato 9/14: <a href="https://curia.europa.eu/jcms/upload/docs/application/pdf/2014-01/cp140009en.pdf">curia.europa.eu</a>; C-263/18, comunicato 159/19: <a href="https://curia.europa.eu/site/upload/docs/application/pdf/2019-12/cp190159en.pdf">curia.europa.eu</a></li>
+<li>DMCA §1201, regola 2024 e proposta 2026: <a href="https://www.govinfo.gov/content/pkg/FR-2024-10-28/html/2024-24563.htm">89 FR 85437</a>, <a href="https://www.copyright.gov/1201/2027/">copyright.gov/1201/2027</a></li>
+</ul>
+<p>Documenti collegati nello stesso corpus: <code>docs/kindle-private-cloud-report.html</code> (che già escludeva l'aggiramento del DRM) e <code>docs/kindled-operations-runbook.html</code>.</p>
+</section>
+</article>
+</main>
+</body>
+</html>

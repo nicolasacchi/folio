@@ -21,6 +21,13 @@ class BookFile < ApplicationRecord
   after_destroy :remember_removal
 
   scope :available, -> { where(available: true) }
+  # NULL (not inspected yet) and "unknown" (inspection inconclusive) are not
+  # treated as protected — see #drm_protected?.
+  scope :drm_protected, -> { where.not(drm: [ nil, *Library::Drm::NOT_PROTECTED ]) }
+  scope :unprotected, -> { where(drm: [ nil, *Library::Drm::NOT_PROTECTED ]) }
+  scope :drm_unchecked, -> { where(drm: nil) }
+
+  validates :drm, inclusion: { in: Library::Drm::VALUES }, allow_nil: true
 
   # New formats appear on the book page as soon as a conversion lands.
   broadcasts_refreshes_to :book
@@ -37,6 +44,29 @@ class BookFile < ApplicationRecord
 
   def filename
     File.basename(path)
+  end
+
+  # True for a file Library::Drm found encrypted. Such a file is only ever
+  # served back byte-for-byte as a plain download: never transcoded,
+  # converted, OCR'd, indexed, opened in the reader or delivered to a device.
+  def drm_protected?
+    Library::Drm.protected?(drm)
+  end
+
+  # "DRM-protected (Adobe)" etc. for the UI; nil when there is nothing to say.
+  def drm_label
+    Library::Drm.label(drm)
+  end
+
+  # Read-only inspection (see Library::Drm); records the verdict. A file that
+  # is missing on disk is left uninspected (nil) rather than marked clean.
+  def inspect_drm!
+    return nil unless File.file?(absolute_path)
+
+    verdict = Library::Drm.detect(absolute_path, format)
+    # nil: unreadable right now - stay uninspected so a later run retries.
+    update_columns(drm: verdict, drm_checked_at: (Time.current if verdict)) if verdict
+    drm
   end
 
   def kindle_ready?
@@ -63,7 +93,7 @@ class BookFile < ApplicationRecord
   # today: PATCHABLE_FORMATS excludes pdf, and OCR only ever applies to
   # pdf rows.
   def prepared_fresh?
-    prepared_path.present? && prepared_source_sha256 == sha256 &&
+    !drm_protected? && prepared_path.present? && prepared_source_sha256 == sha256 &&
       File.exist?(prepared_absolute_path)
   end
 
@@ -163,7 +193,7 @@ class BookFile < ApplicationRecord
   # (#read_source_path) and Kindle delivery (#delivery_path, see the
   # precedence note above #prepared_fresh?).
   def ocr_fresh?
-    ocr_path.present? && ocr_source_sha256 == sha256 && File.exist?(ocr_absolute_path)
+    !drm_protected? && ocr_path.present? && ocr_source_sha256 == sha256 && File.exist?(ocr_absolute_path)
   end
 
   def ocr_absolute_path
@@ -189,7 +219,7 @@ class BookFile < ApplicationRecord
   # rebuild it "deep", and vice versa. Only ever true for pdf book_files
   # (the only source TextCompanionJob builds from).
   def text_fresh?
-    text_path.present? && text_source_sha256 == text_source_content_sha256 && File.exist?(text_absolute_path)
+    !drm_protected? && text_path.present? && text_source_sha256 == text_source_content_sha256 && File.exist?(text_absolute_path)
   end
 
   def text_absolute_path

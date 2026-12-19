@@ -76,19 +76,25 @@ class Library::Ingest
       stored_path = destination.relative_path_from(Library.root).to_s
     end
 
+    stored_file = @mode == :reference ? @source_path : destination
     book_file = nil
+    drm = Library::Drm.detect(stored_file, format)
     Book.transaction do
       book.save!
       book_file = book.book_files.create!(
         format: format,
         path: stored_path,
-        size: File.size(@mode == :reference ? @source_path : destination),
+        size: File.size(stored_file),
         sha256: sha,
-        source: @source
+        source: @source,
+        # Read-only header inspection; a protected file is labelled and then
+        # left alone (see Library::Drm).
+        drm: drm,
+        drm_checked_at: (Time.current if drm)
       )
     end
 
-    extract_cover(book, @mode == :reference ? @source_path : destination)
+    extract_cover(book, stored_file)
     enqueue_followups(book) if @enqueue_followups
 
     Result.new(book, book_file, false)
@@ -216,6 +222,6 @@ class Library::Ingest
   def enqueue_followups(book)
     IndexBookJob.perform_later(book.id)
     EmbedBookJob.perform_later(book.id) if Library::Embeddings.available?
-    EnsureKindleFormatJob.perform_later(book.id) unless book.kindle_file
+    EnsureKindleFormatJob.perform_later(book.id) unless book.kindle_file || book.drm_only?
   end
 end

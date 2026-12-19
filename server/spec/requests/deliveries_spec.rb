@@ -48,7 +48,7 @@ RSpec.describe "Deliveries", type: :request do
     it "queues a Kindle-format conversion when the book has none" do
       expect {
         post "/deliveries", params: { book_id: book.id, device_id: device.id }
-      }.to have_enqueued_job(EnsureKindleFormatJob).with(book.id)
+      }.to have_enqueued_job(EnsureKindleFormatJob).with(book.id, force: true)
     end
 
     it "skips conversion when a Kindle-ready file exists" do

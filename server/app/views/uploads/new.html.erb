@@ -6,7 +6,9 @@
   EPUB, AZW3, MOBI, PDF, KFX, TXT, CBZ, DOCX and friends. Files import in
   the background — each book appears on the shelf as it's processed, with
   metadata and cover read automatically; anything without a Kindle-ready
-  format is then converted to AZW3.
+  format is then converted to a joint MOBI (KF8 + MOBI6) that the Kindle
+  opens. DRM-protected files are kept and labelled, but never converted,
+  read or sent to a Kindle.
 </p>
 
 <%= form_with url: uploads_path, multipart: true do %>

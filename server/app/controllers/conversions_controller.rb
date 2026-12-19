@@ -17,9 +17,8 @@ class ConversionsController < ApplicationController
       return redirect_to book, notice: "That conversion is already queued."
     end
 
-    by_format = book.book_files.index_by(&:format)
-    source = Conversion::SOURCE_PREFERENCE.filter_map { |format| format == target ? nil : by_format[format] }.first
-    return redirect_to book, alert: "No convertible source file." unless source
+    source = book.conversion_source_for(target)
+    return redirect_to book, alert: book.conversion_blocker(target) unless source
 
     conversion = book.conversions.create!(book_file: source, target_format: target)
     ConvertBookJob.perform_later(conversion.id)

@@ -8,7 +8,7 @@ RSpec.describe CatalogOperationJob do
     create(:book_file, book: deliverable, format: "azw3", path: "#{SecureRandom.hex(4)}/x.azw3")
 
     expect { described_class.perform_now("convert_all") }
-      .to have_enqueued_job(EnsureKindleFormatJob).with(epub_only.id).exactly(:once)
+      .to have_enqueued_job(EnsureKindleFormatJob).with(epub_only.id, force: true).exactly(:once)
   end
 
   it "merges every duplicate group into its best edition" do

@@ -115,6 +115,15 @@
     <% if @catalog[:chunk_book_count] %>
       <span class="stamp"><%= number_with_delimiter(@catalog[:chunk_book_count]) %> / <%= number_with_delimiter(@catalog[:books]) %> chunk-indexed</span>
     <% end %>
+    <% if @catalog[:drm_protected].to_i.positive? %>
+      <%= link_to root_path(drm: 1), class: "stamp stamp--pending",
+            title: "Files Folio keeps as they are: no conversion, reader, indexing or delivery" do %>
+        <%= number_with_delimiter(@catalog[:drm_protected]) %> DRM-protected files
+      <% end %>
+    <% end %>
+    <% if @catalog[:drm_unchecked].to_i.positive? %>
+      <span class="stamp" title="Not inspected for DRM yet — run `bin/rails drm:inspect`"><%= number_with_delimiter(@catalog[:drm_unchecked]) %> not yet checked for DRM</span>
+    <% end %>
     <% if @catalog[:failed_conversions].positive? %>
       <span class="stamp stamp--failed"><%= number_with_delimiter(@catalog[:failed_conversions]) %> failed conversions</span>
     <% end %>
@@ -122,7 +131,7 @@
   <div class="actions">
     <%= button_to "Convert all to Kindle (#{number_with_delimiter(@catalog[:to_convert])})", catalog_convert_all_path,
           class: "btn btn--primary", disabled: @catalog[:to_convert].zero?,
-          form: { data: { turbo_frame: "_top", turbo_confirm: "Queue an AZW3 conversion for #{number_with_delimiter(@catalog[:to_convert])} books? They convert one at a time in the background (roughly a day per 10k books); converted copies land in Folio's own storage. You can cancel queued work anytime." } } %>
+          form: { data: { turbo_frame: "_top", turbo_confirm: "Queue a conversion to a Kindle-readable MOBI for #{number_with_delimiter(@catalog[:to_convert])} books? They convert one at a time in the background (roughly a day per 10k books); converted copies land in Folio's own storage. You can cancel queued work anytime." } } %>
     <%= button_to "Index pending full text (#{number_with_delimiter(@catalog[:fulltext_pending])})", catalog_index_fulltext_path,
           class: "btn", disabled: @catalog[:fulltext_pending].zero?,
           form: { data: { turbo_frame: "_top", turbo_confirm: "Queue Calibre text extraction for #{number_with_delimiter(@catalog[:fulltext_pending])} books already opted in to full-text search but not yet indexed? Runs serially in the background on the indexing queue." } } %>

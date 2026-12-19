@@ -51,4 +51,56 @@ RSpec.describe EnsureKindleFormatJob do
     expect(Conversion.count).to eq(0)
     expect(ConvertBookJob).not_to have_been_enqueued
   end
+
+  describe "an identical conversion that failed before" do
+    let(:book) { create(:book) }
+    let!(:epub) { create(:book_file, :on_disk, book: book, format: "epub") }
+
+    before { create(:conversion, book: book, book_file: epub, target_format: "mobi", status: "failed", error: "No space left on device") }
+
+    it "is not re-enqueued automatically" do
+      expect { described_class.perform_now(book.id) }.not_to change(Conversion, :count)
+    end
+
+    it "is retried on an explicit user action (force)" do
+      expect { described_class.perform_now(book.id, force: true) }.to change(Conversion, :count).by(1)
+      expect(book.conversions.order(:id).last).to have_attributes(status: "pending", target_format: "mobi")
+    end
+
+    it "no longer counts once an identical conversion has completed since" do
+      create(:conversion, book: book, book_file: epub, target_format: "mobi", status: "completed")
+
+      expect(Conversion.failed_before?(epub, "mobi")).to be(false)
+    end
+  end
+
+  describe "a mixed book whose protected file holds the MOBI slot" do
+    it "converts to AZW3 instead of a MOBI that could never be stored" do
+      book = create(:book)
+      create(:book_file, :on_disk, book: book, format: "mobi", drm: "mobi")
+      epub = create(:book_file, :on_disk, book: book, format: "epub", drm: "none")
+
+      expect { described_class.perform_now(book.id) }.to change(Conversion, :count).by(1)
+      expect(book.conversions.sole).to have_attributes(book_file: epub, target_format: "azw3")
+    end
+
+    it "does nothing, and says why, when both Kindle slots are taken by protected files" do
+      book = create(:book)
+      create(:book_file, :on_disk, book: book, format: "mobi", drm: "mobi")
+      create(:book_file, :on_disk, book: book, format: "azw3", drm: "mobi")
+      create(:book_file, :on_disk, book: book, format: "epub", drm: "none")
+
+      expect { described_class.perform_now(book.id, force: true) }.not_to change(Conversion, :count)
+      expect(book.reload.kindle_blocked_by_drm?).to be(true)
+    end
+
+    it "gives the reader's epub fallback a clear reason instead of a doomed conversion" do
+      book = create(:book)
+      create(:book_file, :on_disk, book: book, format: "epub", drm: "adept")
+      create(:book_file, :on_disk, book: book, format: "docx", drm: "none")
+
+      expect(book.conversion_source_for("epub")).to be_nil
+      expect(book.conversion_blocker("epub")).to include("DRM-protected").and include("EPUB")
+    end
+  end
 end

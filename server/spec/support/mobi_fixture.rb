@@ -5,11 +5,12 @@ module MobiFixture
   module_function
 
   # exth: { 113 => "uuid", 501 => "EBOK" }
-  def build(exth: {})
+  # encryption: the PalmDOC header's encryption-type field (0 = none).
+  def build(exth: {}, encryption: 0)
     exth_records = exth.map { |type, value| [ type, value.bytesize + 8, value ].pack("NNa*") }.join
     exth_block = "EXTH" + [ exth_block_length(exth_records), exth.size ].pack("NN") + exth_records
 
-    palmdoc_header = "\x00" * 16
+    palmdoc_header = [ 0, 0, 0, 0, 0, encryption, 0 ].pack("nnNnnnn")
     mobi_header_length = 24
     mobi_header = "MOBI" + [ mobi_header_length ].pack("N") + ("\x00" * (mobi_header_length - 8))
     record0 = palmdoc_header + mobi_header + exth_block

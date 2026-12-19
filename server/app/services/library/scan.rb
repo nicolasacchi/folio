@@ -215,7 +215,7 @@ class Library::Scan
     status = result.duplicate? ? "duplicate" : "imported"
     @counts[status.to_sym] += 1
     record(path, stat, status: status, sha256: result.book_file.sha256, book_file: result.book_file,
-                       message: result.duplicate? ? "same content as #{result.book_file.path}" : nil)
+                       message: ledger_message(result))
     result
   rescue Library::Ingest::UnsupportedFormat => error
     @counts[:skipped] += 1
@@ -227,12 +227,20 @@ class Library::Scan
     nil
   end
 
+  def ledger_message(result)
+    return "same content as #{result.book_file.path}" if result.duplicate?
+
+    "#{result.book_file.drm_label} — kept as is, not converted" if result.book_file.drm_protected?
+  end
+
   # Same path, different content (or a file that was missing and came
   # back): refresh checksum/size and make it available again. The path
   # itself didn't move, so category is only filled in when blank, never
   # overwritten.
   def refresh_changed_file(book_file, path, category)
-    book_file.update!(sha256: Library.sha256(path), size: File.size(path), available: true)
+    drm = Library::Drm.detect(path, book_file.format)
+    book_file.update!(sha256: Library.sha256(path), size: File.size(path), available: true,
+                      drm: drm, drm_checked_at: (Time.current if drm))
     book = book_file.book
     book.update!(category: category) if category.present? && book.category.blank?
     Library::Ingest::Result.new(book, book_file, false)

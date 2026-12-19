@@ -23,9 +23,10 @@ module Library::DuplicateGroups
     tuples.size
   end
 
-  # The edition all others in the group merge into: most formats first,
-  # then having a cover, then the earliest-added (stable ids win ties).
+  # The edition all others in the group merge into: one with a usable
+  # (not DRM-protected) file first, then most formats, then having a cover,
+  # then the earliest-added (stable ids win ties).
   def merge_target(books)
-    books.min_by { |book| [ -book.book_files.size, book.cover? ? 0 : 1, book.created_at, book.id ] }
+    books.min_by { |book| [ book.book_files.any? { |file| !file.drm_protected? } ? 0 : 1, -book.book_files.size, book.cover? ? 0 : 1, book.created_at, book.id ] }
   end
 end

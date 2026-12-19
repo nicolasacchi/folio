@@ -35,7 +35,7 @@ module Library
     # still working through — or, with REMOVALS off, never starting — the
     # last one.
     def requested_bytes
-      @device.deliveries.evict_requested.includes(book: :book_files).sum { |d| d.book.kindle_file&.size.to_i }
+      @device.deliveries.evict_requested.includes(book: :book_files).sum { |d| (d.book.kindle_file || d.book.protected_kindle_file)&.size.to_i }
     end
 
     def plan
@@ -59,7 +59,7 @@ module Library
 
       scored = @device.deliveries.on_device.includes(book: :book_files).filter_map do |delivery|
         book = delivery.book
-        size = book.kindle_file&.size.to_i
+        size = (book.kindle_file || book.protected_kindle_file)&.size.to_i
         next if size.zero?
 
         state = states[book.id]

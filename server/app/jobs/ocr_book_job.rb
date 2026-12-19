@@ -12,6 +12,13 @@ class OcrBookJob < ApplicationJob
     conversion = Conversion.find_by(id: conversion_id)
     return unless conversion&.pending?
 
+    # A protected file is never converted, OCR'd or processed: record the
+    # outcome and stop. Not an error, so nothing is retried.
+    if conversion.book_file.drm_protected?
+      conversion.mark_failed!(Conversion::DRM_REFUSAL)
+      return
+    end
+
     source = conversion.book_file
     book = conversion.book
     conversion.mark_running!

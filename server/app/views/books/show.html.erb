@@ -48,7 +48,7 @@
 
     <div class="action-deck">
       <div class="action-row">
-        <% if @book.readable_file || @book.book_files.any? %>
+        <% if @book.readable_file || @book.conversion_source_for("epub") %>
           <%= link_to read_book_path(@book), class: "btn btn--primary" do %>
             <%= render "shared/icon", name: "book-open" %>Read in browser
           <% end %>
@@ -105,6 +105,9 @@
             <% end %>
           <% end %>
         <% end %>
+        <% if !@book.readable_file && !@book.conversion_source_for("epub") && (reason = @book.conversion_blocker("epub")) %>
+          <span class="small muted"><%= @book.drm_protected_files.any? ? "Not readable in the browser (DRM-protected)." : reason %></span>
+        <% end %>
         <% if (kindle_file = @book.kindle_file) %>
           <%= link_to download_book_path(@book, fmt: kindle_file.format), class: "btn", data: { turbo: false } do %>
             <%= render "shared/icon", name: "download" %>Download <%= kindle_file.format.upcase %>
@@ -112,7 +115,9 @@
         <% end %>
       </div>
 
-      <% if @devices.any? %>
+      <% if @devices.any? && @book.kindle_blocked_by_drm? && @deliveries.values.none? { |d| !d.removed? } %>
+        <p class="small muted">Not sent to a Kindle: this book's file is DRM-protected, and Folio does not deliver protected files.</p>
+      <% elsif @devices.any? %>
         <%# The device gets the OCR text layer by default when the kindle_file
             has one (see BookFile#delivery_path) — offer a per-device "send
             the untouched scan instead" affordance next to it, and its
@@ -136,7 +141,9 @@
           <% @devices.each do |device| %>
             <% delivery = @deliveries[device.id] %>
             <% preferred = device.id == @preferred_device_id %>
-            <% if delivery.nil? || delivery.removed? %>
+            <% if (delivery.nil? || delivery.removed?) && @book.kindle_blocked_by_drm? %>
+              <span class="small muted">Not sent to <%= device.name %>: DRM-protected.</span>
+            <% elsif delivery.nil? || delivery.removed? %>
               <%= button_to deliveries_path(book_id: @book.id, device_id: device.id), class: "btn" do %>
                 <%= render "shared/icon", name: "send" %>Send to <%= device.name %><% if preferred %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(preferred)</span><% end %>
               <% end %>
@@ -310,11 +317,17 @@
   <% end %>
 
   <p class="section-label">Files</p>
+  <% if @book.drm_protected_files.any? %>
+    <p class="small muted drm-note" id="drm-explanation"><%= drm_explanation %></p>
+  <% end %>
   <% @book.book_files.order(:format).each do |file| %>
     <div class="file-row">
       <%= link_to file.format, root_path(format: file.format),
             class: "stamp stamp--link #{"stamp--ready" if file.kindle_ready?}",
             title: "All books available as #{file.format.upcase}", data: { turbo_frame: "_top" } %>
+      <% if file.drm_label %>
+        <span class="stamp <%= file.drm_protected? ? "stamp--failed" : "stamp--pending" %>" title="<%= file.drm_protected? ? "Folio will not convert, read or send this file" : (file.drm == "pdf_password" ? "Password or permission encryption, not DRM: Folio handles this file as before" : "Folio could not read this file's structure to check for protection") %>"><%= file.drm_label %></span>
+      <% end %>
       <% unless file.available? %>
         <span class="stamp stamp--failed" title="The scanned source file is no longer at <%= file.path %>">missing</span>
       <% end %>
@@ -351,8 +364,8 @@
       "Build text version" above (Library::TextCompanion) is the supported
       reflow path; a plain ebook-convert txt target can silently fail on a
       scanned/OCR'd pdf (see ConvertBookJob::MIN_OUTPUT_SIZE). %>
-  <% convertible = Conversion::OFFERED_TARGET_FORMATS - @book.formats %>
-  <% if convertible.any? && @book.book_files.any? %>
+  <% convertible = (Conversion::OFFERED_TARGET_FORMATS - @book.formats).select { |target| @book.conversion_source_for(target) } %>
+  <% if convertible.any? %>
     <p class="section-label">Convert to</p>
     <div class="actions">
       <% convertible.each do |target| %>
