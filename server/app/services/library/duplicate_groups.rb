@@ -12,7 +12,9 @@ module Library::DuplicateGroups
   # Returns arrays of [id, title, author] tuples, one array per group,
   # sorted by normalized title.
   def tuples
-    Book.pluck(:id, :title, :author)
+    # External (file-less) catalog entries are never duplicates to merge:
+    # there is nothing to fold, and merging would delete the entry.
+    Book.where(external_entry: false).pluck(:id, :title, :author)
         .group_by { |_, title, author| [ normalize(title), normalize(author) ] }
         .values
         .select { |rows| rows.size > 1 }

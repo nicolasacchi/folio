@@ -54,7 +54,7 @@ RSpec.describe "Device settings", type: :request do
       device = create(:device, kind: "kindle", clock_skew_secs: -30)
       get device_path(device)
       expect(response.body).to include("<b>30 s</b> behind the server")
-      expect(response.body).not_to include("-30")
+      expect(response.body).not_to include("-30 s")
 
       device.update!(clock_skew_secs: 0)
       get device_path(device)

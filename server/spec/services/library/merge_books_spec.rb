@@ -16,6 +16,19 @@ RSpec.describe Library::MergeBooks do
     expect(moving.book_id).to eq(target.id)
   end
 
+  it "hands the source's reading history over to the target" do
+    target = create(:book, title: "Dune")
+    source = create(:book, title: "Dune")
+    create(:book_file, :on_disk, book: source, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3")
+    device = create(:device)
+    ReadingSample.create!(book: source, device: device, sampled_at: 1.day.ago, progress_percent: 5, source: "kindle")
+
+    described_class.call(source, target)
+
+    expect(Book.exists?(source.id)).to be(false)
+    expect(target.reading_samples.pluck(:progress_percent)).to eq([ 5.0 ])
+  end
+
   it "keeps the source book when a conflicting managed file cannot move" do
     target = create(:book, title: "Dune")
     source = create(:book, title: "Dune")

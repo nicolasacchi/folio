@@ -32,6 +32,10 @@
   <%= form.label :description %>
   <%= form.text_area :description, rows: 6 %>
 
+  <% if @book.external_entry? %>
+    <%= render "external_books/fields", form: form %>
+  <% end %>
+
   <div class="actions">
     <%= form.submit "Save", class: "btn btn--primary" %>
     <%= link_to "Cancel", book_path(@book), class: "btn btn--quiet" %>

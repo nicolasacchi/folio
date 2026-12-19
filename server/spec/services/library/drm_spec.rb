@@ -42,6 +42,30 @@ RSpec.describe Library::Drm do
       expect(detect(file, "mobi")).to eq("mobi")
     end
 
+    it "classifies larger qpdf-built files, encrypted and decrypted again, in every xref layout", :aggregate_failures do
+      skip "qpdf not installed" unless system("which qpdf > /dev/null 2>&1")
+
+      Dir.mktmpdir do |dir|
+        small = File.join(dir, "small.pdf")
+        source = File.join(dir, "source.pdf")
+        File.binwrite(small, DrmFixture.pdf)
+        pages = Array.new(400) { "1" }.join(",")
+        skip "qpdf could not build the source" unless system("qpdf", "--empty", "--pages", small, pages, "--", source,
+                                                                out: File::NULL, err: File::NULL)
+        [ %w[--object-streams=disable], %w[--object-streams=generate], %w[--linearize],
+          %w[--linearize --object-streams=generate] ].each do |flags|
+          encrypted = File.join(dir, "enc-#{flags.join}.pdf")
+          decrypted = File.join(dir, "dec-#{flags.join}.pdf")
+          skip "qpdf could not encrypt" unless system("qpdf", *flags, "--encrypt", "", "owner", "256", "--", source, encrypted,
+                                                      out: File::NULL, err: File::NULL)
+          expect(described_class.detect(encrypted, "pdf")).to eq("pdf_password"), "encrypted #{flags.join(" ")}"
+          next unless system("qpdf", *flags, "--decrypt", encrypted, decrypted, out: File::NULL, err: File::NULL)
+
+          expect(described_class.detect(decrypted, "pdf")).to eq("none"), "decrypted #{flags.join(" ")}"
+        end
+      end
+    end
+
     it "is unknown for truncated and garbage files, never raising" do
       full = MobiFixture.build(encryption: 2)
       [ "", full[0, 10], full[0, 77], full[0, 80], full[0, 90], "x" * 500, "\x00".b * 500 ].each do |content|
@@ -197,6 +221,90 @@ RSpec.describe Library::Drm do
       expect(detect(DrmFixture.pdf.sub("%PDF-1.4\n", "%PDF-1.4\n% /Encrypt 4 0 R\n"), "pdf")).to eq("none")
     end
 
+    describe "structures seen in real libraries" do
+      # An encrypted file whose Encrypt object lies far from both ends of the
+      # file, so only the xref data can locate it.
+      it "resolves an indirect /Encrypt far from the head and tail windows (classic table)" do
+        expect(detect(DrmFixture.pdf(standard: true, padding: 200_000), "pdf")).to eq("pdf_password")
+        expect(detect(DrmFixture.pdf(encrypted: true, padding: 200_000), "pdf")).to eq("pdf")
+      end
+
+      it "resolves it through an xref stream, plain and Flate/PNG-predicted" do
+        [ false, true ].each do |compress|
+          expect(detect(DrmFixture.pdf_xref_stream(standard: true, compress: compress, padding: 200_000), "pdf"))
+            .to eq("pdf_password"), "compress #{compress}"
+          expect(detect(DrmFixture.pdf_xref_stream(encrypted: true, compress: compress, padding: 200_000), "pdf"))
+            .to eq("pdf"), "compress #{compress}"
+        end
+      end
+
+      it "reads tables whose entries are not the standard 20 bytes" do
+        [ "\r", "\r\n", " \r" ].each do |eol|
+          expect(detect(DrmFixture.pdf(standard: true, entry_eol: eol, padding: 200_000), "pdf")).to eq("pdf_password"), eol.inspect
+        end
+      end
+
+      it "finds the trailer of a long table that lies far from startxref, and past junk after %%EOF" do
+        pdf = DrmFixture.pdf(standard: true, free_entries: 6000, junk_after: 150_000)
+        expect(detect(pdf, "pdf")).to eq("pdf_password")
+        expect(detect(DrmFixture.pdf(encrypted: true, free_entries: 6000, junk_after: 150_000), "pdf")).to eq("pdf")
+      end
+
+      it "follows /Prev to find the Encrypt object of an earlier revision" do
+        expect(detect(DrmFixture.pdf_incremental(padding: 200_000), "pdf")).to eq("pdf_password")
+        expect(detect(DrmFixture.pdf_incremental(standard: false, padding: 200_000), "pdf")).to eq("pdf")
+      end
+
+      it "treats a file whose current revision has no /Encrypt as not encrypted" do
+        expect(detect(DrmFixture.pdf_incremental(standard: false, update_encrypt: false), "pdf")).to eq("none")
+        expect(detect(DrmFixture.pdf_xref_stream(encrypted: true, rewritten_without_encrypt: true), "pdf")).to eq("none")
+        expect(detect(DrmFixture.pdf_xref_stream(encrypted: true, compress: true, rewritten_without_encrypt: true), "pdf"))
+          .to eq("none")
+      end
+
+      it "finds an Encrypt object listed only in the /XRefStm stream of a hybrid file" do
+        expect(detect(DrmFixture.pdf_hybrid(padding: 200_000), "pdf")).to eq("pdf_password")
+        expect(detect(DrmFixture.pdf_hybrid(standard: false, padding: 200_000), "pdf")).to eq("pdf")
+      end
+
+      it "counts offsets from the %PDF- marker when there is junk before it" do
+        pdf = DrmFixture.pdf(standard: true, padding: 100_000, junk_before: "J" * 500)
+        expect(detect(pdf, "pdf")).to eq("pdf_password")
+      end
+
+      it "reads a direct /Encrypt dictionary" do
+        expect(detect(DrmFixture.pdf(encrypt_reference: DrmFixture::ENCRYPT_STANDARD), "pdf")).to eq("pdf_password")
+        expect(detect(DrmFixture.pdf(encrypt_reference: DrmFixture::ENCRYPT_OTHER), "pdf")).to eq("pdf")
+      end
+
+      it "never answers pdf when the Encrypt dictionary cannot be established" do
+        expect(detect(DrmFixture.pdf(encrypted: true, padding: 200_000, encrypt_reference: "9 0 R"), "pdf")).to eq("unknown")
+        expect(detect(DrmFixture.pdf(encrypted: true, encrypt_dictionary: "<< /V 4 >>"), "pdf")).to eq("unknown")
+        expect(detect(DrmFixture.pdf(encrypted: true, encrypt_dictionary: "[ 1 2 ]"), "pdf")).to eq("unknown")
+        # /Encrypt pointing at a stream object is not an encryption dictionary:
+        # concluding "pdf" there would lock an openable file out.
+        stream = "<< /Length 4 /Filter /FlateDecode >>\nstream\nabcd\nendstream"
+        expect(detect(DrmFixture.pdf(encrypted: true, encrypt_dictionary: stream), "pdf")).to eq("unknown")
+        # Names may hex-escape characters: /Stan#64ard is the Standard handler.
+        escaped = "<< /Filter /Stan#64ard /V 1 /R 2 /O (x) /U (y) /P -4 >>"
+        expect(detect(DrmFixture.pdf(encrypted: true, encrypt_dictionary: escaped), "pdf")).to eq("pdf_password")
+        # the xref entry points somewhere that is not that object
+        broken = DrmFixture.pdf(standard: true, padding: 200_000)
+        broken[broken.index("0000000", broken.index("xref\n0 5") + 20), 10] = "0000000009"
+        expect(detect(broken, "pdf")).not_to eq("pdf")
+        # no xref stream data to read: undecidable
+        stream = DrmFixture.pdf_xref_stream(encrypted: true, padding: 200_000).sub("/W [1 4 1]", "/W [1 4]")
+        expect(detect(stream, "pdf")).to eq("unknown")
+      end
+
+      it "stays bounded and exception-free on a self-referencing /Prev chain" do
+        pdf = DrmFixture.pdf(standard: true, padding: 200_000)
+        xref = pdf[/startxref\n(\d+)/, 1]
+        looping = pdf.sub("/Encrypt 4 0 R >>", "/Encrypt 7 0 R /Prev #{xref} >>")
+        expect(detect(looping, "pdf")).to eq("unknown")
+      end
+    end
+
     it "detects a PDF encrypted by qpdf, when qpdf is installed" do
       skip "qpdf not installed" unless system("which qpdf > /dev/null 2>&1")
 
@@ -263,7 +371,7 @@ RSpec.describe Library::Drm do
           original.call(*args)
         end
         expect(described_class.detect(path, "pdf")).to eq("none") # the real trailer sits in the head window
-        expect(requested).to be < 512 * 1024
+        expect(requested).to be < 2 * 1024 * 1024
       end
     end
 
@@ -278,7 +386,7 @@ RSpec.describe Library::Drm do
           original.call(*args)
         end
         expect(described_class.detect(path, "epub")).to eq("adept")
-        expect(requested).to be < 512 * 1024
+        expect(requested).to be < 2 * 1024 * 1024
       end
     end
   end

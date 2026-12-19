@@ -79,6 +79,9 @@ class Library::Ingest
     stored_file = @mode == :reference ? @source_path : destination
     book_file = nil
     drm = Library::Drm.detect(stored_file, format)
+    # A real file turns a file-less catalog entry into a normal book; the
+    # store facts stay on it. DRM detection (above) applies to it as usual.
+    book.external_entry = false if book.persisted? && book[:external_entry]
     Book.transaction do
       book.save!
       book_file = book.book_files.create!(

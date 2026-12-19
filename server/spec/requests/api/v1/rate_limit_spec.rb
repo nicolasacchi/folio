@@ -6,6 +6,8 @@ require 'rails_helper'
 # counting store (test's default :null_store never counts), and resets
 # everything afterwards.
 RSpec.describe "Device API rate limiting", type: :request do
+  include ActiveSupport::Testing::TimeHelpers
+
   let!(:device) { create(:device) }
   let(:headers) { { "X-Api-Token" => device.raw_token } }
 
@@ -15,7 +17,9 @@ RSpec.describe "Device API rate limiting", type: :request do
     Rack::Attack.enabled = true
     Rack::Attack.cache.store = ActiveSupport::Cache::MemoryStore.new
 
-    example.run
+    # The throttles count in fixed windows: pin the clock so a burst can
+    # never straddle a window boundary and start counting from zero again.
+    freeze_time { example.run }
 
     Rack::Attack.enabled = original_enabled
     Rack::Attack.cache.store = original_store

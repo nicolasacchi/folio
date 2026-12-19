@@ -1,0 +1,24 @@
+<%# Store facts of a file-less catalog entry; shared by the add form and the edit page. %>
+<%= form.label :store, "Store" %>
+<%= form.text_field :store, list: "external-book-stores", autocomplete: "off", placeholder: "Amazon Kindle, Kobo…" %>
+<datalist id="external-book-stores">
+  <% Book::STORES.each do |name| %><option value="<%= name %>"><% end %>
+</datalist>
+
+<%= form.label :external_url, "Link to open it in the store's reader" %>
+<%= form.url_field :external_url, placeholder: "https://…", maxlength: Book::EXTERNAL_URL_MAX %>
+
+<%= form.label :purchased_on, "Purchased on (optional)" %>
+<%= form.date_field :purchased_on %>
+
+<span class="settings-check">
+  <%= form.check_box :drm_free_available %>
+  <%= form.label :drm_free_available, "A DRM-free download is available from the store" %>
+</span>
+
+<%= form.label :drm_free_hint, "How to fetch the file (optional)" %>
+<%= form.text_field :drm_free_hint, maxlength: Book::EXTERNAL_HINT_MAX,
+      placeholder: "e.g. Account > My books > Download EPUB, then upload it here" %>
+
+<%= form.label :note, "Note" %>
+<%= form.text_area :note, rows: 3 %>

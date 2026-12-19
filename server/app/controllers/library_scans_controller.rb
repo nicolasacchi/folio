@@ -30,7 +30,7 @@ class LibraryScansController < ApplicationController
         # alone would read ~29k forever now that fulltext is opt-in.
         fulltext_pending: Book.where(fulltext_enabled: true, has_fulltext: false).count,
         duplicate_groups: Library::DuplicateGroups.count,
-        to_enrich: Book.where(description: [ nil, "" ]).where(enriched_at: nil).count,
+        to_enrich: Book.where(external_entry: false).where(description: [ nil, "" ]).where(enriched_at: nil).count,
         embedded: Library::Embeddings.available? ? Library::Embeddings.count : nil,
         chunk_book_count: Library::Embeddings.available? ? Library::Embeddings.chunk_book_count : nil,
         queued: SolidQueue::Job.where(class_name: CatalogController::BATCH_JOB_CLASSES, finished_at: nil).count,

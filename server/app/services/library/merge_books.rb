@@ -12,6 +12,9 @@
 class Library::MergeBooks
   def self.call(source, target)
     raise ArgumentError, "cannot merge a book into itself" if source.id == target.id
+    # A file-less external entry has nothing to move and must not be deleted
+    # by the "source is empty now" cleanup below.
+    return [] if source.external_entry?
 
     moved = []
     source.book_files.each do |file|
@@ -40,8 +43,15 @@ class Library::MergeBooks
       FileUtils.cp(source.cover_path, target.cover_path)
     end
 
+    # A file that lands on an external entry makes it a normal book.
+    target.update!(external_entry: false) if moved.any? && target[:external_entry]
+
     source.reload
-    source.destroy! if source.book_files.none?
+    if source.book_files.none?
+      # Reading history is the owner's long-term record: it follows the book.
+      source.reading_samples.update_all(book_id: target.id)
+      source.reload.destroy!
+    end
     BookSearch.index_book!(target)
     moved
   end

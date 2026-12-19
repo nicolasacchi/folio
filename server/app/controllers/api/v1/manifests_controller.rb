@@ -18,7 +18,13 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   #                       text-variant delivery whose AZW3 companion is still
   #                       being built is listed with the file it falls back
   #                       to (BookFile#delivery_path) and re-delivers when the
-  #                       companion lands.
+  #                       companion lands. That applies only to a book already
+  #                       delivered: for one the device has not received yet,
+  #                       the item is omitted while the companion is pending
+  #                       (same bounded PREPARATION_GRACE, measured the same
+  #                       way) so the device never downloads the raw file and
+  #                       then the companion; after the grace the fallback is
+  #                       listed as before.
   #   filenames         — unique per device across items and removals
   #                       (Device#delivery_filenames)
   MANIFEST_VERSION = 4
@@ -58,8 +64,15 @@ class Api::V1::ManifestsController < Api::V1::BaseController
       # The grace runs from when preparation became pending: the later of the
       # queueing and the Kindle file's last change (a conversion that lands
       # long after "Send" must not find its grace already used up).
-      next if preparing && !delivery.delivered? &&
-        [ delivery.updated_at, file.updated_at ].max > PREPARATION_GRACE.ago
+      within_grace = [ delivery.updated_at, file.updated_at ].max > PREPARATION_GRACE.ago
+      next if preparing && !delivery.delivered? && within_grace
+
+      # The same wait for a text-variant delivery whose AZW3 companion is not
+      # built yet: only a pdf (the one source TextCompanionJob builds from)
+      # can have a pending companion; any other file falls back to the
+      # "auto" chain for good, so there is nothing to wait for.
+      next if delivery.variant == "text" && file.format == "pdf" && !file.text_kindle_usable? &&
+        !delivery.delivered? && within_grace
 
       # This device's own variant choice (Delivery#variant) — passed into
       # delivery_format/filename/size/sha256 so a variant switch alone

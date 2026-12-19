@@ -26,8 +26,10 @@ class Conversion < ApplicationRecord
   # rows and the validation above keep working.
   OFFERED_TARGET_FORMATS = TARGET_FORMATS - %w[txt]
 
-  # Stock Calibre (9.19.0 checked: its input formats list has no kfx) cannot
-  # read KFX, so every conversion from one fails. A KFX is never offered as a
+  # Stock Calibre cannot read KFX (checked on 9.19.0, whose Plumber raises
+  # "No plugin to handle input format: kfx"; production's 6.13.0 is not
+  # confirmed, and Calibre.run classifies that failure as permanent either
+  # way - see Calibre::UnsupportedInput), so every conversion from one fails. A KFX is never offered as a
   # source; a KFX-only book is simply "cannot be converted".
   UNCONVERTIBLE_SOURCE_FORMATS = %w[kfx].freeze
 
@@ -41,6 +43,9 @@ class Conversion < ApplicationRecord
   # Outcome recorded (instead of running Calibre) when a conversion is asked
   # of a DRM-protected file. Deterministic, so never retried.
   DRM_REFUSAL = "Not converted: the source file is DRM-protected. Folio does not convert, read or process protected files.".freeze
+  # Stored message prefix of a conversion Calibre cannot do at all: no input
+  # plugin for the source format (Calibre::UnsupportedInput).
+  UNSUPPORTED_INPUT_ERROR = "Calibre cannot read ".freeze
   # Error stamped by .sweep_stuck!; a worker crash says nothing about the
   # file, so it does not count as a deterministic failure (see .failed_before?).
   TIMEOUT_ERROR = "conversion timed out (worker stopped)".freeze
@@ -91,6 +96,16 @@ class Conversion < ApplicationRecord
     last_success = identical.where(status: "completed").maximum(:created_at)
     failures = failures.where("created_at > ?", last_success) if last_success
     failures.exists?
+  end
+
+  # True when an identical conversion was refused for good by Calibre (the
+  # source is DRM-protected, or Calibre has no input plugin for its format):
+  # not even an explicit "Convert"/"Send" click can change that outcome.
+  def self.refused_for_good?(book_file, target_format, kind: "calibre")
+    where(book_file_id: book_file.id, target_format: target_format, kind: kind, status: "failed")
+      .where("source_sha256 IS NULL OR source_sha256 = ?", book_file.sha256)
+      .where("error = ? OR error LIKE ?", DRM_REFUSAL, "#{sanitize_sql_like(UNSUPPORTED_INPUT_ERROR)}%")
+      .exists?
   end
 
   # Marks running conversions whose worker appears to have died as failed,

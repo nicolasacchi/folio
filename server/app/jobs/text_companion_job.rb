@@ -60,6 +60,9 @@ class TextCompanionJob < ApplicationJob
     # reindex, harmless when it isn't the chosen source" reasoning
     # OcrBookJob uses for its own always-reindex.
     IndexBookJob.perform_later(book.id)
+  rescue Calibre::DrmProtected
+    conversion.book_file.mark_drm_from_calibre!
+    conversion.mark_failed!(Conversion::DRM_REFUSAL)
   rescue Calibre::Error, Library::TextCompanion::Error => error
     conversion.mark_failed!(error.message)
   rescue StandardError => error

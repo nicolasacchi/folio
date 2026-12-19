@@ -1,5 +1,6 @@
 class BooksController < ApplicationController
   before_action :set_book, only: [ :show, :edit, :update, :destroy, :cover, :download, :reindex, :unindex, :build_text ]
+  before_action :refuse_external_entry, only: [ :reindex, :build_text ]
 
   PER_PAGE = 48
   SORTS = %w[recent title author].freeze
@@ -35,6 +36,10 @@ class BooksController < ApplicationController
       @format = params[:format].presence
       # ?drm=1: only books with a DRM-protected file (see the library scan page).
       @drm = params[:drm].present? ? "1" : nil
+      # ?external=1: only file-less external entries; ?drmfree=1: the
+      # external entries whose store offers a DRM-free download worth fetching.
+      @external = params[:external].present? ? "1" : nil
+      @drm_free = params[:drmfree].present? ? "1" : nil
       @year = params[:year].presence&.to_i
       @language = params[:language].presence
       @added = parse_date(params[:added])
@@ -48,6 +53,8 @@ class BooksController < ApplicationController
       scope = scope.where(series: @series) if @series
       scope = scope.where(id: BookFile.where(format: @format).select(:book_id)) if @format
       scope = scope.where(id: BookFile.drm_protected.select(:book_id)) if @drm
+      scope = scope.external_entries if @external
+      scope = scope.drm_free_downloadable if @drm_free
       scope = scope.where(published_year: @year) if @year
       scope = scope.where(language: @language) if @language
       scope = scope.where(created_at: @added.all_day) if @added
@@ -78,7 +85,8 @@ class BooksController < ApplicationController
       @books = scope.includes(:book_files, :conversions).offset((@page - 1) * PER_PAGE).limit(PER_PAGE)
 
       @stats = Rails.cache.fetch("library_stats", expires_in: 10.minutes) do
-        { books: Book.count, files: BookFile.count, bytes: BookFile.sum(:size) }
+        { books: Book.count, files: BookFile.count, bytes: BookFile.sum(:size),
+          external: Book.external_entries.count, drm_free: Book.drm_free_downloadable.count }
       end
 
       category_counts = Rails.cache.fetch("library_categories", expires_in: 10.minutes) do
@@ -109,6 +117,7 @@ class BooksController < ApplicationController
     @preferred_device_id = preferred_id
     @deliveries = @book.deliveries.index_by(&:device_id)
     @annotations = @book.annotations.with_content.includes(:device).recent.limit(100)
+    @history = ReadingHistory.new(@book.reading_samples.visible_to(Current.user), window: nil)
     @vocab_entries = @book.vocab_entries.where(user: Current.user).includes(:book).recent.limit(50)
   end
 
@@ -279,7 +288,16 @@ class BooksController < ApplicationController
   end
 
   def book_params
-    params.expect(book: [ :title, :author, :series, :series_index, :language, :description, :published_year, :category ])
+    permitted = [ :title, :author, :series, :series_index, :language, :description, :published_year, :category ]
+    # The store facts belong to file-less entries only.
+    permitted += ExternalBooksController::FIELDS if @book&.external_entry?
+    params.expect(book: permitted)
+  end
+
+  def refuse_external_entry
+    return unless @book.external_entry?
+
+    redirect_to @book, alert: "This is an external book: Folio holds no file for it."
   end
 
   # Turns Book.group(:category).count ("fiction/sf" => 340, "practical" => 12, …)

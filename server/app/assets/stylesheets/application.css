@@ -808,3 +808,23 @@ a.stamp:hover { border-color: var(--accent); }
 
 .inline-user-form { display: flex; gap: .5rem; align-items: center; margin: 0; }
 .inline-user-form input[type="password"] { width: 10rem; }
+
+/* Reading history: year heatmap + progress sparkline (inline SVG). */
+.heatmap-wrap { overflow-x: auto; margin: 0 0 .5rem; }
+.heatmap { display: block; max-width: 100%; height: auto; }
+.heatmap-month { fill: var(--ink-soft); font-size: 9px; }
+.heatmap-cell--0 { fill: var(--paper-sunken); }
+.heatmap-cell--1 { fill: color-mix(in srgb, var(--accent) 25%, var(--paper-sunken)); }
+.heatmap-cell--2 { fill: color-mix(in srgb, var(--accent) 50%, var(--paper-sunken)); }
+.heatmap-cell--3 { fill: color-mix(in srgb, var(--accent) 75%, var(--paper-sunken)); }
+.heatmap-cell--4 { fill: var(--accent); }
+.sparkline { display: block; width: 260px; max-width: 100%; height: 56px; margin-bottom: .35rem; }
+.sparkline-axis { stroke: var(--line); stroke-width: 1; }
+.sparkline-line { stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.sparkline-dot { fill: var(--accent); }
+
+/* ---------- External (file-less) catalog entries ---------- */
+.shelf-item--external .cover { outline: 2px dashed var(--accent); outline-offset: -3px; }
+.external-card { margin: 1rem 0; }
+.external-card .small { margin: .35rem 0; }
+.csv-result li { margin: .15rem 0; }

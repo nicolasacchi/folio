@@ -342,5 +342,5 @@
     <span class="grow small muted">Token is hidden after creation — only its digest is stored. Remove this device and add a new one to get a fresh token.</span>
   <% end %>
   <%= button_to "Remove device", device_path(@device), method: :delete, class: "btn btn--danger",
-        form: { data: { turbo_confirm: "Remove #{@device.name}? Its token stops working immediately." } } %>
+        form: { data: { turbo_confirm: "Remove #{@device.name}? Its token stops working immediately, and its synced reading positions and recorded reading history are deleted with it." } } %>
 </div>

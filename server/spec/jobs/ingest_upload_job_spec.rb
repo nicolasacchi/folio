@@ -63,4 +63,14 @@ RSpec.describe IngestUploadJob do
     expect(Book.count).to eq(1)
     expect(File.exist?(stashed)).to be(false)
   end
+
+  it "attaches the file to an external entry and clears its flag" do
+    entry = create(:book, title: "The Salt Road", author: "Ada Author", external_entry: true, store: "Kobo")
+
+    described_class.perform_now(stashed.to_s, original_filename: "The Salt Road -- Ada Author.txt", book_id: entry.id)
+
+    expect(entry.reload.book_files.count).to eq(1)
+    expect(entry.external_entry).to be(false)
+    expect(Book.where(title: "The Salt Road").count).to eq(1)
+  end
 end

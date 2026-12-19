@@ -17,6 +17,8 @@ class ParseSidecarJob < ApplicationJob
       progress_percent: estimate_percent(state.book, result.last_position),
       parsed_at: Time.current
     )
+    ReadingSample.record_from_state(state)
+    Library::SidecarAnnotations.import_bundle(state)
   end
 
   private

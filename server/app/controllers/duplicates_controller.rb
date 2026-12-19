@@ -37,7 +37,7 @@ class DuplicatesController < ApplicationController
 
   def merge
     target = Book.find(params[:target_id])
-    sources = Book.where(id: Array(params[:source_ids])).where.not(id: target.id)
+    sources = Book.where(id: Array(params[:source_ids]), external_entry: false).where.not(id: target.id)
     merged = sources.map { |source| Library::MergeBooks.call(source, target) }
 
     redirect_to duplicates_path,

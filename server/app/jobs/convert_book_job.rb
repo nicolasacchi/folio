@@ -76,6 +76,14 @@ class ConvertBookJob < ApplicationJob
     # minutes-long extraction on this queue would block reader
     # auto-conversions and Kindle prep behind it.
     IndexBookJob.perform_later(book.id) if book.fulltext_enabled? && !had_fulltext
+  rescue Calibre::DrmProtected
+    # Calibre's own verdict on a file Folio's header check did not flag:
+    # same outcome as a detected one, so the shelf shows no failure badge.
+    conversion.book_file.mark_drm_from_calibre!
+    conversion.mark_failed!(Conversion::DRM_REFUSAL)
+  rescue Calibre::UnsupportedInput => error
+    # Permanent for this format on this Calibre build (e.g. no KFX input).
+    conversion.mark_failed!("#{Conversion::UNSUPPORTED_INPUT_ERROR}#{conversion.book_file.format.upcase} files (no input plugin). #{error.message}")
   rescue Calibre::Error, Library::Ingest::UnsupportedFormat => error
     conversion.mark_failed!(error.message)
   rescue StandardError => error

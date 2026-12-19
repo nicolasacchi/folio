@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_19_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_19_140000) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -29,6 +29,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_19_120000) do
     t.string "raw_title", null: false
     t.string "source", default: "clippings", null: false
     t.datetime "updated_at", null: false
+    t.integer "position_start"
+    t.integer "position_end"
     t.index ["book_id", "added_at"], name: "index_annotations_on_book_id_and_added_at"
     t.index ["book_id"], name: "index_annotations_on_book_id"
     t.index ["device_id", "fingerprint"], name: "index_annotations_on_device_id_and_fingerprint", unique: true
@@ -90,10 +92,19 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_19_120000) do
     t.float "series_index"
     t.string "title", null: false
     t.datetime "updated_at", null: false
+    t.boolean "external_entry", default: false, null: false
+    t.string "store"
+    t.string "external_url"
+    t.date "purchased_on"
+    t.boolean "drm_free_available", default: false, null: false
+    t.string "drm_free_hint"
+    t.text "note"
     t.index "lower(title)", name: "index_books_on_lower_title"
     t.index ["author"], name: "index_books_on_author"
     t.index ["category"], name: "index_books_on_category"
     t.index ["created_at"], name: "index_books_on_created_at"
+    t.index ["drm_free_available"], name: "index_books_on_drm_free_available"
+    t.index ["external_entry"], name: "index_books_on_external_entry"
     t.index ["fulltext_enabled"], name: "index_books_on_fulltext_enabled"
     t.index ["has_fulltext"], name: "index_books_on_has_fulltext"
     t.index ["public_id"], name: "index_books_on_public_id", unique: true
@@ -242,6 +253,24 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_19_120000) do
     t.index ["user_id"], name: "index_reader_positions_on_user_id"
   end
 
+  create_table "reading_samples", force: :cascade do |t|
+    t.integer "book_id", null: false
+    t.integer "device_id", null: false
+    t.integer "user_id"
+    t.datetime "sampled_at", null: false
+    t.datetime "content_mtime"
+    t.float "progress_percent"
+    t.integer "last_position"
+    t.string "source", default: "kindle", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["book_id", "device_id", "sampled_at"], name: "index_reading_samples_on_series"
+    t.index ["book_id"], name: "index_reading_samples_on_book_id"
+    t.index ["device_id"], name: "index_reading_samples_on_device_id"
+    t.index ["sampled_at"], name: "index_reading_samples_on_sampled_at"
+    t.index ["user_id"], name: "index_reading_samples_on_user_id"
+  end
+
   create_table "reading_states", force: :cascade do |t|
     t.integer "annotation_count", default: 0, null: false
     t.integer "book_id", null: false
@@ -325,6 +354,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_19_120000) do
   add_foreign_key "kosync_progresses", "kosync_credentials"
   add_foreign_key "reader_positions", "books"
   add_foreign_key "reader_positions", "users"
+  add_foreign_key "reading_samples", "books"
+  add_foreign_key "reading_samples", "devices"
+  add_foreign_key "reading_samples", "users"
   add_foreign_key "reading_states", "books"
   add_foreign_key "reading_states", "devices"
   add_foreign_key "sessions", "users"

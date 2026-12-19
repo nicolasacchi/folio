@@ -47,6 +47,7 @@
         <% if annotation.location_label %> · <%= location_label_html(annotation) %><% end %>
         <% if annotation.added_at %> · <%= l annotation.added_at.to_date, format: :long %><% end %>
         · <%= annotation.device.name %>
+        <% if annotation.source == "sidecar" %> · <span class="muted" title="Read from the Kindle sidecar; that layout is not verified on the Paperwhite 12.">from sidecar (unverified)</span><% end %>
       </footer>
     </blockquote>
   <% end %>

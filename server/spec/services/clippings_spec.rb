@@ -70,6 +70,18 @@ RSpec.describe Library::Clippings do
     let!(:device) { create(:device) }
     let!(:book) { create(:book, title: "Il nome della rosa", author: "Umberto Eco") }
 
+    it "enriches a sidecar-origin row with the same text instead of adding a twin (sidecar first)" do
+      twin = create(:annotation, book: book, device: device, source: "sidecar", kind: "note",
+        content: "da  rileggere.", position_start: 690, position_end: 690, page: nil, added_at: nil)
+
+      described_class.import(device, italian_clippings)
+      described_class.import(device, italian_clippings)
+
+      expect(device.annotations.notes.count).to eq(1)
+      expect(twin.reload).to have_attributes(source: "sidecar", position_start: 690, location_start: 690,
+        added_at: Time.zone.local(2026, 7, 6, 21, 15, 0))
+    end
+
     it "creates annotations matched to books, idempotently" do
       stats = described_class.import(device, italian_clippings)
       expect(stats[:imported]).to eq(3)

@@ -5,8 +5,9 @@ class Annotation < ApplicationRecord
   KINDS = %w[highlight note bookmark].freeze
   # Where the row was written from: parsed out of a device's
   # "My Clippings.txt" (see Library::Clippings), or saved directly by the
-  # in-browser reader.
-  SOURCES = %w[clippings web].freeze
+  # in-browser reader, or extracted from a synced sidecar bundle (see
+  # Library::SidecarAnnotations — additive, never deletes).
+  SOURCES = %w[clippings web sidecar].freeze
   # Colors offered by the in-browser reader's highlight tool. Only
   # meaningful for source "web" — clippings-sourced rows never carry a
   # color, so this validation is scoped off of `source` and leaves the

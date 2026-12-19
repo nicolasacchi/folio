@@ -284,4 +284,14 @@ RSpec.describe TextCompanionJob do
     expect(conversion.reload).to be_failed
     expect(conversion.error).to eq("disk exploded")
   end
+
+  it "marks the conversion as a DRM refusal (not a generic failure) when Calibre reports a protected input" do
+    stub_extract_text
+    allow(Calibre).to receive(:convert).and_raise(Calibre::DrmProtected, "DRM")
+
+    expect { described_class.perform_now(conversion.id) }.not_to raise_error
+
+    expect(conversion.reload).to be_failed
+    expect(conversion.error).to eq(Conversion::DRM_REFUSAL)
+  end
 end

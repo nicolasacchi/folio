@@ -46,6 +46,9 @@
             title: "Everything added that day" %>
     </p>
 
+    <% if @book.external_entry? %>
+      <%= render "books/external_card", book: @book %>
+    <% else %>
     <div class="action-deck">
       <div class="action-row">
         <% if @book.readable_file || @book.conversion_source_for("epub") %>
@@ -238,12 +241,18 @@
         <% end %>
       </div>
     </div>
+    <% end %>
   </div>
 </div>
 
 <% if @book.description.present? %>
   <p class="section-label">About</p>
   <p class="book-description"><%= simple_format(@book.description) %></p>
+<% end %>
+
+<% if @book.external_entry? && @book.note.present? %>
+  <p class="section-label">Note</p>
+  <p class="book-description"><%= simple_format(@book.note) %></p>
 <% end %>
 
 <% if @similar.any? %>
@@ -283,6 +292,8 @@
   <% end %>
 <% end %>
 
+<%= render "books/reading_history", book: @book, history: @history %>
+
 <% if @annotations.any? %>
   <p class="section-label">
     Highlights &amp; notes (<%= @annotations.size %>)
@@ -296,6 +307,7 @@
         <% if annotation.location_label %><%= location_label_html(annotation) %> · <% end %><%
         %><% if annotation.added_at %><%= l annotation.added_at.to_date, format: :long %> · <% end %><%
         %><%= annotation.device.name %>
+        <% if annotation.source == "sidecar" %> · <span class="muted" title="Read from the Kindle sidecar; that layout is not verified on the Paperwhite 12.">from sidecar (unverified)</span><% end %>
       </footer>
     </blockquote>
   <% end %>
@@ -309,6 +321,7 @@
   <%= render partial: "vocab_entries/entry", collection: @vocab_entries, as: :entry %>
 <% end %>
 
+<% unless @book.external_entry? %>
 <%= turbo_frame_tag "book_files" do %>
   <% if @conversions.any?(&:pending?) || @conversions.any?(&:running?) %>
     <%# Reloads this frame while work is in flight; the attribute disappears
@@ -403,4 +416,5 @@
       <% end %>
     <% end %>
   <% end %>
+<% end %>
 <% end %>

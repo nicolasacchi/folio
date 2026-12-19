@@ -20,6 +20,7 @@ class Book < ApplicationRecord
   has_many :book_files, dependent: :destroy
   has_many :conversions, dependent: :destroy
   has_many :reading_states, dependent: :destroy
+  has_many :reading_samples, dependent: :delete_all
   has_many :deliveries, dependent: :destroy
   has_many :annotations, dependent: :nullify
   has_many :reader_positions, dependent: :destroy
@@ -36,6 +37,35 @@ class Book < ApplicationRecord
   # no scan path). "_inbox" is a valid single segment.
   validates :category, format: { with: %r{\A[a-z0-9_]+(?:/[a-z0-9_]+)?\z} }, allow_blank: true
 
+  # File-less catalog entries (see #external_entry?): suggestions offered for
+  # the free-text store field. "other" is a suggestion only; any text is valid.
+  STORES = [ "Amazon Kindle", "Kobo", "Google Play", "Apple Books", "IBS", "Feltrinelli", "Mondadori Store", "other" ].freeze
+  EXTERNAL_URL_MAX = 2000
+  EXTERNAL_HINT_MAX = 500
+
+  before_validation :normalize_external_fields
+  validates :external_url, length: { maximum: EXTERNAL_URL_MAX }
+  validate :external_url_is_http
+  validates :drm_free_hint, length: { maximum: EXTERNAL_HINT_MAX }
+  validates :store, length: { maximum: 100 }
+  validate :external_entry_not_duplicated, if: :external_entry?, unless: :skip_external_duplicate_check
+
+  # Set by the bulk importer, which checks its own preloaded key set instead
+  # of one query per row.
+  attr_accessor :skip_external_duplicate_check
+
+  # The shelf's external / DRM-free counts live in the 10-minute
+  # "library_stats" cache; adding, importing, converting or removing an
+  # external entry must show up at once.
+  after_commit :expire_library_stats,
+    if: -> { self[:external_entry] || saved_change_to_external_entry? || saved_change_to_drm_free_available? }
+
+  scope :external_entries, -> { where(external_entry: true) }
+  # Books an external entry can collide with: current entries plus books
+  # that started as one (uploading the file clears the flag but the store
+  # facts stay on the row).
+  scope :external_origin, -> { where(external_entry: true).or(where.not(store: [ nil, "" ])) }
+  scope :drm_free_downloadable, -> { external_entries.where(drm_free_available: true) }
   scope :in_category, ->(category) { where(category: category) }
   scope :in_category_root, ->(root) { where("category = ? OR category LIKE ?", root, "#{sanitize_sql_like(root)}/%") }
 
@@ -61,6 +91,34 @@ class Book < ApplicationRecord
       book = books[hit[:book_id]]
       SearchHit.new(book, hit[:snippet], hit[:rank]) if book
     end
+  end
+
+  # A catalog entry for a book the owner has elsewhere (a store's own
+  # reader), with no file Folio holds: it exists without book_files on
+  # purpose. Everything that needs a file (reader, conversions, Kindle queue,
+  # OCR, full-text, merge, scans) must skip these; uploading a real file
+  # clears the flag (Library::Ingest) and the book becomes a normal one.
+  # `external_entry` is the flag; the predicate is the question every caller
+  # asks, so it also covers a (transient) flagged book that already holds a file.
+  def external_entry?
+    super && book_files.none?
+  end
+
+  # Key two external entries are "the same" on: normalized title+author+store.
+  def self.external_key(title, author, store)
+    [ title, author, store ].map { |value| value.to_s.squish.downcase }
+  end
+
+  # Every external entry's key (and that of books that started as one), for callers that check many candidates.
+  def self.external_keys
+    external_origin.pluck(:title, :author, :store).to_set { |row| external_key(*row) }
+  end
+
+  # "Open in Kobo" / "Open in the store" for the link to the store's reader.
+  def open_in_label
+    name = store.to_s.strip
+    name = "the store" if name.blank? || name.casecmp?("other")
+    "Open in #{name}"
   end
 
   # Files Folio may act on (deliver, convert, read, index): available and not
@@ -118,7 +176,9 @@ class Book < ApplicationRecord
     return nil if conversion_source_for(target)
 
     taken = book_files.find { |file| file.format == target }
-    if taken&.drm_protected?
+    if external_entry?
+      "This is an external book: Folio holds no file for it."
+    elsif taken&.drm_protected?
       "This book's #{target.upcase} file is DRM-protected, so a converted #{target.upcase} cannot be added next to it."
     elsif taken
       "Book already has a #{target.upcase} file."
@@ -340,6 +400,46 @@ class Book < ApplicationRecord
   end
 
   private
+
+  def normalize_external_fields
+    %i[store external_url drm_free_hint note].each do |name|
+      value = self[name]
+      self[name] = value.to_s.strip.presence if value.is_a?(String)
+    end
+    return unless self[:external_entry]
+
+    self.title = title.squish if title
+    self.author = author.to_s.squish.presence
+    self.store = store.squish if store
+  end
+
+  def expire_library_stats
+    Rails.cache.delete("library_stats")
+  end
+
+  def external_url_is_http
+    return if external_url.blank?
+
+    uri = URI.parse(external_url)
+    valid = uri.is_a?(URI::HTTP) && uri.host.present? && %w[http https].include?(uri.scheme.to_s.downcase)
+    errors.add(:external_url, "must be a web address starting with http:// or https://") unless valid
+  rescue URI::InvalidURIError
+    errors.add(:external_url, "must be a web address starting with http:// or https://")
+  end
+
+  def external_entry_not_duplicated
+    return unless new_record? || will_save_change_to_title? || will_save_change_to_author? ||
+                  will_save_change_to_store? || will_save_change_to_external_entry?
+
+    mine = self.class.external_key(title, author, store)
+    others = self.class.external_origin.where.not(id: id).where("lower(title) = lower(?)", title.to_s)
+      .pluck(:title, :author, :store)
+    # The SQL narrows by title (ASCII-case-insensitive); the final comparison
+    # is Unicode-aware.
+    return unless others.any? { |row| self.class.external_key(*row) == mine }
+
+    errors.add(:base, "This external book (same title, author and store) is already in the catalog.")
+  end
 
   def assign_public_id
     self.public_id ||= SecureRandom.hex(10)

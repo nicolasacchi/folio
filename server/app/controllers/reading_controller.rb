@@ -18,5 +18,25 @@ class ReadingController < ApplicationController
       .limit(600)
     @by_book = kindle_states.group_by(&:book).first(200)
     @kindle_book_count = @by_book.size
+
+    load_history
+  end
+
+  private
+
+  # Derived stats (see ReadingHistory) over the samples this user may see:
+  # all Kindle samples plus their own web ones.
+  def load_history
+    @history = ReadingHistory.cached(Current.user)
+    return if @history.empty?
+
+    @recent_sessions = @history.recent_sessions(10)
+    @finished_books = @history.finished_books.first(12)
+    @device_splits = @history.per_device
+    book_ids = (@recent_sessions.map(&:book_id) + @finished_books.map(&:book_id)).uniq
+    @history_books = Book.where(id: book_ids).includes(:book_files).index_by(&:id)
+    @history_devices = Device.where(id: @device_splits.map(&:device_id)).index_by(&:id)
+    @started_count = @history.started.size
+    @finished_count = @history.finished.size
   end
 end

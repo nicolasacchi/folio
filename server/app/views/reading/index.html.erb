@@ -9,6 +9,10 @@
   <span class="stamp"><%= pluralize(@kindle_book_count, "book") %> on the kindles</span>
 </p>
 
+<%= render "reading/history", history: @history, started_count: @started_count, finished_count: @finished_count,
+  recent_sessions: @recent_sessions, finished_books: @finished_books, device_splits: @device_splits,
+  history_books: @history_books, history_devices: @history_devices %>
+
 <p class="section-label">Your web reading</p>
 <% if @web_positions.empty? %>
   <div class="empty-state">

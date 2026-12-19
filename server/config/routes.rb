@@ -39,6 +39,13 @@ Rails.application.routes.draw do
   # Ask a device to delete a delivered book (rides the next manifest).
   resources :evictions, only: [ :create, :destroy ], param: :delivery_id
   resources :uploads, only: [ :new, :create ]
+  # File-less catalog entries for books owned in a store's own reader.
+  resources :external_books, only: [ :new, :create ] do
+    collection do
+      get :new_import
+      post :import
+    end
+  end
   resources :users, only: [ :index, :create, :update, :destroy ]
   resources :devices, only: [ :index, :create, :show, :update, :destroy ] do
     member do

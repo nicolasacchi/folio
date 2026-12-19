@@ -11,11 +11,23 @@ class UploadsController < ApplicationController
   end
 
   def create
+    # book_id: the file goes to a file-less external entry, which becomes a
+    # normal book once it lands (Library::Ingest). Any other book is ignored
+    # here: uploads always create books.
+    target = Book.external_entries.find_by(id: params[:book_id]) if params[:book_id].present?
     files = Array(params[:files]).reject(&:blank?)
-    return redirect_to new_upload_path, alert: "Pick at least one file." if files.empty?
+    if files.empty?
+      return redirect_to(target || new_upload_path, alert: "Pick at least one file.")
+    end
+    files = files.first(1) if target
 
     files.each do |upload|
-      IngestUploadJob.perform_later(stash(upload).to_s, original_filename: upload.original_filename)
+      IngestUploadJob.perform_later(stash(upload).to_s, original_filename: upload.original_filename,
+        book_id: target&.id)
+    end
+
+    if target
+      return redirect_to target, notice: "File is being imported in the background — “#{target.title}” becomes a normal book once it lands."
     end
 
     redirect_to root_path,

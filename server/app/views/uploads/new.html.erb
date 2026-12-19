@@ -11,6 +11,12 @@
   read or sent to a Kindle.
 </p>
 
+<p class="muted small">
+  Own a book in a store's reader that you cannot download as a usable file?
+  <%= link_to "Add it as an external book", new_external_book_path %> or
+  <%= link_to "import a list from CSV", new_import_external_books_path %>.
+</p>
+
 <%= form_with url: uploads_path, multipart: true do %>
   <label class="dropzone" data-controller="file-picker">
     <i class="dz-icon">❧</i>

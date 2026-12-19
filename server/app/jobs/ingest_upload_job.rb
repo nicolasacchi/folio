@@ -5,8 +5,11 @@
 class IngestUploadJob < ApplicationJob
   queue_as :default
 
-  def perform(stashed_path, original_filename:)
-    result = Library::Ingest.call(stashed_path, original_filename: original_filename)
+  # book_id: attach the file to that existing book instead of creating one
+  # (used to give a file-less external entry its real file).
+  def perform(stashed_path, original_filename:, book_id: nil)
+    book = Book.find_by(id: book_id) if book_id
+    result = Library::Ingest.call(stashed_path, original_filename: original_filename, book: book)
     Rails.logger.info("[ingest_upload] #{original_filename} already in the library — skipped") if result.duplicate?
   rescue Library::Ingest::UnsupportedFormat => error
     # Expected, non-retryable: the file's extension isn't a known book

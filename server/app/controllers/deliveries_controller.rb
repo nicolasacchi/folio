@@ -8,6 +8,11 @@ class DeliveriesController < ApplicationController
         alert: "No Kindle selected. Pick a device or set a preferred Kindle on the Devices page."
     end
 
+    if book.external_entry?
+      return redirect_back fallback_location: book_path(book),
+        alert: "Not queued: this is an external book and Folio holds no file for it."
+    end
+
     if book.kindle_blocked_by_drm?
       return redirect_back fallback_location: book_path(book),
         alert: "Not queued: this book's file is DRM-protected, and Folio does not deliver protected files."

@@ -1,7 +1,42 @@
 # Thin wrapper around the Calibre CLI tools (ebook-convert, ebook-meta),
 # which do all format conversion, metadata and text extraction work.
 module Calibre
-  class Error < StandardError; end
+  # Failures of the Calibre tools. Behaviour that differs between Calibre
+  # versions (production runs 6.13.0 from Debian bookworm, development
+  # 9.19.0) is never assumed: what a given version does with a KFX input or
+  # a protected file is classified from the tool's own stderr, so the same
+  # code is right on both.
+  #
+  # Checked against the 9.19.0 install: there is no KFX input plugin (only
+  # calibre/ebooks/metadata/kfx.py, a metadata reader), the Plumber raises
+  # "No plugin to handle input format: kfx", and DRMError is raised by the
+  # MOBI and EPUB readers. NOT confirmed for 6.13.0 (its sources are not
+  # available here), hence the generic detection below.
+  class Error < StandardError
+    # True when running the same tool on the same file again can only fail
+    # the same way (nothing about the environment would change the outcome).
+    # Consumers: Conversion.refused_for_good? (via the stored message) and
+    # the DRM verdict recorded by the jobs and KindlePrep.
+    def permanent? = false
+  end
+
+  # Calibre has no input plugin for this format ("No plugin to handle input
+  # format: kfx"). A property of the format and the Calibre build, not of the
+  # file: never worth retrying.
+  class UnsupportedInput < Error
+    def permanent? = true
+  end
+
+  # Calibre itself refused the file as DRM-protected (DRMError, or the
+  # "locked by DRM" message). Folio's own header check can miss a scheme;
+  # Calibre's verdict is final for the file: callers record it on the
+  # BookFile (mark_drm_from_calibre!), after which Folio hands off.
+  class DrmProtected < Error
+    def permanent? = true
+  end
+
+  UNSUPPORTED_INPUT_PATTERN = /No plugin to handle input format/i
+  DRM_PATTERN = /\bDRMError\b|locked by DRM/i
 
   module_function
 
@@ -58,9 +93,20 @@ module Calibre
   def run(*command)
     stdout, stderr, status = Open3.capture3(*command)
     unless status.success?
-      raise Error, "#{command.first} failed (#{status.exitstatus}): #{stderr.presence || stdout}".byteslice(0, 4000)
+      raise error_class(stderr, stdout), "#{command.first} failed (#{status.exitstatus}): #{stderr.presence || stdout}".byteslice(0, 4000)
     end
     stdout
+  end
+
+  # Picks the Error subclass from the tool's output. Matching is on the
+  # message text alone, so it holds on any Calibre version that words it
+  # this way, and falls back to the plain (non-permanent) Error otherwise.
+  def error_class(stderr, stdout = "")
+    output = "#{stderr}\n#{stdout}"
+    return UnsupportedInput if output.match?(UNSUPPORTED_INPUT_PATTERN)
+    return DrmProtected if output.match?(DRM_PATTERN)
+
+    Error
   end
 
   def parse_meta_output(output)

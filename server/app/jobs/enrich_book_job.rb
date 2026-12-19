@@ -8,6 +8,8 @@ class EnrichBookJob < ApplicationJob
   def perform(book_id)
     book = Book.find_by(id: book_id)
     return unless book
+    # No outside lookups for file-less catalog entries (store purchases).
+    return if book.external_entry?
 
     outcome = Library::Enrich.call(book)
     sleep 1.2 unless outcome == :skip

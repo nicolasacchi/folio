@@ -55,12 +55,17 @@ module Library
         annotation = Annotation.find_or_initialize_by(device: device, fingerprint: entry.fingerprint)
         next unless annotation.new_record?
 
+        book = match_book(entry.raw_title, entry.raw_author)
+        # The same note may already exist as a sidecar-origin row (the
+        # sidecar syncs first): enrich that one instead of adding a twin.
+        next if book && enrich_sidecar_twin(book, entry)
+
         annotation.assign_attributes(
           raw_title: entry.raw_title, raw_author: entry.raw_author,
           kind: entry.kind, page: entry.page,
           location_start: entry.location_start, location_end: entry.location_end,
           added_at: entry.added_at, content: entry.content,
-          book: match_book(entry.raw_title, entry.raw_author)
+          book: book
         )
         annotation.save!
         imported += 1
@@ -70,6 +75,23 @@ module Library
 
       rematch_unmatched(device)
       { imported: imported, matched: device.annotations.matched.count, total: entries.size }
+    end
+
+    # Fills blanks on a sidecar-origin row of the same book and kind whose
+    # text equals the clipping's. Returns true when such a row exists.
+    def enrich_sidecar_twin(book, entry)
+      return false if entry.content.blank?
+
+      wanted = Library::SidecarAnnotations.normalize(entry.content)
+      twin = book.annotations.where(source: "sidecar", kind: entry.kind).with_content
+        .find { |row| Library::SidecarAnnotations.normalize(row.content) == wanted }
+      return false unless twin
+
+      changes = { page: entry.page, location_start: entry.location_start,
+                  location_end: entry.location_end, added_at: entry.added_at }
+        .select { |field, value| value && twin[field].nil? }
+      twin.update!(changes) if changes.any?
+      true
     end
 
     def parse_entry(chunk)

@@ -69,6 +69,16 @@ class BookFile < ApplicationRecord
     drm
   end
 
+  # Calibre refused this file as DRM-protected (Calibre::DrmProtected) although
+  # the header checks found nothing: record that verdict so Folio keeps its
+  # hands off the file from now on (no transcode, patch, delivery or reader).
+  # Never downgrades an existing protected verdict.
+  def mark_drm_from_calibre!
+    return if drm_protected?
+
+    update_columns(drm: "calibre", drm_checked_at: Time.current)
+  end
+
   def kindle_ready?
     Book::KINDLE_FORMATS.include?(format)
   end

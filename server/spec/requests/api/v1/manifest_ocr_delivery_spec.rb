@@ -93,7 +93,33 @@ RSpec.describe "API v1 device delivery of an OCR'd scanned pdf", type: :request 
   context "when this device's delivery requests the text variant (Delivery#variant == 'text')" do
     before { delivery.update!(variant: "text") }
 
-    it "falls back to the 'auto' chain (the fresh OCR companion) when the text-companion AZW3 isn't built yet" do
+    it "omits a not-yet-delivered book while the text-companion AZW3 is pending (no raw-then-companion double download)" do
+      get "/api/v1/manifest", headers: headers
+
+      expect(response.parsed_body.fetch("items")).to be_empty
+    end
+
+    it "gives up waiting after the grace period and lists the fallback file" do
+      aged = (Api::V1::ManifestsController::PREPARATION_GRACE + 1.minute).ago
+      delivery.update_column(:updated_at, aged)
+      pdf.update_column(:updated_at, aged)
+
+      get "/api/v1/manifest", headers: headers
+
+      expect(response.parsed_body.fetch("items").map { |i| i["id"] }).to eq([ book.public_id ])
+    end
+
+    it "measures the grace from the Kindle file's last change, like preparation does" do
+      delivery.update_column(:updated_at, (Api::V1::ManifestsController::PREPARATION_GRACE + 5.minutes).ago)
+      pdf.update_column(:updated_at, 1.minute.ago)
+
+      get "/api/v1/manifest", headers: headers
+
+      expect(response.parsed_body.fetch("items")).to be_empty
+    end
+
+    it "falls back to the 'auto' chain (the fresh OCR companion) for an already-delivered book when the text-companion AZW3 isn't built yet" do
+      delivery.update!(delivered_at: 1.hour.ago)
       get "/api/v1/manifest", headers: headers
 
       item = response.parsed_body.fetch("items").first
@@ -138,5 +164,26 @@ RSpec.describe "API v1 device delivery of an OCR'd scanned pdf", type: :request 
       expect(response.body.b).to eq(azw3_bytes.b)
       expect(response.headers["Content-Disposition"]).to include(pdf.delivery_filename(variant: "text"))
     end
+  end
+end
+
+RSpec.describe "API v1 manifest, text variant on a non-pdf book", type: :request do
+  let!(:device) { create(:device) }
+  let(:headers) { { "X-Api-Token" => device.raw_token } }
+  let!(:book) { create(:book, title: "Plain txt") }
+  let!(:txt) do
+    create(:book_file, book: book, format: "txt").tap do |file|
+      FileUtils.mkdir_p(file.absolute_path.dirname)
+      File.write(file.absolute_path, "azw3 bytes")
+      file.update!(size: File.size(file.absolute_path), sha256: Library.sha256(file.absolute_path))
+    end
+  end
+
+  it "lists it at once: only a pdf can have a pending text companion, so there is nothing to wait for" do
+    create(:delivery, book: book, device: device, variant: "text")
+
+    get "/api/v1/manifest", headers: headers
+
+    expect(response.parsed_body.fetch("items").map { |i| i["id"] }).to eq([ book.public_id ])
   end
 end

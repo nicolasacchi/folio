@@ -114,6 +114,17 @@ RSpec.describe Library::KindlePrep do
       expect(Library::MobiCde.parse(file.prepared_absolute_path)).to eq(asin: nil, cde_type: "PDOC")
     end
 
+    it "never copies, patches or delivers a file Calibre refuses as DRM-protected" do
+      allow(Calibre).to receive(:available?).and_return(true)
+      allow(Calibre).to receive(:convert).and_raise(Calibre::DrmProtected, "DRMError")
+
+      expect(described_class.prepare!(file)).to be_nil
+
+      file.reload
+      expect(file.prepared_path).to be_nil
+      expect(file).to be_drm_protected
+    end
+
     it "patches every MOBI header in a joint file" do
       path = Rails.root.join("tmp", "test_storage", "joint.mobi").to_s
       MobiFixture.write_joint(path, exth: { 113 => "uuid", 501 => "EBOK" })

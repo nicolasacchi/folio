@@ -67,6 +67,9 @@
         <span class="grow">
           <span class="search-hit-title"><%= hit.book.title %></span>
           <span class="book-author"> — <%= hit.book.display_author %></span>
+          <% if hit.book[:external_entry] && hit.book.external_entry? %>
+            <span class="stamp stamp--pending" title="Folio holds no file for this book">external<%= " · #{hit.book.store}" if hit.book.store.present? %></span>
+          <% end %>
           <% if hit.snippet.present? %>
             <span class="search-hit-snippet"><%= sanitize(hit.snippet, tags: %w[mark]) %></span>
           <% end %>
@@ -80,6 +83,8 @@
       <%= hidden_field_tag :author, @author if @author %>
       <%= hidden_field_tag :series, @series if @series %>
       <%= hidden_field_tag :drm, 1 if @drm %>
+      <%= hidden_field_tag :external, 1 if @external %>
+      <%= hidden_field_tag :drmfree, 1 if @drm_free %>
       <%= hidden_field_tag :year, @year if @year %>
       <%= hidden_field_tag :language, @language if @language %>
       <%= hidden_field_tag :added, @added.iso8601 if @added %>
@@ -98,6 +103,14 @@
         <%= number_with_delimiter(@stats[:books]) %> books ·
         <%= number_with_delimiter(@stats[:files]) %> files ·
         <%= format_size(@stats[:bytes]) %>
+        <% if @stats[:external].to_i.positive? %>
+          · <%= link_to "#{number_with_delimiter(@stats[:external])} external", root_path(external: 1),
+                title: "Books you own elsewhere, with no file in Folio" %>
+        <% end %>
+        <% if @stats[:drm_free].to_i.positive? %>
+          · <%= link_to "#{number_with_delimiter(@stats[:drm_free])} DRM-free to fetch", root_path(drmfree: 1),
+                title: "External books whose store offers a DRM-free download worth fetching and uploading" %>
+        <% end %>
       </span>
     <% end %>
   </div>
@@ -150,6 +163,7 @@
   <% end %>
 
   <% active_filters = { author: @author, series: @series, format: @format, drm: @drm.presence && "protected",
+                        external: @external.presence && "only", drmfree: @drm_free.presence && "download available",
                         year: @year, language: @language, added: @added,
                         category: @category, category_root: @category_root }.compact %>
   <% if active_filters.any? %>

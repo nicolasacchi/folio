@@ -40,7 +40,7 @@ class CatalogOperationJob < ApplicationJob
   def convert_all
     queued = 0
     write_progress(operation: "convert_all", state: "running", queued: 0)
-    Book.includes(:book_files).find_each do |book|
+    Book.where(external_entry: false).includes(:book_files).find_each do |book|
       next if book.kindle_file
 
       EnsureKindleFormatJob.perform_later(book.id, force: true)
@@ -96,7 +96,8 @@ class CatalogOperationJob < ApplicationJob
   def enrich_all
     queued = 0
     write_progress(operation: "enrich_all", state: "running", queued: 0)
-    Book.where(description: [ nil, "" ]).where(enriched_at: nil).find_each do |book|
+    # External entries are skipped: Folio makes no outside lookups for them.
+    Book.where(external_entry: false).where(description: [ nil, "" ]).where(enriched_at: nil).find_each do |book|
       EnrichBookJob.perform_later(book.id)
       queued += 1
       write_progress(operation: "enrich_all", state: "running", queued: queued) if (queued % 500).zero?

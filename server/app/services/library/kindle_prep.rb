@@ -70,6 +70,10 @@ module Library
         if transcode
           begin
             Calibre.convert(source, staging, options: COMBO_OPTIONS)
+          rescue Calibre::DrmProtected
+            # Calibre's verdict: never copy, patch or deliver such a file.
+            book_file.mark_drm_from_calibre!
+            return nil
           rescue Calibre::Error => error
             # A book that won't transcode still delivers as-is (text tile,
             # but readable) rather than not at all.

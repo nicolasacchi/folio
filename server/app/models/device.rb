@@ -1,5 +1,6 @@
 class Device < ApplicationRecord
   has_many :reading_states, dependent: :destroy
+  has_many :reading_samples, dependent: :delete_all
   has_many :deliveries, dependent: :destroy
   has_many :queued_books, through: :deliveries, source: :book
   has_many :device_syncs, dependent: :destroy

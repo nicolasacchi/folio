@@ -4,6 +4,9 @@
 # to open once it lands.
 class ReaderController < ApplicationController
   before_action :set_book
+  # A file-less catalog entry has nothing to open here; its page links to
+  # the store's own reader.
+  before_action :refuse_external_entry, only: :show
 
   layout "reader"
 
@@ -72,6 +75,9 @@ class ReaderController < ApplicationController
   # to fall before we treat it as "went backward" and ask for confirmation
   # rather than silently overwriting further-along physical progress.
   BACKWARD_SLACK_PERCENT = 0.5
+
+  # Minimum seconds between two web reading-history samples of one book.
+  WEB_SAMPLE_MIN_INTERVAL = 30
 
   # The client's own CONTEXT_EXACT_CHARS/CONTEXT_BEFORE_CHARS/
   # CONTEXT_AFTER_CHARS (reader_controller.js) target 100-150 chars each;
@@ -198,6 +204,7 @@ class ReaderController < ApplicationController
 
   def update_position
     position = find_or_update_position!
+    record_web_sample(position)
     render json: { writeback: writeback_decision(position) }
   end
 
@@ -224,6 +231,13 @@ class ReaderController < ApplicationController
 
   def set_book
     @book = Book.find(params[:id])
+  end
+
+  def refuse_external_entry
+    return unless @book.external_entry?
+
+    redirect_to book_path(@book), alert: "“#{@book.title}” is an external book: Folio holds no file for it. " \
+      "#{@book.external_url.present? ? "Use the “#{@book.open_in_label}” link on its page." : "Upload a file to read it here."}"
   end
 
   # Default lang for the reader's dictionary lookup card (GET /lookup?lang=).
@@ -267,6 +281,23 @@ class ReaderController < ApplicationController
     assign_position_attributes(position)
     position.save!
     position
+  end
+
+  # Web reading history: one sample per meaningful move, at most one per
+  # WEB_SAMPLE_MIN_INTERVAL (the reader reports every page turn); a move
+  # inside the interval updates the previous sample, so the last page of a
+  # sitting is kept. History must never break saving a position, hence the
+  # rescue.
+  def record_web_sample(position)
+    return if position.percent.nil?
+
+    ReadingSample.record(
+      book: @book, device: Device.web_reader!, user: Current.user,
+      reported_at: Time.current, progress_percent: position.percent.round(1),
+      last_position: nil, source: "web", min_interval: WEB_SAMPLE_MIN_INTERVAL
+    )
+  rescue ActiveRecord::ActiveRecordError => error
+    Rails.logger.warn("reading sample skipped: #{error.class}: #{error.message}")
   end
 
   # Which reader_positions row (see ReaderPosition, D9) this save

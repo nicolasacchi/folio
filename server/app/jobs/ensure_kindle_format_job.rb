@@ -21,6 +21,7 @@ class EnsureKindleFormatJob < ApplicationJob
     book = Book.find_by(id: book_id)
     return unless book
     return if book.kindle_file
+    return if book.external_entry? # no file at all, by design
     return if book.conversions.active.where(target_format: %w[mobi azw3]).exists?
 
     # The target is MOBI, or AZW3 when a (protected) MOBI already holds that
@@ -32,6 +33,9 @@ class EnsureKindleFormatJob < ApplicationJob
 
     source = book.conversion_source_for(target, preference: CONVERSION_SOURCE_PREFERENCE)
     return unless source
+    # Calibre's own refusal (DRM, no input plugin) is final: not even a
+    # forced run can change it.
+    return if Conversion.refused_for_good?(source, target)
     # An identical conversion that already failed is only retried by an
     # explicit user action (force), never from an automatic entry point.
     return if !force && Conversion.failed_before?(source, target)

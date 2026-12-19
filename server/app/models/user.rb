@@ -2,6 +2,7 @@ class User < ApplicationRecord
   has_secure_password
   has_many :sessions, dependent: :destroy
   has_many :reader_positions, dependent: :destroy
+  has_many :reading_samples, dependent: :delete_all
   has_many :vocab_entries, dependent: :destroy
   has_many :owned_devices, class_name: "Device", foreign_key: :main_user_id, inverse_of: :main_user, dependent: :nullify
   belongs_to :preferred_device, class_name: "Device", optional: true
