@@ -49,9 +49,19 @@ being swapped under its new name). An install that predates
 reading state, asking the scanner to rescan and using the fast poll until
 the keys are added. `kindled init` writes every key out explicitly.
 
+**Upgrading from 0.3.0 or older.** The firmware fingerprint moved out of
+`state.json` into its own file (see [Firmware fingerprint](#firmware-fingerprint)).
+A value 0.3.0 had recorded is carried over by the first pass. An install that
+has delivered books but never recorded a fingerprint (anything older than
+0.3.0, or a 0.3.0 whose passes always had errors) is treated as "fingerprint
+lost": it refuses every book write until you run `kindled accept-firmware`
+once, which `kindled doctor` and `last-sync.txt` say plainly.
+
 ## What it does
 
-Every poll (default 300 s), one reconciliation pass. Before anything else
+One reconciliation pass per poll (default 300 s; an awake device whose probe
+answers waits longer between clean, idle passes, see
+[Config](#config) for the cadence). Before anything else
 the pass checks, in this order, and does **nothing at all** (no state load,
 no write, no request) if one fails: the userstore guard (the config is still
 readable and the base directory and `DOCUMENT_DIR` are on another device
@@ -66,7 +76,8 @@ also means no pass: it fails closed). Then:
    `generated_at` the clocks are not compared and no server reading state
    is applied. `"paused": true` makes the pass send
    only the status report. A firmware string that differs from the recorded
-   fingerprint does the same (see [Firmware fingerprint](#firmware-fingerprint)).
+   fingerprint, or a fingerprint that was lost, does the same (see
+   [Firmware fingerprint](#firmware-fingerprint)).
 2. **Phase 1, light.** For every book already on the device: reading state
    (push, and apply when `SDR_APPLY=1`) and the cover (`THUMBNAILS=1`); then
    `My Clippings.txt` (`CLIPPINGS`). These small requests never wait behind a
@@ -144,7 +155,11 @@ nothing is downloaded. With `SDR_PUSH=0` a sidecar that holds reading state
 is kept rather than deleted unsaved. Without `SDR_APPLY=1` the position is
 not restored next to the new file (the new stem starts without a sidecar; the
 data is on the server if it was pushed); with it, the state this device
-pushed from the old sidecar is restored next to the new file. Filenames in
+pushed from the old sidecar is restored next to the new file. A case-only
+rename (`Book.azw3` -> `book.azw3`) on the case-insensitive userstore names the
+same file twice: the two paths are compared by device and inode, never by
+spelling, and when they are one file the new bytes are renamed into place and
+nothing is deleted afterwards (so it needs no `REMOVALS=1` either). Filenames in
 one manifest are unique per device (the server adds ` [<6 chars>]` before the
 extension on a collision, decided once per delivery and kept, so a name
 already on the Kindle does not flip when another delivery is removed or
@@ -211,7 +226,7 @@ kindled list                 # print server manifest
 kindled status               # config, features, pause, tracked books, last-sync.txt (no lipc while paused or after a firmware change)
 kindled doctor [--online]    # read-only pre-flight; exit 1 on any BLOCK line
 kindled accept-firmware      # trust the current firmware string again
-kindled version              # e.g. "kindled 0.3.0+abc1234"
+kindled version              # e.g. "kindled 0.3.1+abc1234"
 kindled help                 # version + usage; touches nothing
 ```
 
@@ -230,14 +245,15 @@ kindled help                 # version + usage; touches nothing
   finds. `--online` adds the one manifest `GET`. Every line ends in
   `OK`/`WARN`/`BLOCK`.
 * `accept-firmware` takes the pass lock, runs the userstore guard and
-  rewrites `state.json` with the current firmware string.
+  writes the current firmware string to `<base>/firmware.accepted` (atomic, no
+  directory is created); a legacy value still in `state.json` is dropped.
 * `status`, `list`, `doctor` and `--dry-run` never change file permissions;
   `init`, `sync`, `daemon` and `accept-firmware` re-tighten the config to
   0600.
 
 The version carries the short git SHA of the build (`+abc1234`, or
 `+abc1234-dirty` if `kindled/` had uncommitted changes) when built with
-`build-kindle.sh`; a plain `cargo build` prints just `0.3.0`. The same
+`build-kindle.sh`; a plain `cargo build` prints just `0.3.1`. The same
 string is sent in the status report and shown on the Devices page.
 
 The device token comes from the Folio web UI (Devices page).
@@ -255,7 +271,9 @@ used when it is absent:
 | `API_TOKEN` | empty | device token from the Devices page |
 | `DOCUMENT_DIR` | `/mnt/us/documents/PrivateCloud` | where books land; a folder of its own strictly below `/mnt/us/documents` (never kindled's own folder, the thumbnail folder, `system`, `extensions`) |
 | `POLL_INTERVAL` | `300` | seconds between passes |
-| `FAST_POLL` | `30` | awake-only change probe, seconds; `0` disables. Needs `LIPC=1` (the awake test asks powerd) |
+| `FAST_POLL` | `30` | awake-only tick, seconds: the local sidecar check runs every tick, and it is the first server-probe gap; `0` disables. Needs `LIPC=1` (the awake test asks powerd) |
+| `PROBE_MAX` | `300` | ceiling of the server-probe gap: it starts at `FAST_POLL` after any activity and doubles on every quiet probe up to this; `0` = probe every `FAST_POLL` (0.3.0) |
+| `FULL_PASS_INTERVAL` | `1800` | safety-net full pass while the probe works (awake and answering); never below `POLL_INTERVAL`; `0` = a full pass every `POLL_INTERVAL` (0.3.0) |
 | `AUTO_DOWNLOAD` | `1` | `0` = download nothing new (adoption still happens); skipped items are reported as `auto_download_off` |
 | `SDR_PUSH` | `1` | upload local reading state (`.sdr`) |
 | `CLIPPINGS` | `1` | upload `My Clippings.txt` when its mtime moved |
@@ -275,22 +293,35 @@ On/off spellings: switches that default on are disabled only by an explicit
 `PRIVATECLOUD_DIR` overrides the base directory (used by tests/dev).
 
 While the device is awake (`powerd state == active`, which needs `LIPC=1`;
-with `LIPC=0` the daemon sticks to `POLL_INTERVAL`) the daemon checks
-twice every `FAST_POLL` seconds, cheapest first:
+with `LIPC=0` the daemon sticks to `POLL_INTERVAL` and nothing below runs)
+the daemon ticks every `FAST_POLL` seconds:
 
-1. **Outbound**: stat each tracked book's `.sdr` sidecar; if its content
-   mtime has moved past both the pushed and applied watermarks (see
+1. **Outbound, every tick**: stat each tracked book's `.sdr` sidecar; if its
+   content mtime has moved past both the pushed and applied watermarks (see
    `state.json`), the firmware wrote a fresh reading position locally, and
-   that's reason enough to sync. No network involved.
-2. **Inbound**: otherwise probe `GET /api/v1/queue_version` (~1 KB); a
-   moved version means the server has something new.
+   that's reason enough to sync. No network involved. The change is probed
+   and pushed on that very tick, whatever the probe gap has grown to.
+2. **Inbound, on an adaptive gap**: `GET /api/v1/queue_version` (~1 KB). The
+   gap starts at `FAST_POLL` after any activity (a pass that did work, a
+   changed sidecar, a changed queue version), doubles on every quiet probe up
+   to `PROBE_MAX`, and starts over on the next activity, including the device
+   waking up (a book queued while it slept is probed for on the first awake
+   tick). A moved version means the server has something new.
 
 Either one cuts the wait short and triggers a full sync pass immediately.
 Each distinct change triggers **one** early sync: the daemon remembers
-which sidecar mtime and which queue version already woke it. After a pass
-fails outright (server unreachable) the wait backs off: 1x, 2x, then 4x
-`POLL_INTERVAL`, but the probes keep running and a successful one retries
-early. A pass
+which sidecar mtime and which queue version already woke it.
+
+Without a change the full pass is a safety net: every `FULL_PASS_INTERVAL`
+(default 30 minutes) after a pass that was clean and idle (no errors, no
+self-clearing deferral such as `book_in_use`, `low_space` or `clock_skew`, and
+nothing downloaded, removed, pushed or applied) while the probe vouches for "nothing changed" (the device
+is awake, no reading position is still waiting to be pushed, and the last probe, or the previous pass's own end-of-pass probe,
+was answered within the current gap). When it does not (the device is not
+awake, the probe fails, `LIPC=0`) the full pass stays at `POLL_INTERVAL` as in
+0.3.0. After a pass fails outright (server unreachable) the wait backs off: 1x,
+2x, then 4x `POLL_INTERVAL`, but the probes keep running (at the old
+fast pace) and a successful one retries early. A pass
 that did nothing because of a failed guard, the `PAUSE` file or a busy lock
 is *quiet*: no probes, no backoff. So is a pass the server paused or the
 firmware gate froze: one plain sleep, no `lipc-get-prop` every `FAST_POLL`.
@@ -350,13 +381,32 @@ below); those too still send the status report and nothing else.
 
 ## Firmware fingerprint
 
-The first fully successful real pass records the first line of
-`/etc/prettyversion.txt` (else `/etc/version.txt`) in `state.json`. Any later
-pass that sees a different string, or can no longer read one, refuses every
-book write, sends only the status report with an error saying so, and keeps doing
-so until you run `kindled accept-firmware` on the device. `kindled doctor`
-shows the recorded and the current value. A system update therefore stops
-kindled until you have looked at it.
+`kindled doctor` also warns (`case-rename`) when the upper-cased spelling of the
+config path resolves to a different inode than the config itself: case-only
+renames then cannot be detected by inode, and kindled falls back to checking
+that the old spelling is still listed in its directory before deleting it.
+
+The trusted firmware string (the first line of `/etc/prettyversion.txt`, else
+`/etc/version.txt`) lives in its own file, `/mnt/us/privatecloud/firmware.accepted`
+(written atomically with `O_NOFOLLOW`; it never creates a directory), not in
+`state.json`, so losing or rewriting `state.json` cannot silently re-record
+it. It is written by exactly two things: `kindled accept-firmware`, and the
+first real pass that finds no fingerprint anywhere. The file is written
+before the first book is tracked in `state.json` (so a pass that dies after its
+first book never leaves a "lost" fingerprint behind); a pass that halts before
+delivering anything (PAUSE, stop request, userstore guard) writes nothing. A value an older kindled kept in
+`state.json` is moved over once, unchanged.
+
+Any later pass that sees a different string, or can no longer read one,
+refuses every book write, sends only the status report with an error saying
+so, and keeps doing so until you run `kindled accept-firmware`. So does a lost
+fingerprint: if `firmware.accepted` is missing (or unreadable, empty, a
+symlink) while `state.json` shows the daemon has already delivered books, the
+pass freezes and `last-sync.txt` says `firmware fingerprint lost` and what to
+run. (With the device's firmware string itself unreadable there is nothing to
+compare and a *missing* file is not held against it, as before.) `kindled
+doctor` shows the file, the recorded and the current value. A system update
+therefore stops kindled until you have looked at it.
 
 ## Orphans
 
@@ -368,7 +418,13 @@ from one manifest must not close the delivery on the server). Their files are
 **never** deleted automatically. The flag is only *set* by a pass without
 errors that ran to the end and is *cleared* for every listed book on every
 pass. An orphan whose file name a new delivery wants blocks that delivery
-(`filename_collision`) until you delete the orphan by hand.
+(`filename_collision`) until you delete the orphan by hand, with one
+exception: an orphan whose file is byte-for-byte the new item's book (the
+recorded sha256, the file's size and its real SHA-256 all match) and sits at
+exactly the name the item wants is re-adopted under the new id. Its state entry
+moves; nothing is downloaded or deleted, and the sidecar and cover stay. Its
+reading-state watermarks restart, so the existing sidecar is pushed once to the
+new id. `--dry-run` prints it as `re-adopt`.
 
 ## Uninstall
 
@@ -498,7 +554,7 @@ and truncates the log in place.
 
 ## Verified
 
-- `cargo test --locked` (257 tests, 264 with `--features hardening`): config
+- `cargo test --locked` (304 tests, 311 with `--features hardening`): config
   parsing and every switch, state roundtrip/backup recovery, sdr
   pack/unpack, manifest parsing, retry classification, both locks and the
   child-process stop test, ranged/resumed downloads, and end-to-end passes
@@ -514,5 +570,5 @@ and truncates the log in place.
   device A arrived on device B; repeated syncs converge to a clean no-op; a
   corrupt reading-state bundle is rejected without touching local state.
 - Every on-device observation in this repo is from a Paperwhite 11 on
-  firmware 5.19.2. **Nothing has been run on a Paperwhite 12, and 0.3.0 has
+  firmware 5.19.2. **Nothing has been run on a Paperwhite 12, and 0.3.x has
   not been run on any Kindle.**

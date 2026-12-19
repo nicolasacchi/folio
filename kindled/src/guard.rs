@@ -8,13 +8,14 @@
 //!   * the firmware fingerprint comparison;
 //!   * `/proc/mounts` lookup for `doctor`.
 //!
-//! Everything here only reads.
+//! Everything here only reads (the fingerprint file is written by `state`).
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::state::{self, State};
 
 /// The device (`st_dev`) holding `path`.
 pub fn device_of(path: &Path) -> std::io::Result<u64> {
@@ -92,6 +93,65 @@ pub fn firmware_gate(recorded: Option<&str>, observed: Option<&str>) -> Firmware
              check the device and run `kindled accept-firmware`",
             now.unwrap_or("<unreadable>")
         )),
+    }
+}
+
+/// `<base>/firmware.accepted`: where the trusted firmware string lives.
+pub fn firmware_file(config: &Config) -> PathBuf {
+    config.base_dir.join(state::FIRMWARE_FILE)
+}
+
+/// What is known about the trusted firmware string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fingerprint {
+    /// Recorded. `legacy`: it still only exists in state.json (kindled
+    /// <= 0.3.0) and is to be moved into `firmware.accepted`.
+    Known { value: String, legacy: bool },
+    /// Nothing recorded anywhere and nothing delivered yet: the first
+    /// successful real pass records it.
+    Unset,
+    /// The fingerprint file is missing or untrustworthy although this daemon
+    /// has delivered books (or the file is unreadable): the record was lost,
+    /// so nothing can be compared. Fail closed until `accept-firmware`.
+    Lost(String),
+}
+
+/// Resolves the fingerprint: `firmware.accepted` first, else a legacy value
+/// in state.json, else "nothing yet" for a daemon that never delivered a
+/// book and "lost" for one that did. `observed` is the firmware string this
+/// device reports right now: with none (unreadable) there is nothing to
+/// compare, so a *missing* file is not held against it (as before); a file
+/// that exists but cannot be read is always `Lost`.
+pub fn fingerprint(config: &Config, state: &State, observed: Option<&str>) -> Fingerprint {
+    let file = firmware_file(config);
+    match state::read_firmware_file(&file) {
+        Ok(Some(value)) => Fingerprint::Known { value, legacy: false },
+        Err(why) => Fingerprint::Lost(lost_message(&why)),
+        Ok(None) => match &state.firmware {
+            Some(value) => Fingerprint::Known { value: value.clone(), legacy: true },
+            None if state.books.is_empty() || observed.is_none() => Fingerprint::Unset,
+            None => Fingerprint::Lost(lost_message(&format!(
+                "{} is missing although this daemon has already delivered {} book(s)",
+                file.display(),
+                state.books.len()
+            ))),
+        },
+    }
+}
+
+fn lost_message(why: &str) -> String {
+    format!(
+        "firmware fingerprint lost: {why}; refusing every write until you check the device \
+         and run `kindled accept-firmware`"
+    )
+}
+
+/// The firmware gate for a resolved fingerprint.
+pub fn fingerprint_gate(fingerprint: &Fingerprint, observed: Option<&str>) -> FirmwareGate {
+    match fingerprint {
+        Fingerprint::Known { value, .. } => firmware_gate(Some(value), observed),
+        Fingerprint::Unset => firmware_gate(None, observed),
+        Fingerprint::Lost(message) => FirmwareGate::Mismatch(message.clone()),
     }
 }
 
@@ -187,6 +247,50 @@ mod tests {
         assert_eq!(firmware_gate(Some("a"), Some("a")), FirmwareGate::Match);
         assert!(matches!(firmware_gate(Some("a"), Some("b")), FirmwareGate::Mismatch(_)));
         assert!(matches!(firmware_gate(Some("a"), None), FirmwareGate::Mismatch(_)));
+    }
+
+    #[test]
+    fn the_fingerprint_resolves_file_then_legacy_then_unset_or_lost() {
+        let (root, config) = fixture("fingerprint");
+        let books = |n: usize| {
+            let mut state = State::default();
+            for i in 0..n {
+                state.books.insert(format!("b{i}"), Default::default());
+            }
+            state
+        };
+        let obs = Some("Kindle 5.19.2");
+        // Nothing anywhere, nothing delivered: unset.
+        assert_eq!(fingerprint(&config, &books(0), obs), Fingerprint::Unset);
+        // Books delivered but the record is gone: lost, with the way out named.
+        match fingerprint(&config, &books(2), obs) {
+            Fingerprint::Lost(message) => {
+                assert!(message.contains("accept-firmware") && message.contains("firmware.accepted"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // ... unless the firmware is unreadable too: nothing to compare.
+        assert_eq!(fingerprint(&config, &books(2), None), Fingerprint::Unset);
+        // A legacy value in state.json counts, flagged for migration.
+        let legacy = State { firmware: Some("old".into()), ..books(2) };
+        assert_eq!(
+            fingerprint(&config, &legacy, obs),
+            Fingerprint::Known { value: "old".into(), legacy: true }
+        );
+        // The file wins over the legacy value.
+        state::write_firmware_file(&firmware_file(&config), "new").unwrap();
+        assert_eq!(
+            fingerprint(&config, &legacy, obs),
+            Fingerprint::Known { value: "new".into(), legacy: false }
+        );
+        // An unreadable file is lost even with no firmware to compare.
+        fs::write(firmware_file(&config), "").unwrap();
+        assert!(matches!(fingerprint(&config, &books(0), None), Fingerprint::Lost(_)));
+        assert!(matches!(
+            fingerprint_gate(&Fingerprint::Lost("x".into()), obs),
+            FirmwareGate::Mismatch(_)
+        ));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

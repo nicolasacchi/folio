@@ -329,11 +329,11 @@ fn cmd_daemon() -> Result<(), String> {
     signals::install();
     let config = load_config()?;
     logln!(
-        "kindled {} daemon: polling {} every {}s (fast probe {}s while awake)",
+        "kindled {} daemon: polling {} every {}s; fast poll: {}",
         version(),
         config.server_url,
         config.poll_interval_secs,
-        config.fast_poll_secs
+        fast_poll_text(&config)
     );
     for line in startup_notice(&config) {
         logln!("{line}");
@@ -373,6 +373,12 @@ fn cmd_daemon() -> Result<(), String> {
                     logln!("sync error: {error}");
                 }
                 consecutive_failures = 0;
+                memory.pass_done(
+                    report.downloaded + report.removed + report.pushed_states + report.applied_states
+                        + report.adopted
+                        > 0,
+                    pass_left_work(&report),
+                );
                 // A server-paused or frozen device is standing still: no
                 // fast poll, so no lipc-get-prop every FAST_POLL seconds.
                 quiet = report.paused || report.frozen;
@@ -383,6 +389,7 @@ fn cmd_daemon() -> Result<(), String> {
             // Wifi drops are normal Kindle life; keep polling.
             Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
+                memory.pass_done(true, true);
                 logln!("sync failed ({consecutive_failures} in a row): {error}");
             }
         }
@@ -393,6 +400,37 @@ fn cmd_daemon() -> Result<(), String> {
     }
     logln!("daemon: stop requested; state is saved, exiting");
     Ok(())
+}
+
+/// Did the pass leave work that a later regular pass could finish without
+/// any server change: an item error (a cut download keeps its partial for
+/// the next pass), or a deferral that clears by itself (the book is closed,
+/// space is freed, the clock is fixed)? Such a pass is followed by a
+/// POLL_INTERVAL pass, never by the long FULL_PASS_INTERVAL safety net.
+fn pass_left_work(report: &sync::SyncReport) -> bool {
+    !report.errors.is_empty()
+        || report
+            .skipped
+            .iter()
+            .any(|(_, reason)| matches!(reason, sync::Skip::BookInUse | sync::Skip::LowSpace | sync::Skip::ClockSkew))
+}
+
+/// One line describing the awake-time polling, for `status` and the log.
+fn fast_poll_text(config: &Config) -> String {
+    if config.fast_poll_secs == 0 {
+        "off (FAST_POLL=0)".to_string()
+    } else if !config.lipc {
+        format!("inactive: FAST_POLL={}s needs LIPC=1 (plain POLL_INTERVAL passes)", config.fast_poll_secs)
+    } else {
+        format!(
+            "local check every {}s; server probe every {}s doubling to {}s while quiet; \
+             safety-net full pass every {}s",
+            config.fast_poll_secs,
+            config.fast_poll_secs,
+            if config.probe_max_secs == 0 { config.fast_poll_secs } else { config.probe_max_secs },
+            Schedule::new(config).full_pass
+        )
+    }
 }
 
 /// What the daemon logs at start about everything that reaches beyond its
@@ -449,14 +487,73 @@ enum WakeReason {
 /// cannot clear keeps firing on every FAST_POLL tick: a sidecar whose push
 /// keeps being rejected stays "newer than the watermark", a queue version
 /// stays "different" while passes fail. Each distinct value gets exactly
-/// one early sync; after that it waits for the regular POLL_INTERVAL pass
-/// like everything else.
+/// one early sync; after that it waits for the next full pass like everything
+/// else (POLL_INTERVAL while anything is pending or unfinished).
 #[derive(Debug, Default)]
 struct WakeMemory {
     /// Book id -> the sidecar mtime that already triggered.
     sidecars: HashMap<String, u64>,
     /// The queue version that already triggered.
     version: Option<u64>,
+    /// Current gap between server probes; 0 = not started (use FAST_POLL).
+    /// Doubles on every quiet probe up to PROBE_MAX, back to FAST_POLL after
+    /// any activity.
+    probe_gap: u64,
+    /// Seconds since the last server probe (a pass's own end-of-pass version
+    /// snapshot counts as one).
+    since_probe: u64,
+    /// The last pass was not clean and idle (it did work, had errors or
+    /// left a self-clearing deferral): the next full pass is due after
+    /// POLL_INTERVAL, not FULL_PASS_INTERVAL. This also covers a server
+    /// change that landed while the pass ran, which its post-pass
+    /// queue-version snapshot cannot show.
+    unfinished: bool,
+    /// The previous tick saw the device awake. A not-awake -> awake flip
+    /// counts as activity: whatever was queued while it slept is probed for
+    /// on the first awake tick, not after the gap the evening left behind.
+    was_awake: bool,
+}
+
+impl WakeMemory {
+    /// A pass just ended and took its own queue-version snapshot. `worked`:
+    /// it downloaded, removed, pushed or applied something, so more may be
+    /// coming — probe eagerly again. `left_work`: see `pass_left_work`.
+    fn pass_done(&mut self, worked: bool, left_work: bool) {
+        self.since_probe = 0;
+        self.unfinished = worked || left_work;
+        if worked {
+            self.probe_gap = 0;
+        }
+    }
+}
+
+/// The daemon's wait schedule, all in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Schedule {
+    /// POLL_INTERVAL (at least 30): the full-pass period whenever the server
+    /// probe cannot vouch for "nothing changed".
+    interval: u64,
+    /// FAST_POLL: the tick of the loop, the local sidecar check and the
+    /// first probe gap.
+    tick: u64,
+    /// FULL_PASS_INTERVAL: the safety-net full pass while probes work. Never
+    /// below `interval`; a configured 0 means `interval` (0.3.0 behaviour).
+    full_pass: u64,
+    /// PROBE_MAX: the probe gap ceiling, at least `tick` (0 = every tick).
+    probe_max: u64,
+}
+
+impl Schedule {
+    fn new(config: &Config) -> Schedule {
+        let interval = config.poll_interval_secs.max(30);
+        let tick = config.fast_poll_secs;
+        Schedule {
+            interval,
+            tick,
+            full_pass: if config.full_pass_secs == 0 { interval } else { config.full_pass_secs.max(interval) },
+            probe_max: config.probe_max_secs.max(tick),
+        }
+    }
 }
 
 /// How long to wait after `failures` consecutive failed passes: the plain
@@ -500,15 +597,27 @@ enum WaitEnd {
 
 /// The wait between two passes, in FAST_POLL ticks.
 ///
-/// Normal (no failed pass pending): each tick checks the local sidecars
-/// whether or not the device is awake (the minutes between screen-off and
-/// suspend are when the last reading position gets written); when awake it
-/// also probes the server. A local change is only acted on after a
-/// successful probe — with the network down a pass would just fail — and a
-/// failed probe changes nothing: it is not a failed pass and the same
-/// sidecar triggers again on a later tick. A sidecar change seen while the
-/// device is NOT awake runs a pass directly (no probe, the radio may still
-/// be up for a moment).
+/// Normal (no failed pass pending): each tick stats the local sidecars
+/// (free) whether or not the device is awake — the minutes between
+/// screen-off and suspend are when the last reading position gets written.
+/// When awake the server is probed too, but not every tick: the probe gap
+/// starts at FAST_POLL, doubles on every quiet probe up to PROBE_MAX and
+/// starts over after any activity (a changed sidecar, a changed queue
+/// version, a pass that did work — see `WakeMemory::pass_done`).
+///
+/// A local change is acted on after a successful probe — with the network
+/// down a pass would just fail — and the probe for it is sent on that very
+/// tick, whatever the gap, so a reading-position push is never delayed by
+/// the back-off. A failed probe changes nothing: it is not a failed pass and
+/// the same sidecar triggers again on a later tick. A sidecar change seen
+/// while the device is NOT awake runs a pass directly (no probe, the radio
+/// may still be up for a moment).
+///
+/// The full pass: every POLL_INTERVAL unless the probes vouch for the
+/// interval, i.e. the device is awake and a probe (or the previous pass's own
+/// snapshot) succeeded within the last gap — then it is only a safety net
+/// every FULL_PASS_INTERVAL. A tick that detects a change runs it at once.
+/// Asleep, or the probe failing: POLL_INTERVAL, exactly as in 0.3.0.
 ///
 /// After a failed pass the loop keeps ticking instead of sleeping the
 /// whole backoff: when awake it only probes, and the first probe that
@@ -516,16 +625,25 @@ enum WaitEnd {
 /// local sidecar change does the same. The backoff interval remains the
 /// upper bound.
 fn tick_loop(
-    interval: u64,
-    tick: u64,
+    schedule: Schedule,
     failures: u32,
     last_version: Option<u64>,
     memory: &mut WakeMemory,
     env: &mut dyn Ticker,
 ) -> WaitEnd {
+    let Schedule { interval, tick, full_pass, probe_max } = schedule;
     let failing = failures > 0;
-    let total = if failing { backoff_interval(interval, failures) } else { interval };
+    let total = if failing {
+        backoff_interval(interval, failures)
+    } else if memory.unfinished {
+        interval
+    } else {
+        full_pass
+    };
     let floor = if failing { retry_floor(tick, failures, total) } else { 0 };
+    // When (in `waited` seconds) a probe last answered. The snapshot the
+    // daemon took at the end of the last pass counts as one, at time 0.
+    let mut last_ok_probe = last_version.map(|_| 0u64);
     let mut waited = 0;
     while waited < total {
         env.sleep(tick);
@@ -534,6 +652,8 @@ fn tick_loop(
             return WaitEnd::Stopped;
         }
         let awake = env.awake();
+        let woke = awake && !memory.was_awake;
+        memory.was_awake = awake;
         if failing {
             if waited < floor {
                 continue;
@@ -551,24 +671,54 @@ fn tick_loop(
         // Free (no network) local check first.
         let pending = env.pending();
         let fresh = fresh_sidecars(&pending, memory);
+        let mut covered = false;
         if !awake {
             if fresh {
                 remember_sidecars(&pending, memory);
                 return WaitEnd::Wake(WakeReason::LocalSidecar);
             }
-            continue;
-        }
-        let probed = env.probe();
-        if fresh {
-            if probed.is_some() {
-                remember_sidecars(&pending, memory);
-                return WaitEnd::Wake(WakeReason::LocalSidecar);
+        } else {
+            if woke {
+                memory.probe_gap = 0;
+                memory.since_probe = tick;
             }
-            // No network yet: stay in the loop, the sidecar is not spent.
-            continue;
+            memory.since_probe += tick;
+            let gap = memory.probe_gap.clamp(tick, probe_max);
+            // A local change probes now whatever the gap: its push must not
+            // wait behind the back-off.
+            let due = fresh || memory.since_probe >= gap;
+            let probed = if due { env.probe() } else { None };
+            if due {
+                memory.since_probe = 0;
+            }
+            if probed.is_some() {
+                last_ok_probe = Some(waited);
+            }
+            if fresh {
+                if probed.is_some() {
+                    remember_sidecars(&pending, memory);
+                    memory.probe_gap = 0;
+                    return WaitEnd::Wake(WakeReason::LocalSidecar);
+                }
+                // No network yet: stay in the loop, the sidecar is not spent.
+            } else if let Some(version) = probed {
+                if version_wake(version, last_version, memory) {
+                    memory.probe_gap = 0;
+                    return WaitEnd::Wake(WakeReason::ServerVersion);
+                }
+                // Quiet: probe less often next time.
+                memory.probe_gap = gap.saturating_mul(2).min(probe_max);
+            }
+            // Vouched for while the last answer is no older than one gap
+            // (plus the tick it takes to notice).
+            // Never while a reading position is still waiting to be pushed
+            // (a failed push is not fresh any more): that keeps the
+            // POLL_INTERVAL pace.
+            covered = pending.is_empty()
+                && last_ok_probe.is_some_and(|at| waited - at <= gap.saturating_add(tick));
         }
-        if probed.is_some_and(|version| version_wake(version, last_version, memory)) {
-            return WaitEnd::Wake(WakeReason::ServerVersion);
+        if waited >= interval && !covered {
+            return WaitEnd::Elapsed;
         }
     }
     WaitEnd::Elapsed
@@ -598,12 +748,13 @@ impl Ticker for RealTicker<'_> {
 }
 
 /// Sleep until the next full sync is due — but while the device is awake,
-/// every FAST_POLL seconds both probe the tiny queue-version endpoint AND
-/// stat the tracked books' `.sdr` sidecars, cutting the wait short as soon
-/// as either the server has something new or the firmware has written a
-/// fresh reading position locally (see `tick_loop` for the exact rules,
-/// including the failed-pass case). ~1 KB per server probe, a handful of
-/// `stat`s for the local check, and zero extra wakeups: a suspended Kindle
+/// every FAST_POLL seconds stat the tracked books' `.sdr` sidecars and, on an
+/// adaptive gap (FAST_POLL after activity, doubling while quiet up to
+/// PROBE_MAX), probe the tiny queue-version endpoint, cutting the wait short
+/// as soon as either the server has something new or the firmware has
+/// written a fresh reading position locally (see `tick_loop` for the exact
+/// rules, including the failed-pass case). ~1 KB per server probe, a handful
+/// of `stat`s for the local check, and zero extra wakeups: a suspended Kindle
 /// freezes this process, so probes only ever run when the radio/CPU is
 /// already up.
 ///
@@ -617,9 +768,9 @@ fn wait_for_work(
     consecutive_failures: u32,
     quiet: bool,
 ) {
-    let interval = config.poll_interval_secs.max(30);
+    let schedule = Schedule::new(config);
+    let (interval, tick) = (schedule.interval, schedule.tick);
     let plain = if quiet { interval } else { backoff_interval(interval, consecutive_failures) };
-    let tick = config.fast_poll_secs;
     if quiet || !config.lipc || guard::locally_paused(config) || tick == 0 || tick >= interval {
         signals::sleep(Duration::from_secs(plain));
         return;
@@ -631,7 +782,7 @@ fn wait_for_work(
     // passes from overlapping. Worst case the stale watermarks cause one
     // early sync that finds nothing to do; `memory` stops it repeating.
     let mut env = RealTicker { config, state: State::load(&config.state_file) };
-    match tick_loop(interval, tick, consecutive_failures, last_version, memory, &mut env) {
+    match tick_loop(schedule, consecutive_failures, last_version, memory, &mut env) {
         WaitEnd::Wake(WakeReason::ServerVersion) => {
             logln!("fast-poll: server version changed — syncing early")
         }
@@ -715,6 +866,7 @@ fn cmd_status() -> Result<(), String> {
     println!("server:        {}", config.server_url);
     println!("documents:     {}", config.document_dir.display());
     println!("poll:          {}s", config.poll_interval_secs);
+    println!("fast poll:     {}", fast_poll_text(&config));
     println!("auto-download: {}", config.auto_download);
     println!(
         "hardening:     {}",
@@ -736,8 +888,10 @@ fn cmd_status() -> Result<(), String> {
     // since it was recorded: those are exactly the states in which the
     // daemon promises to spawn nothing.
     let state = State::load(&config.state_file);
+    let observed = device::firmware_version();
+    let fingerprint = guard::fingerprint(&config, &state, observed.as_deref());
     let firmware_ok = matches!(
-        guard::firmware_gate(state.firmware.as_deref(), device::firmware_version().as_deref()),
+        guard::fingerprint_gate(&fingerprint, observed.as_deref()),
         guard::FirmwareGate::Match
     );
     let info = device::collect(&config, config.lipc && !guard::locally_paused(&config) && firmware_ok);
@@ -755,7 +909,17 @@ fn cmd_status() -> Result<(), String> {
         println!("firmware:      {firmware}");
     }
 
-    println!("firmware seal: {}", state.firmware.as_deref().unwrap_or("not recorded yet"));
+    println!(
+        "firmware seal: {}",
+        match &fingerprint {
+            guard::Fingerprint::Known { value, legacy: false } => value.clone(),
+            guard::Fingerprint::Known { value, legacy: true } => {
+                format!("{value} (still in state.json; moves to firmware.accepted on the next pass)")
+            }
+            guard::Fingerprint::Unset => "not recorded yet".to_string(),
+            guard::Fingerprint::Lost(message) => format!("LOST: {message}"),
+        }
+    );
     let orphans = state.books.values().filter(|book| book.orphan).count();
     println!("tracked books: {} ({orphans} orphaned: the server no longer lists them)", state.books.len());
     for (id, book) in &state.books {
@@ -797,31 +961,49 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Re-records the firmware string as the trusted one, ending the
-/// write-refusal that follows a firmware change. A deliberate manual step.
+/// Re-records the firmware string as the trusted one in
+/// `<base>/firmware.accepted`, ending the write-refusal that follows a
+/// firmware change (or a lost fingerprint). A deliberate manual step.
 fn cmd_accept_firmware() -> Result<(), String> {
     let config = load_config()?;
     guard::userstore_check(&config).map_err(|reason| format!("userstore guard: {reason}"))?;
     config::tighten_permissions(&config.config_path);
     let firmware = device::firmware_version()
         .ok_or("cannot read the firmware string (/etc/prettyversion.txt); nothing recorded")?;
+    println!("{}", accept_firmware(&config, &firmware, &lock::default_paths())?);
+    Ok(())
+}
+
+/// The testable core of `accept-firmware`: records `firmware` as the trusted
+/// string while holding the pass lock, drops the legacy copy from state.json
+/// and returns the line to print.
+fn accept_firmware(config: &Config, firmware: &str, lock_paths: &[std::path::PathBuf]) -> Result<String, String> {
     // Not while a pass is mid-flight: it would overwrite state.json.
-    let _lock = match lock::acquire(&lock::default_paths()) {
+    let _lock = match lock::acquire(lock_paths) {
         lock::PassLock::Held(file) => file,
         lock::PassLock::Busy => return Err("a sync is running; try again in a moment".into()),
         lock::PassLock::Unavailable => {
             return Err("no usable lock file (/var/run, /tmp); not touching state.json unlocked".into())
         }
     };
-    let (mut state, _) = State::load_checked(&config.state_file);
-    let previous = state.firmware.replace(firmware.clone());
-    state.save(&config.state_file).map_err(|e| format!("cannot save state: {e}"))?;
-    match previous {
-        Some(was) if was == firmware => println!("firmware already recorded: {firmware}"),
-        Some(was) => println!("firmware fingerprint {was:?} -> {firmware:?}"),
-        None => println!("firmware fingerprint recorded: {firmware}"),
+    // What was trusted before: the file, else a legacy value in state.json.
+    let legacy = State::read_quiet(&config.state_file);
+    let previous = match state::read_firmware_file(&guard::firmware_file(config)) {
+        Ok(found) => found.or_else(|| legacy.as_ref().and_then(|state| state.firmware.clone())),
+        Err(_) => None,
+    };
+    state::write_firmware_file(&guard::firmware_file(config), firmware)
+        .map_err(|e| format!("cannot write {}: {e}", guard::firmware_file(config).display()))?;
+    // The old home of the value goes away so there is one source of truth.
+    if let Some(mut state) = legacy.filter(|state| state.firmware.is_some()) {
+        state.firmware = None;
+        state.save(&config.state_file).map_err(|e| format!("cannot save state: {e}"))?;
     }
-    Ok(())
+    Ok(match previous {
+        Some(was) if was == firmware => format!("firmware already recorded: {firmware}"),
+        Some(was) => format!("firmware fingerprint {was:?} -> {firmware:?}"),
+        None => format!("firmware fingerprint recorded: {firmware}"),
+    })
 }
 
 #[cfg(test)]
@@ -1075,6 +1257,12 @@ mod tests {
         }
     }
 
+    /// 0.3.0's schedule: a probe on every tick, a full pass every POLL_INTERVAL
+    /// (what FULL_PASS_INTERVAL=0 and PROBE_MAX=0 give).
+    const LEGACY: Schedule = Schedule { interval: 300, tick: 30, full_pass: 300, probe_max: 30 };
+    /// The 0.3.1 defaults.
+    const DEFAULT: Schedule = Schedule { interval: 300, tick: 30, full_pass: 1800, probe_max: 300 };
+
     fn script(probes: &[Option<u64>]) -> Script {
         Script { probes: RefCell::new(probes.iter().copied().collect()), ..Script::default() }
     }
@@ -1087,7 +1275,7 @@ mod tests {
     fn a_quiet_wait_runs_the_whole_interval_in_ticks() {
         let mut env = script(&[Some(1)]);
         env.probes = RefCell::new(std::iter::repeat_n(Some(7), 100).collect());
-        let end = tick_loop(300, 30, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        let end = tick_loop(LEGACY, 0, Some(7), &mut WakeMemory::default(), &mut env);
         assert_eq!(end, WaitEnd::Elapsed);
         assert_eq!((env.slept, env.ticks), (300, 10));
         assert_eq!(*env.probes_made.borrow(), 10);
@@ -1097,7 +1285,7 @@ mod tests {
     fn a_new_server_version_wakes_once() {
         let mut env = script(&[Some(7), Some(8)]);
         let mut memory = WakeMemory::default();
-        let end = tick_loop(300, 30, 0, Some(7), &mut memory, &mut env);
+        let end = tick_loop(LEGACY, 0, Some(7), &mut memory, &mut env);
         assert_eq!(end, WaitEnd::Wake(WakeReason::ServerVersion));
         assert_eq!(env.ticks, 2);
     }
@@ -1107,7 +1295,7 @@ mod tests {
         // Failed pass #1: backoff would be 300 s. The wifi comes back on the
         // fourth tick (probes fail, fail, fail, succeed).
         let mut env = script(&[None, None, None, Some(1)]);
-        let end = tick_loop(300, 30, 1, Some(0), &mut WakeMemory::default(), &mut env);
+        let end = tick_loop(LEGACY, 1, Some(0), &mut WakeMemory::default(), &mut env);
         assert_eq!(end, WaitEnd::Wake(WakeReason::ServerReachable));
         assert_eq!(env.slept, 120); // 4 ticks, not a blind 300 s sleep
         assert_eq!(*env.probes_made.borrow(), 4);
@@ -1119,7 +1307,7 @@ mod tests {
         // with Elapsed (the regular, backed-off retry) and has no way to
         // report a failure — only a pass can.
         let mut env = script(&[]);
-        let end = tick_loop(300, 30, 2, Some(0), &mut WakeMemory::default(), &mut env);
+        let end = tick_loop(LEGACY, 2, Some(0), &mut WakeMemory::default(), &mut env);
         assert_eq!(end, WaitEnd::Elapsed);
         assert_eq!(env.slept, 600); // backoff_interval(300, 2)
         assert_eq!(*env.probes_made.borrow(), 19); // 20 ticks, none before the 60 s floor
@@ -1133,7 +1321,7 @@ mod tests {
         assert_eq!(retry_floor(30, 20, 1200), 1200);
         // Probes before the floor are not even sent.
         let mut env = script(&[Some(1)]);
-        let end = tick_loop(300, 30, 3, None, &mut WakeMemory::default(), &mut env);
+        let end = tick_loop(LEGACY, 3, None, &mut WakeMemory::default(), &mut env);
         assert_eq!(end, WaitEnd::Wake(WakeReason::ServerReachable));
         assert_eq!(env.slept, 120);
         assert_eq!(*env.probes_made.borrow(), 1);
@@ -1145,7 +1333,7 @@ mod tests {
         env.awake = vec![false];
         env.pending = dirty();
         let mut memory = WakeMemory::default();
-        let end = tick_loop(300, 30, 0, Some(1), &mut memory, &mut env);
+        let end = tick_loop(LEGACY, 0, Some(1), &mut memory, &mut env);
         assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
         assert_eq!(env.ticks, 1);
         assert_eq!(*env.probes_made.borrow(), 0);
@@ -1153,7 +1341,7 @@ mod tests {
         let mut again = script(&[]);
         again.awake = vec![false];
         again.pending = dirty();
-        assert_eq!(tick_loop(300, 30, 0, Some(1), &mut memory, &mut again), WaitEnd::Elapsed);
+        assert_eq!(tick_loop(LEGACY, 0, Some(1), &mut memory, &mut again), WaitEnd::Elapsed);
     }
 
     #[test]
@@ -1163,7 +1351,7 @@ mod tests {
         let mut env = script(&[None, None, Some(1)]);
         env.pending = dirty();
         let mut memory = WakeMemory::default();
-        let end = tick_loop(300, 30, 0, Some(1), &mut memory, &mut env);
+        let end = tick_loop(LEGACY, 0, Some(1), &mut memory, &mut env);
         assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
         assert_eq!(env.ticks, 3);
         assert_eq!(memory.sidecars, dirty());
@@ -1174,7 +1362,7 @@ mod tests {
         let mut env = script(&[]);
         env.awake = vec![false];
         env.pending = dirty();
-        let end = tick_loop(300, 30, 1, Some(1), &mut WakeMemory::default(), &mut env);
+        let end = tick_loop(LEGACY, 1, Some(1), &mut WakeMemory::default(), &mut env);
         assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
         assert_eq!(*env.probes_made.borrow(), 0);
     }
@@ -1183,9 +1371,275 @@ mod tests {
     fn a_stop_request_ends_the_wait_at_once() {
         let mut env = script(&[]);
         env.stop_after_ticks = Some(2);
-        let end = tick_loop(300, 30, 0, None, &mut WakeMemory::default(), &mut env);
+        let end = tick_loop(LEGACY, 0, None, &mut WakeMemory::default(), &mut env);
         assert_eq!(end, WaitEnd::Stopped);
         assert_eq!(env.slept, 60);
+    }
+
+
+    // ---- 0.3.1: the adaptive probe ----
+
+    /// Virtual times (seconds into the wait) at which the server was probed.
+    struct Timed {
+        inner: Script,
+        at: RefCell<Vec<u64>>,
+    }
+
+    impl Ticker for Timed {
+        fn sleep(&mut self, secs: u64) {
+            self.inner.sleep(secs)
+        }
+        fn stopping(&self) -> bool {
+            self.inner.stopping()
+        }
+        fn awake(&self) -> bool {
+            self.inner.awake()
+        }
+        fn probe(&self) -> Option<u64> {
+            self.at.borrow_mut().push(self.inner.slept);
+            self.inner.probe()
+        }
+        fn pending(&self) -> HashMap<String, u64> {
+            self.inner.pending()
+        }
+    }
+
+    fn timed(version: Option<u64>) -> Timed {
+        let mut inner = script(&[]);
+        inner.probes = RefCell::new(std::iter::repeat_n(version, 1000).collect());
+        Timed { inner, at: RefCell::new(Vec::new()) }
+    }
+
+    #[test]
+    fn a_quiet_server_is_probed_on_a_doubling_gap_and_the_full_pass_is_a_safety_net() {
+        let mut env = timed(Some(7));
+        let mut memory = WakeMemory::default();
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        // Safety net at FULL_PASS_INTERVAL, not at POLL_INTERVAL.
+        assert_eq!(env.inner.slept, 1800);
+        // 30, then gaps of 60, 120, 240, then the 300 ceiling.
+        assert_eq!(*env.at.borrow(), vec![30, 90, 210, 450, 750, 1050, 1350, 1650]);
+        // 0.3.0 probed on all 60 ticks of the same 1800 s.
+        assert_eq!(memory.probe_gap, 300);
+    }
+
+    #[test]
+    fn the_local_sidecar_is_still_stat_ed_on_every_tick() {
+        // `pending` is the free local check: it must run each tick even when
+        // no probe is due.
+        struct Counting(Timed, RefCell<u32>);
+        impl Ticker for Counting {
+            fn sleep(&mut self, secs: u64) {
+                self.0.sleep(secs)
+            }
+            fn stopping(&self) -> bool {
+                self.0.stopping()
+            }
+            fn awake(&self) -> bool {
+                self.0.awake()
+            }
+            fn probe(&self) -> Option<u64> {
+                self.0.probe()
+            }
+            fn pending(&self) -> HashMap<String, u64> {
+                *self.1.borrow_mut() += 1;
+                self.0.pending()
+            }
+        }
+        let mut env = Counting(timed(Some(7)), RefCell::new(0));
+        tick_loop(DEFAULT, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!(*env.1.borrow(), 60);
+        assert!(env.0.at.borrow().len() < 10);
+    }
+
+    #[test]
+    fn a_local_change_is_pushed_on_the_next_tick_however_far_the_probe_gap_has_grown() {
+        // Deep into the back-off (gap 300): the sidecar changes at tick 25.
+        let mut memory = WakeMemory { probe_gap: 300, since_probe: 0, ..WakeMemory::default() };
+        let mut env = timed(Some(7));
+        env.inner.stop_after_ticks = None;
+        // The sidecar turns dirty from the 25th tick on.
+        struct LateDirty(Timed);
+        impl Ticker for LateDirty {
+            fn sleep(&mut self, secs: u64) {
+                self.0.sleep(secs)
+            }
+            fn stopping(&self) -> bool {
+                self.0.stopping()
+            }
+            fn awake(&self) -> bool {
+                self.0.awake()
+            }
+            fn probe(&self) -> Option<u64> {
+                self.0.probe()
+            }
+            fn pending(&self) -> HashMap<String, u64> {
+                if self.0.inner.ticks >= 25 { dirty() } else { HashMap::new() }
+            }
+        }
+        let mut env = LateDirty(env);
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
+        assert_eq!(env.0.inner.ticks, 25); // that very tick, not the next scheduled probe
+        assert_eq!(env.0.at.borrow().last(), Some(&750));
+        // Activity: the gap starts over.
+        assert_eq!(memory.probe_gap, 0);
+    }
+
+    #[test]
+    fn a_changed_queue_version_wakes_at_the_next_probe_and_resets_the_gap() {
+        let mut env = timed(Some(7));
+        // Probes answer 7, 7, then 8.
+        env.inner.probes = RefCell::new(VecDeque::from([Some(7), Some(7), Some(8)]));
+        let mut memory = WakeMemory::default();
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::ServerVersion));
+        assert_eq!(*env.at.borrow(), vec![30, 90, 210]);
+        assert_eq!(memory.probe_gap, 0);
+    }
+
+    #[test]
+    fn a_stuck_sidecar_is_retried_at_poll_interval_not_at_the_safety_net() {
+        // The sidecar already woke a pass (it is in memory) but is still
+        // pending, and the probe keeps answering the snapshot version.
+        let mut env = timed(Some(7));
+        env.inner.pending = dirty();
+        let mut memory = WakeMemory { sidecars: dirty(), ..WakeMemory::default() };
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(env.inner.slept, 300);
+    }
+
+    #[test]
+    fn a_pass_that_left_work_is_followed_by_a_poll_interval_pass() {
+        let mut env = timed(Some(7));
+        let mut memory = WakeMemory::default();
+        memory.pass_done(false, true);
+        assert_eq!(tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env), WaitEnd::Elapsed);
+        assert_eq!(env.inner.slept, 300);
+        // A pass that did work, too (the race with a change that landed
+        // during it).
+        let mut env = timed(Some(7));
+        let mut memory = WakeMemory::default();
+        memory.pass_done(true, false);
+        assert_eq!(tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env), WaitEnd::Elapsed);
+        assert_eq!(env.inner.slept, 300);
+        // Clean and idle: the safety net.
+        let mut env = timed(Some(7));
+        let mut memory = WakeMemory::default();
+        memory.pass_done(false, false);
+        tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(env.inner.slept, 1800);
+    }
+
+    #[test]
+    fn what_counts_as_work_left_by_a_pass() {
+        let mut report = sync::SyncReport::default();
+        assert!(!pass_left_work(&report));
+        report.skipped.push(("a".into(), sync::Skip::RemovalsOff));
+        report.skipped.push(("b".into(), sync::Skip::FilenameCollision));
+        assert!(!pass_left_work(&report));
+        for reason in [sync::Skip::BookInUse, sync::Skip::LowSpace, sync::Skip::ClockSkew] {
+            let mut r = sync::SyncReport::default();
+            r.skipped.push(("a".into(), reason));
+            assert!(pass_left_work(&r));
+        }
+        report.errors.push("x".into());
+        assert!(pass_left_work(&report));
+    }
+
+    #[test]
+    fn a_device_waking_up_probes_on_its_first_awake_tick() {
+        // The gap grew to 300 s in the evening; the device slept two ticks.
+        let mut env = timed(Some(8));
+        env.inner.awake = vec![false, false, true];
+        let mut memory = WakeMemory { probe_gap: 300, was_awake: true, ..WakeMemory::default() };
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::ServerVersion));
+        assert_eq!(*env.at.borrow(), vec![90]);
+    }
+
+    #[test]
+    fn a_pass_that_did_work_restarts_the_probe_gap_and_a_quiet_one_keeps_it() {
+        let mut memory = WakeMemory { probe_gap: 240, since_probe: 77, ..WakeMemory::default() };
+        memory.pass_done(false, false);
+        assert_eq!((memory.probe_gap, memory.since_probe), (240, 0));
+        memory.since_probe = 50;
+        memory.pass_done(true, false);
+        assert_eq!((memory.probe_gap, memory.since_probe), (0, 0));
+    }
+
+    #[test]
+    fn without_a_working_probe_the_full_pass_stays_at_poll_interval() {
+        // A failing probe never vouches for "nothing changed": 0.3.0 timing.
+        let mut env = timed(None);
+        let end = tick_loop(DEFAULT, 0, None, &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(env.inner.slept, 300);
+
+        // Asleep (not awake): no probe at all, POLL_INTERVAL as well.
+        let mut env = timed(Some(7));
+        env.inner.awake = vec![false];
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(env.inner.slept, 300);
+        assert!(env.at.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_probe_dropping_out_mid_wait_falls_back_to_poll_interval() {
+        // Answers for a while, then the wifi goes: the safety net does not
+        // keep waiting for 1800 s on a probe that no longer answers.
+        let mut env = timed(None);
+        env.inner.probes = RefCell::new(VecDeque::from([Some(7), Some(7), Some(7)]));
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert!(env.inner.slept > 300 && env.inner.slept < 1800, "{}", env.inner.slept);
+    }
+
+    #[test]
+    fn zero_keys_give_back_the_0_3_0_schedule() {
+        let mut config = Config::defaults("http://h:1", Path::new("/b"), Path::new("/d"));
+        assert_eq!(
+            Schedule::new(&config),
+            Schedule { interval: 300, tick: 30, full_pass: 1800, probe_max: 300 }
+        );
+        config.probe_max_secs = 0;
+        config.full_pass_secs = 0;
+        assert_eq!(Schedule::new(&config), LEGACY);
+        // A full pass interval below POLL_INTERVAL cannot make passes more eager.
+        config.full_pass_secs = 100;
+        config.probe_max_secs = 5;
+        let schedule = Schedule::new(&config);
+        assert_eq!((schedule.full_pass, schedule.probe_max), (300, 30));
+
+        let mut env = timed(Some(7));
+        let end = tick_loop(LEGACY, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!((end, env.inner.slept, env.at.borrow().len()), (WaitEnd::Elapsed, 300, 10));
+    }
+
+    #[test]
+    fn the_failed_pass_retry_path_ignores_the_new_intervals() {
+        let mut env = script(&[None, None, None, Some(1)]);
+        let end = tick_loop(DEFAULT, 1, Some(0), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::ServerReachable));
+        assert_eq!(env.slept, 120);
+        // And the backoff stays bounded by POLL_INTERVAL, not FULL_PASS_INTERVAL.
+        let mut env = script(&[]);
+        assert_eq!(tick_loop(DEFAULT, 2, Some(0), &mut WakeMemory::default(), &mut env), WaitEnd::Elapsed);
+        assert_eq!(env.slept, 600);
+    }
+
+    #[test]
+    fn fast_poll_text_says_when_it_is_inactive() {
+        let mut config = Config::defaults("http://h:1", Path::new("/b"), Path::new("/d"));
+        assert!(fast_poll_text(&config).contains("needs LIPC=1"));
+        config.lipc = true;
+        let text = fast_poll_text(&config);
+        assert!(text.contains("doubling to 300s") && text.contains("1800s"), "{text}");
+        config.fast_poll_secs = 0;
+        assert!(fast_poll_text(&config).contains("off"));
     }
 
     #[test]
@@ -1356,5 +1810,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- 0.3.1: accept-firmware ----
+
+    fn accept_fixture(tag: &str) -> (Config, Vec<PathBuf>) {
+        let dir = temp_dir(tag);
+        let base = dir.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let config = Config::defaults("http://h:1", &base, &dir.join("docs"));
+        (config, vec![dir.join("pass.lock")])
+    }
+
+    #[test]
+    fn accept_firmware_writes_the_file_and_replaces_a_symlink() {
+        let (config, locks) = accept_fixture("accept-write");
+        let file = guard::firmware_file(&config);
+        let message = accept_firmware(&config, "Kindle 5.19.2", &locks).unwrap();
+        assert!(message.contains("recorded"), "{message}");
+        assert_eq!(state::read_firmware_file(&file).unwrap().as_deref(), Some("Kindle 5.19.2"));
+
+        let message = accept_firmware(&config, "Kindle 5.20.0", &locks).unwrap();
+        assert!(message.contains("5.19.2") && message.contains("5.20.0"), "{message}");
+
+        // A symlink in its place is replaced, never followed.
+        let target = config.base_dir.join("elsewhere");
+        fs::write(&target, b"untouched\n").unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        accept_firmware(&config, "Kindle 5.21.0", &locks).unwrap();
+        assert!(!fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
+        assert_eq!(state::read_firmware_file(&file).unwrap().as_deref(), Some("Kindle 5.21.0"));
+    }
+
+    #[test]
+    fn accept_firmware_drops_the_legacy_value_from_state_json() {
+        let (config, locks) = accept_fixture("accept-legacy");
+        State { firmware: Some("Kindle 5.19.2".into()), ..Default::default() }
+            .save(&config.state_file)
+            .unwrap();
+        accept_firmware(&config, "Kindle 5.20.0", &locks).unwrap();
+        assert_eq!(State::load(&config.state_file).firmware, None);
+        assert_eq!(
+            state::read_firmware_file(&guard::firmware_file(&config)).unwrap().as_deref(),
+            Some("Kindle 5.20.0")
+        );
+    }
+
+    #[test]
+    fn accept_firmware_refuses_while_a_pass_holds_the_lock_and_never_creates_the_base_dir() {
+        let (config, locks) = accept_fixture("accept-busy");
+        let held = lock::acquire(&locks);
+        assert!(matches!(held, lock::PassLock::Held(_)));
+        let error = accept_firmware(&config, "Kindle 5.19.2", &locks).unwrap_err();
+        assert!(error.contains("running"), "{error}");
+        assert_eq!(state::read_firmware_file(&guard::firmware_file(&config)).unwrap(), None);
+        drop(held);
+
+        let mut gone = config.clone();
+        gone.base_dir = config.base_dir.join("missing");
+        assert!(accept_firmware(&gone, "Kindle 5.19.2", &locks).is_err());
+        assert!(!gone.base_dir.exists());
     }
 }

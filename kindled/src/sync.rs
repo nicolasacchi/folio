@@ -113,6 +113,7 @@ impl Mode {
 /// Mode for this pass, plus the firmware to record once a real pass
 /// succeeds (first run only). Shared with the dry-run.
 pub fn decide_mode(
+    config: &Config,
     manifest: &Manifest,
     state: &State,
     firmware: Option<&str>,
@@ -120,7 +121,8 @@ pub fn decide_mode(
     if let Err(message) = manifest.check_version() {
         return (Mode::Frozen(message), None);
     }
-    match guard::firmware_gate(state.firmware.as_deref(), firmware) {
+    let fingerprint = guard::fingerprint(config, state, firmware);
+    match guard::fingerprint_gate(&fingerprint, firmware) {
         FirmwareGate::Mismatch(message) => return (Mode::Frozen(message), None),
         FirmwareGate::Record(now) => {
             return (
@@ -205,6 +207,41 @@ pub(crate) fn is_contained(base: &Path, path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .and_then(|name| contained_join(base, name))
         .is_some_and(|joined| joined == path)
+}
+
+/// Do two paths name the very same file? Compared by device and inode, never
+/// by spelling: on a case-insensitive userstore (vfat) `Book.azw3` and
+/// `book.azw3` are one file, and on any filesystem a hard link is too. A path
+/// that cannot be stat'ed is nobody's twin.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    if tests::FILESYSTEM_HIDES_ALIASES.with(|hide| hide.get()) {
+        return false;
+    }
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Is `old` still named exactly like that in a listing of its directory?
+/// The second line of defence behind `same_file`, for a userstore whose
+/// inode numbers do not agree between two spellings of one file: after a
+/// case-only rename the directory lists the new spelling only, while a
+/// genuinely different old file still lists under its own name. A directory
+/// that cannot be listed counts as "not listed" (nothing gets deleted).
+fn old_name_still_listed(old: &Path) -> bool {
+    #[cfg(test)]
+    if tests::FILESYSTEM_HIDES_ALIASES.with(|hide| hide.get()) {
+        return false;
+    }
+    let (Some(dir), Some(name)) = (old.parent(), old.file_name()) else {
+        return false;
+    };
+    fs::read_dir(dir)
+        .map(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() == name)))
+        .unwrap_or(false)
 }
 
 /// A book left on the device that the server no longer lists (neither as
@@ -424,7 +461,8 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
     let mut report = SyncReport::default();
     let halt = Halt::new(config, options);
 
-    let (mode, record_firmware) = decide_mode(&manifest, &state, options.firmware.as_deref());
+    migrate_legacy_fingerprint(config, &mut state, options.firmware.as_deref());
+    let (mode, mut record_firmware) = decide_mode(config, &manifest, &state, options.firmware.as_deref());
     let skew = manifest.clock_skew_secs(unix_now());
     let mut reader = ReaderStatus::default();
 
@@ -432,6 +470,7 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
         Mode::Normal => {
             if let Err(error) = run_actions(
                 config, &client, &halt, &manifest, &mut state, &mut saved, &mut report, skew,
+                &mut record_firmware,
             ) {
                 // The userstore vanishing mid-pass takes the state file's
                 // directory with it, so the save that follows a push fails.
@@ -446,6 +485,7 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
                 // Typically a state-save failure ("disk full"): still try
                 // to tell the server why, then fail the pass.
                 report.errors.push(format!("pass aborted: {error}"));
+                maybe_record_firmware(config, &record_firmware, &state, &mut report);
                 post_status_if_wanted(
                     config, &client, &state, &report, started, &manifest, options, reader, skew, false,
                 );
@@ -458,6 +498,12 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
                 match reason {
                     HaltReason::Stop => report.interrupted = true,
                     HaltReason::Pause | HaltReason::Guard => report.halted = true,
+                }
+                // A halted pass that delivered nothing is not "the first
+                // successful pass"; and never write into a userstore the
+                // guard just declared gone.
+                if reason != HaltReason::Guard && !state.books.is_empty() {
+                    maybe_record_firmware(config, &record_firmware, &state, &mut report);
                 }
                 report.orphans = orphans(&state);
                 return Ok(report);
@@ -477,11 +523,8 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
                 reader = hardening::reconcile(policy, options.firmware.as_deref());
             }
 
-            // First fully successful real pass: remember the firmware.
-            if let (Some(firmware), true) = (record_firmware, report.errors.is_empty()) {
-                state.firmware = Some(firmware);
-                save_if_changed(&state, &mut saved, &config.state_file)?;
-            }
+            // First successful real pass: remember the firmware.
+            maybe_record_firmware(config, &record_firmware, &state, &mut report);
         }
         Mode::Paused => {
             logln!("paused by the server: only the status report is sent");
@@ -504,6 +547,54 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
     }
 
     Ok(report)
+}
+
+/// A fingerprint that only exists in state.json (kindled <= 0.3.0) moves into
+/// `firmware.accepted` once. The value is carried over unchanged (nothing is
+/// re-read from the device, so a firmware change is still caught), and
+/// state.json forgets it with its next save. A failed write changes nothing:
+/// the legacy value keeps being honoured and the move is retried next pass.
+fn migrate_legacy_fingerprint(config: &Config, state: &mut State, observed: Option<&str>) {
+    if let guard::Fingerprint::Known { value, legacy: true } = guard::fingerprint(config, state, observed) {
+        match crate::state::write_firmware_file(&guard::firmware_file(config), &value) {
+            Ok(()) => {
+                logln!(
+                    "firmware fingerprint {value:?} moved from state.json to {}",
+                    guard::firmware_file(config).display()
+                );
+                state.firmware = None;
+            }
+            Err(error) => logln!("could not move the firmware fingerprint to its own file: {error}"),
+        }
+    }
+}
+
+/// Writes `firmware.accepted` when no fingerprint exists anywhere. Normally
+/// only after a pass without errors; a pass that has errors but already
+/// delivered books records it too, because a state with books and no
+/// fingerprint file reads as "fingerprint lost" and would freeze the daemon.
+fn maybe_record_firmware(
+    config: &Config,
+    record: &Option<String>,
+    state: &State,
+    report: &mut SyncReport,
+) {
+    let Some(firmware) = record else { return };
+    if !report.errors.is_empty() && state.books.is_empty() {
+        return;
+    }
+    match crate::state::write_firmware_file(&guard::firmware_file(config), firmware) {
+        Ok(()) => logln!("recorded firmware fingerprint {firmware:?}"),
+        Err(error) => {
+            logln!("could not record the firmware fingerprint: {error}");
+            if !state.books.is_empty() {
+                report.errors.push(format!(
+                    "could not record the firmware fingerprint ({error}); the next pass will \
+                     ask for `kindled accept-firmware`"
+                ));
+            }
+        }
+    }
 }
 
 /// The status report. Best-effort: an old server without the endpoint must
@@ -628,7 +719,8 @@ pub(crate) fn leaves_its_sidecar(config: &Config, state: &State, item: &Manifest
     let Some(destination) = contained_join(&config.document_dir, &item.filename) else {
         return false;
     };
-    sdr::sdr_dir_for(&book.path) != sdr::sdr_dir_for(&destination)
+    !same_file(&book.path, &destination)
+        && sdr::sdr_dir_for(&book.path) != sdr::sdr_dir_for(&destination)
         && matches!(
             download_plan(config, Some(book), item, &destination),
             DownloadPlan::Download { .. }
@@ -654,6 +746,7 @@ fn run_actions(
     saved: &mut Option<State>,
     report: &mut SyncReport,
     skew: Option<i64>,
+    record: &mut Option<String>,
 ) -> Result<(), ApiError> {
     // The manifest fetch came first; a PAUSE since then means no sweep.
     if halt.now() {
@@ -686,6 +779,17 @@ fn run_actions(
             // pass of an idle daemon.
             logln!("clock skew vs server: {secs}s");
         }
+    }
+
+    // A tracked orphan that is byte-for-byte a new item's book, under the
+    // very name that item wants, is that item's book: re-adopted before the
+    // collision check, so it does not block the name forever.
+    for (orphan_id, item_id) in readoptions(config, manifest, state) {
+        logln!(
+            "re-adopting the orphaned book {orphan_id} as {item_id}: same name, size and sha256, \
+             nothing downloaded or deleted"
+        );
+        report.adopted += u32::from(apply_readoption(state, &orphan_id, &item_id));
     }
 
     let clashes = collisions(config, manifest, state);
@@ -728,11 +832,11 @@ fn run_actions(
             Ok(()) | Err(ApiError::Interrupted) => {}
             Err(error) => report.errors.push(format!("{} ({}): {error}", item.title, item.id)),
         }
-        save_if_changed(state, saved, &config.state_file)?;
+        save_tracked(config, record, state, saved)?;
     }
 
     if halt.now() {
-        return save_if_changed(state, saved, &config.state_file).map_err(ApiError::from);
+        return save_tracked(config, record, state, saved).map_err(ApiError::from);
     }
     if let (Some(url), true) = (&manifest.clippings_url, config.clippings) {
         match push_clippings(config, client, state, url) {
@@ -740,7 +844,7 @@ fn run_actions(
             Err(error) => report.errors.push(format!("clippings: {error}")),
         }
     }
-    save_if_changed(state, saved, &config.state_file)?;
+    save_tracked(config, record, state, saved)?;
 
     // ---- phase 2: heavy ----
     // The stop flag is looked at between items (and inside the download),
@@ -774,7 +878,7 @@ fn run_actions(
         }
         // Persist after every item that changed something; the Kindle may
         // sleep or lose wifi.
-        save_if_changed(state, saved, &config.state_file)?;
+        save_tracked(config, record, state, saved)?;
     }
 
     for (index, removal) in manifest.removals.iter().enumerate() {
@@ -791,7 +895,7 @@ fn run_actions(
                 .errors
                 .push(format!("removal {} ({}): {error}", removal.filename, removal.id)),
         }
-        save_if_changed(state, saved, &config.state_file)?;
+        save_tracked(config, record, state, saved)?;
     }
 
     // A complete, successful pass is the only time a book can be called an
@@ -803,8 +907,72 @@ fn run_actions(
 
     // Covers the clippings watermark, and a state that was recovered from
     // the backup (or started blank) but saw no change this pass.
-    save_if_changed(state, saved, &config.state_file)?;
+    save_tracked(config, record, state, saved)?;
     Ok(())
+}
+
+/// Tracked orphans to hand over to a new item, as `(orphan id, item id)`:
+/// the orphan's file is exactly the destination the item wants and is
+/// byte-for-byte the item's book (recorded sha256 AND the file's real size
+/// and hash). The item must have no state entry of its own, and each orphan
+/// and item is used once. Any other orphan collision stays a
+/// `filename_collision` skip. Read-only apart from hashing; shared with the
+/// dry-run.
+pub fn readoptions(config: &Config, manifest: &Manifest, state: &State) -> Vec<(String, String)> {
+    let listed = listed_ids(manifest);
+    let mut orphan_ids: Vec<&String> = state
+        .books
+        .iter()
+        .filter(|(id, book)| book.orphan && !listed.contains(id.as_str()))
+        .map(|(id, _)| id)
+        .collect();
+    orphan_ids.sort();
+    let mut taken: HashSet<&str> = HashSet::new();
+    let mut found = Vec::new();
+    for item in &manifest.items {
+        if state.books.contains_key(&item.id) {
+            continue;
+        }
+        let Some(destination) = contained_join(&config.document_dir, &item.filename) else {
+            continue;
+        };
+        let orphan = orphan_ids.iter().find(|id| {
+            let book = &state.books[id.as_str()];
+            !taken.contains(id.as_str())
+                && book.path == destination
+                && book.sha256.eq_ignore_ascii_case(&item.sha256)
+                && adoptable(None, item, &destination)
+        });
+        if let Some(id) = orphan {
+            taken.insert(id.as_str());
+            found.push(((*id).clone(), item.id.clone()));
+        }
+    }
+    found
+}
+
+/// Moves the orphan's state entry to the item's id. The file, its sidecar
+/// and cover stay where they are. The reading-state watermarks start over: the
+/// server holds no reading state for the new id yet, so the sidecar is pushed
+/// to it on this pass. Returns false when the orphan is gone.
+fn apply_readoption(state: &mut State, orphan_id: &str, item_id: &str) -> bool {
+    let Some(mut book) = state.books.remove(orphan_id) else {
+        return false;
+    };
+    book.orphan = false;
+    book.pushed_sdr_mtime = 0;
+    book.applied_sdr_mtime = 0;
+    book.rejected_sdr_mtime = 0;
+    book.rejected_too_large = false;
+    state.books.insert(item_id.to_string(), book);
+    true
+}
+
+/// `apply_readoption` for every pair (the dry-run applies it to a copy).
+pub fn apply_readoptions(state: &mut State, pairs: &[(String, String)]) {
+    for (orphan_id, item_id) in pairs {
+        apply_readoption(state, orphan_id, item_id);
+    }
 }
 
 /// The ids the manifest lists, as an item or as a removal.
@@ -917,6 +1085,29 @@ fn save_if_changed(state: &State, saved: &mut Option<State>, path: &Path) -> std
     state.save(path)?;
     *saved = Some(state.clone());
     Ok(())
+}
+
+/// `save_if_changed`, but the firmware fingerprint goes to disk first when
+/// this save is the one that starts tracking a book and no fingerprint
+/// exists yet. "Books in state.json" then always implies "firmware.accepted
+/// exists", even when the pass dies (kill, reboot, power) before its end;
+/// otherwise a healthy first install would read as "fingerprint lost". File
+/// first, state second: a failed write aborts the pass before the book is
+/// tracked (the next pass adopts the file by its hash).
+fn save_tracked(
+    config: &Config,
+    record: &mut Option<String>,
+    state: &State,
+    saved: &mut Option<State>,
+) -> std::io::Result<()> {
+    if saved.as_ref() != Some(state) && !state.books.is_empty() {
+        if let Some(firmware) = record.as_deref() {
+            crate::state::write_firmware_file(&guard::firmware_file(config), firmware)?;
+            logln!("recorded firmware fingerprint {firmware:?}");
+            *record = None;
+        }
+    }
+    save_if_changed(state, saved, &config.state_file)
 }
 
 /// Room for `need` more bytes on the filesystem holding `dir` while still
@@ -1380,7 +1571,10 @@ pub fn download_plan(
     // after the new one is in place — that is a delete, and deleting is
     // REMOVALS' job. With REMOVALS=0 nothing is renamed away; the book
     // waits (reported as `removals_off`) instead of ending up twice.
-    let moves_away = old_path.is_some_and(|old| old != destination && old.exists());
+    // A rename that only changes letter case on a case-insensitive userstore
+    // keeps the file where it is: no second file, nothing to delete.
+    let moves_away =
+        old_path.is_some_and(|old| old != destination && old.exists() && !same_file(old, destination));
     if moves_away && !config.removals {
         return DownloadPlan::Skip(Skip::RemovalsOff);
     }
@@ -1632,6 +1826,11 @@ fn download_item(
         .as_ref()
         .map(|previous| previous.path.clone())
         .filter(|old| old != destination && old.exists())
+        // A case-only rename on a case-insensitive userstore: the old and the
+        // new name are ONE file (same device and inode). It is replaced by the
+        // rename into place below and must never be deleted afterwards — that
+        // would delete the book just placed.
+        .filter(|old| !same_file(old, destination))
         // Only ever delete through a recorded path that is a plain
         // file inside DOCUMENT_DIR.
         .filter(|old| is_contained(&config.document_dir, old));
@@ -1701,7 +1900,16 @@ fn download_item(
 
     // Same-stem renames share the same `.sdr` sidecar, so the reading
     // position carries over untouched and only the old file goes.
-    if let Some(old_path) = &stale_path {
+    if let Some(old_path) = stale_path.as_ref().filter(|old| {
+        let listed = old_name_still_listed(old);
+        if !listed {
+            logln!(
+                "keeping {}: the directory no longer lists that name, so it is the book just placed",
+                old.display()
+            );
+        }
+        listed
+    }) {
         fs::remove_file(old_path).ok();
         if let Some(old_sdr) = &discard_sdr {
             fs::remove_dir_all(old_sdr).ok();
@@ -2226,6 +2434,12 @@ mod tests {
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::{Arc, Mutex};
 
+    thread_local! {
+        /// Makes `same_file` say "different" and `old_name_still_listed` say
+        /// "gone": a userstore that fails to show two spellings as one file.
+        pub(super) static FILESYSTEM_HIDES_ALIASES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[cfg(feature = "hardening")]
     use crate::hardening::testenv::Scratch;
 
@@ -2407,6 +2621,11 @@ mod tests {
 
         fn state(&self) -> State {
             State::load(&self.config.state_file)
+        }
+
+        /// The trusted firmware string in `firmware.accepted`.
+        fn fingerprint(&self) -> Option<String> {
+            crate::state::read_firmware_file(&guard::firmware_file(&self.config)).unwrap()
         }
 
         fn names(&self) -> Vec<String> {
@@ -2946,6 +3165,136 @@ mod tests {
     }
 
     #[test]
+    fn same_file_compares_device_and_inode_not_spelling() {
+        let dir = std::env::temp_dir().join(format!("kindled-samefile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (a, link, other) = (dir.join("Book.azw3"), dir.join("book.azw3"), dir.join("Other.azw3"));
+        fs::write(&a, b"x").unwrap();
+        fs::write(&other, b"x").unwrap();
+        fs::hard_link(&a, &link).unwrap();
+        assert!(same_file(&a, &link));
+        assert!(same_file(&a, &a));
+        // Same bytes and same letters-except-case are not enough.
+        assert!(!same_file(&a, &other));
+        assert!(!same_file(&a, &dir.join("missing")));
+        assert!(!same_file(&dir.join("missing"), &dir.join("missing")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A case-insensitive userstore makes `Old.azw3` and `old.azw3` one file;
+    /// a hard link stands in for it (same device and inode).
+    fn case_twin_fixture(tag: &str, removals: bool) -> (TestServer, Fixture, PathBuf) {
+        let put_status = Arc::new(AtomicU16::new(200));
+        let server = rename_server("old.azw3", put_status);
+        let mut fixture = Fixture::new(tag, &server.url, false);
+        fixture.config.removals = removals;
+        let old = fixture.book("Old.azw3");
+        fixture.track("a", &old);
+        fs::hard_link(&old, fixture.docs().join("old.azw3")).unwrap();
+        (server, fixture, old)
+    }
+
+    #[test]
+    fn a_case_only_rename_never_deletes_the_file_it_just_placed() {
+        let (_server, fixture, old) = case_twin_fixture("case-rename", true);
+        let report = fixture.run();
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.downloaded, 1);
+        // The new bytes sit under the manifest's spelling; the other spelling
+        // (the same file on vfat) was not deleted behind it, nor its sidecar.
+        assert_eq!(fs::read(fixture.docs().join("old.azw3")).unwrap(), b"new-book-bytes");
+        assert!(old.exists(), "the old spelling was deleted: on vfat that is the new book");
+        assert!(sdr::sdr_dir_for(&old).join("position.mbp1").exists());
+        assert_eq!(fixture.state().books["a"].path, fixture.docs().join("old.azw3"));
+        assert_eq!(report.removed, 0);
+    }
+
+    #[test]
+    fn a_case_only_rename_with_a_failing_download_still_pushes_the_reading_state() {
+        const NEW_BYTES: &[u8] = b"new-book-bytes";
+        let manifest = serde_json::json!({
+            "version": 4,
+            "items": [{
+                "id": "a", "title": "T", "format": "azw3", "filename": "old.azw3",
+                "size": NEW_BYTES.len(), "sha256": sha256_hex(NEW_BYTES),
+                "url": "/api/v1/books/a/file",
+            }],
+            "status_url": STATUS_URL,
+        });
+        let server = TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/manifest") => json(manifest.clone()),
+            ("GET", "/api/v1/books/a/file") => (500, b"nope".to_vec()),
+            ("PUT", _) => put_reply(200, request),
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        for removals in [true, false] {
+            let mut fixture = Fixture::new("case-failing-download", &server.url, false);
+            fixture.config.removals = removals;
+            let old = fixture.book("Old.azw3");
+            fixture.track("a", &old);
+            fs::hard_link(&old, fixture.docs().join("old.azw3")).unwrap();
+            let report = fixture.run();
+            assert_eq!(report.pushed_states, 1, "removals={removals}: {report:?}");
+            assert_eq!(report.downloaded, 0);
+            assert_eq!(report.errors.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_name_the_directory_no_longer_lists_is_never_deleted_even_when_the_inodes_disagree() {
+        // A userstore that gives the two spellings of one file different
+        // inode numbers: same_file says "different". The old spelling is gone
+        // from the directory listing, so nothing is deleted behind the book.
+        let (_server, fixture, old) = case_twin_fixture("case-rename-alias", true);
+        tests::FILESYSTEM_HIDES_ALIASES.with(|hide| hide.set(true));
+        let report = fixture.run();
+        tests::FILESYSTEM_HIDES_ALIASES.with(|hide| hide.set(false));
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(fs::read(fixture.docs().join("old.azw3")).unwrap(), b"new-book-bytes");
+        assert!(old.exists(), "deleted the old spelling although the directory no longer lists it");
+        assert!(sdr::sdr_dir_for(&old).join("position.mbp1").exists());
+    }
+
+    #[test]
+    fn a_listed_old_name_is_recognised_and_a_missing_directory_counts_as_gone() {
+        let dir = std::env::temp_dir().join(format!("kindled-listed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Old.azw3"), b"x").unwrap();
+        assert!(old_name_still_listed(&dir.join("Old.azw3")));
+        assert!(!old_name_still_listed(&dir.join("old.azw3")));
+        assert!(!old_name_still_listed(&dir.join("nope").join("Old.azw3")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_case_only_rename_is_a_plain_rename_even_with_removals_off() {
+        // Nothing is deleted, so REMOVALS=0 has nothing to hold back.
+        let (_server, fixture, _old) = case_twin_fixture("case-rename-off", false);
+        let report = fixture.run();
+        assert_eq!((report.downloaded, report.errors.len()), (1, 0));
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(fs::read(fixture.docs().join("old.azw3")).unwrap(), b"new-book-bytes");
+    }
+
+    #[test]
+    fn a_rename_to_a_different_file_still_deletes_the_old_one() {
+        // The twin check must not turn real renames into leftovers.
+        let put_status = Arc::new(AtomicU16::new(200));
+        let server = rename_server("New.azw3", put_status);
+        let fixture = Fixture::new("case-not-twin", &server.url, false);
+        let old = fixture.book("Old.azw3");
+        fixture.track("a", &old);
+        let report = fixture.run();
+        assert_eq!(report.downloaded, 1);
+        assert!(!old.exists());
+    }
+
+    #[test]
     fn a_pass_sweeps_stale_scratch_dirs_but_leaves_fresh_ones() {
         let server = TestServer::start(|request| match request.path.as_str() {
             "/api/v1/manifest" => json(settings_manifest(None)),
@@ -3097,7 +3446,10 @@ mod tests {
         let fixture = Fixture::new("fw-record", &server.url, false);
         let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
         assert_eq!(report.downloaded, 1);
-        assert_eq!(fixture.state().firmware.as_deref(), Some("Kindle 5.19.2"));
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
+        // Not in state.json any more.
+        assert_eq!(fixture.state().firmware, None);
+        assert!(!fs::read_to_string(&fixture.config.state_file).unwrap().contains("Kindle 5.19.2"));
     }
 
     #[test]
@@ -3110,7 +3462,263 @@ mod tests {
         let fixture = Fixture::new("fw-no-record", &server.url, false);
         let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
         assert_eq!(report.errors.len(), 1);
+        assert_eq!(fixture.fingerprint(), None);
+        assert!(!fixture.state().books.contains_key("a"));
+    }
+
+
+    fn run_halting_fw(
+        fixture: &Fixture,
+        firmware: &str,
+        root_dev: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    ) -> SyncReport {
+        let options = PassOptions {
+            lock_paths: fixture.lock_paths.clone(),
+            firmware: Some(firmware.to_string()),
+            check_userstore: root_dev.is_some(),
+            stop_hook: None,
+            root_dev,
+        };
+        run_pass(&fixture.config, &options).unwrap()
+    }
+
+    #[test]
+    fn the_fingerprint_is_on_disk_before_the_first_book_is_tracked() {
+        // The pass is cut off (here: observed from the server while the
+        // second book is requested) long after book 1 was saved and long
+        // before the end-of-pass record. State must never hold a book while
+        // the fingerprint file does not exist.
+        let mut manifest = one_book_manifest();
+        manifest["items"].as_array_mut().unwrap().push(second_item("b", "Other.azw3", OTHER_BYTES));
+        let seen = Arc::new(Mutex::new(None::<(bool, bool)>));
+        let probe = Arc::clone(&seen);
+        let fingerprint = Arc::new(Mutex::new(PathBuf::new()));
+        let fp_path = Arc::clone(&fingerprint);
+        let state_path = Arc::new(Mutex::new(PathBuf::new()));
+        let st_path = Arc::clone(&state_path);
+        let server = TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/manifest") => json(manifest.clone()),
+            ("GET", "/api/v1/books/a/file") => (200, BOOK_BYTES.to_vec()),
+            ("GET", "/api/v1/books/b/file") => {
+                let file = fp_path.lock().unwrap().exists();
+                let tracked = State::load(&st_path.lock().unwrap()).books.contains_key("a");
+                *probe.lock().unwrap() = Some((file, tracked));
+                (200, OTHER_BYTES.to_vec())
+            }
+            ("GET", p) if p.contains("reading_state") => (404, br#"{"error":"none"}"#.to_vec()),
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        let fixture = Fixture::new("fw-before-first-book", &server.url, false);
+        *fingerprint.lock().unwrap() = guard::firmware_file(&fixture.config);
+        *state_path.lock().unwrap() = fixture.config.state_file.clone();
+
+        fixture.run_opts(Some("Kindle 5.19.2"), false);
+
+        assert_eq!(*seen.lock().unwrap(), Some((true, true)), "(file existed, book already tracked)");
+    }
+
+    #[test]
+    fn a_fingerprint_that_cannot_be_written_keeps_the_book_untracked() {
+        let fixture = Fixture::new("fw-unwritable", "http://127.0.0.1:1", false);
+        let mut config = fixture.config.clone();
+        // The base directory does not exist and is never created: the
+        // fingerprint write fails while the state file (elsewhere) is fine.
+        config.base_dir = fixture.root.join("no-such-base");
+        let mut state = State::default();
+        state.books.insert("a".into(), BookState::default());
+        let mut saved = Some(State::default());
+        let mut record = Some("Kindle 5.19.2".to_string());
+        assert!(save_tracked(&config, &mut record, &state, &mut saved).is_err());
+        assert_eq!(record.as_deref(), Some("Kindle 5.19.2"));
+        assert!(!config.state_file.exists());
+        // Writable: file first, then state, once.
+        config.base_dir = fixture.config.base_dir.clone();
+        save_tracked(&config, &mut record, &state, &mut saved).unwrap();
+        assert_eq!(record, None);
+        assert!(config.state_file.exists());
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
+    }
+
+    #[test]
+    fn a_pause_that_halts_a_first_pass_before_any_book_records_no_fingerprint() {
+        let pause = pause_path("fw-halt-pause");
+        let manifest = one_book_manifest();
+        let server = TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/manifest") => {
+                fs::write(&pause, b"").unwrap();
+                json(manifest.clone())
+            }
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        let fixture = Fixture::new("fw-halt-pause", &server.url, false);
+        let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert!(report.halted);
+        assert_eq!(fixture.fingerprint(), None);
+    }
+
+    #[test]
+    fn a_userstore_guard_halt_before_any_book_records_no_fingerprint() {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&gone);
+        let manifest = one_book_manifest();
+        let server = TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/manifest") => {
+                flag.store(true, Ordering::SeqCst);
+                json(manifest.clone())
+            }
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        let fixture = Fixture::new("fw-halt-guard", &server.url, false);
+        fs::write(&fixture.config.config_path, "SERVER_URL=http://h:1\n").unwrap();
+        let tmp_dev = guard::device_of(&fixture.root).unwrap();
+        let seen = Arc::clone(&gone);
+        let root_dev: Arc<dyn Fn() -> u64 + Send + Sync> =
+            Arc::new(move || if seen.load(Ordering::SeqCst) { tmp_dev } else { u64::MAX });
+        let report = run_halting_fw(&fixture, "Kindle 5.19.2", Some(root_dev));
+        assert!(report.halted, "{report:?}");
+        assert_eq!(fixture.fingerprint(), None);
+    }
+
+    #[test]
+    fn a_stop_after_the_first_book_still_records_the_fingerprint() {
+        let pause = pause_path("fw-halt-books");
+        let mut manifest = one_book_manifest();
+        manifest["items"].as_array_mut().unwrap().push(second_item("b", "Other.azw3", OTHER_BYTES));
+        let server = TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/manifest") => json(manifest.clone()),
+            ("GET", "/api/v1/books/a/file") => (200, BOOK_BYTES.to_vec()),
+            ("GET", "/api/v1/books/b/file") => {
+                fs::write(&pause, b"").unwrap();
+                (200, OTHER_BYTES.to_vec())
+            }
+            ("GET", p) if p.contains("reading_state") => (404, br#"{"error":"none"}"#.to_vec()),
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        let fixture = Fixture::new("fw-halt-books", &server.url, false);
+        let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert!(report.halted);
+        assert!(fixture.state().books.contains_key("a"));
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
+    }
+
+    #[test]
+    fn a_legacy_fingerprint_in_state_json_moves_to_its_own_file_once() {
+        let server = serve(one_book_manifest());
+        let fixture = Fixture::new("fw-migrate", &server.url, false);
+        State { firmware: Some("Kindle 5.19.2".into()), ..Default::default() }
+            .save(&fixture.config.state_file)
+            .unwrap();
+
+        let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
         assert_eq!(fixture.state().firmware, None);
+        assert!(!fs::read_to_string(&fixture.config.state_file).unwrap().contains("Kindle 5.19.2"));
+
+        // The migrated value is still enforced: a changed firmware freezes.
+        let frozen = fixture.run_opts(Some("Kindle 5.20.0"), false);
+        assert!(frozen.frozen);
+        // And the file is never overwritten by a later pass.
+        fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
+    }
+
+    #[test]
+    fn an_upgrade_with_a_changed_firmware_migrates_the_old_value_and_stays_frozen() {
+        let server = serve(one_book_manifest());
+        let fixture = Fixture::new("fw-migrate-changed", &server.url, false);
+        State { firmware: Some("Kindle 5.19.2".into()), ..Default::default() }
+            .save(&fixture.config.state_file)
+            .unwrap();
+
+        let report = fixture.run_opts(Some("Kindle 5.20.0"), false);
+
+        assert!(report.frozen, "{report:?}");
+        assert_eq!(report.downloaded, 0);
+        // What was trusted is what is on file, not what the device says now.
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
+    }
+
+    #[test]
+    fn losing_state_json_does_not_re_record_the_firmware() {
+        let server = serve(one_book_manifest());
+        let fixture = Fixture::new("fw-state-lost", &server.url, false);
+        assert_eq!(fixture.run_opts(Some("Kindle 5.19.2"), false).downloaded, 1);
+        fs::remove_file(&fixture.config.state_file).unwrap();
+        fs::remove_file(fixture.config.state_file.with_extension("json.bak")).ok();
+
+        // A firmware update happened while the state was gone: still frozen.
+        let report = fixture.run_opts(Some("Kindle 5.20.0"), false);
+        assert!(report.frozen, "{:?}", report.errors);
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
+    }
+
+    #[test]
+    fn a_missing_fingerprint_file_with_delivered_books_freezes_the_pass_and_says_why() {
+        let server = serve(one_book_manifest());
+        let fixture = Fixture::new("fw-lost", &server.url, false);
+        let path = fixture.book("Book.azw3");
+        fixture.track("a", &path);
+        // Another book is wanted: nothing may be written until accepted.
+        let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert!(report.frozen);
+        assert_eq!(report.downloaded, 0);
+        assert!(report.errors[0].contains("fingerprint lost"), "{:?}", report.errors);
+        assert!(report.errors[0].contains("accept-firmware"));
+        assert_eq!(fixture.fingerprint(), None, "a lost fingerprint is never silently re-recorded");
+        let text = crate::lastsync::render(&fixture.config, &Ok(report), None, "now", "test");
+        assert!(text.contains("error: firmware fingerprint lost"), "{text}");
+        let status = server.last_body("POST", STATUS_URL);
+        assert!(status["sync"]["error_messages"][0].as_str().unwrap().contains("accept-firmware"));
+        assert!(status.get("books").is_none());
+
+        // `accept-firmware` writes the file; the next pass works.
+        crate::state::write_firmware_file(&guard::firmware_file(&fixture.config), "Kindle 5.19.2").unwrap();
+        let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert!(!report.frozen && report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn an_unreadable_firmware_with_a_missing_file_is_not_held_against_the_device() {
+        let server = serve(one_book_manifest());
+        let fixture = Fixture::new("fw-unreadable", &server.url, false);
+        let path = fixture.book("Book.azw3");
+        fixture.track("a", &path);
+        // Nothing to compare (as in 0.3.0): the pass runs, nothing is recorded.
+        let report = fixture.run_opts(None, false);
+        assert!(!report.frozen);
+        assert_eq!(fixture.fingerprint(), None);
+    }
+
+    #[test]
+    fn a_first_pass_with_errors_that_delivered_a_book_still_records_the_firmware() {
+        // Otherwise the next pass would find books but no fingerprint and
+        // freeze itself as "lost".
+        let manifest = serde_json::json!({
+            "version": 4,
+            "generated_at": unix_now(),
+            "items": [
+                {"id": "a", "title": "T", "format": "azw3", "filename": "Book.azw3",
+                 "size": BOOK_BYTES.len(), "sha256": sha256_hex(BOOK_BYTES),
+                 "url": "/api/v1/books/a/file"},
+                {"id": "b", "title": "U", "format": "azw3", "filename": "Other.azw3",
+                 "size": 5, "sha256": sha256_hex(b"12345"),
+                 "url": "/api/v1/books/b/file"}
+            ],
+            "status_url": STATUS_URL
+        });
+        let server = TestServer::start(move |request| match request.path.as_str() {
+            "/api/v1/manifest" => json(manifest.clone()),
+            "/api/v1/books/a/file" => (200, BOOK_BYTES.to_vec()),
+            "/api/v1/books/b/file" => (500, b"nope".to_vec()),
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        let fixture = Fixture::new("fw-partial", &server.url, false);
+        let report = fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert_eq!((report.downloaded, report.errors.len()), (1, 1));
+        assert_eq!(fixture.fingerprint().as_deref(), Some("Kindle 5.19.2"));
+        let again = fixture.run_opts(Some("Kindle 5.19.2"), false);
+        assert!(!again.frozen);
     }
 
     #[test]
@@ -3122,9 +3730,7 @@ mod tests {
         let server = serve(manifest);
         let fixture = Fixture::new("fw-changed", &server.url, false);
         fs::write(fixture.docs().join("Old.azw3"), b"keep me").unwrap();
-        State { firmware: Some("Kindle 5.19.2".into()), ..Default::default() }
-            .save(&fixture.config.state_file)
-            .unwrap();
+        crate::state::write_firmware_file(&guard::firmware_file(&fixture.config), "Kindle 5.19.2").unwrap();
 
         let report = fixture.run_opts(Some("Kindle 5.20.0"), false);
 
@@ -4194,6 +4800,140 @@ mod tests {
         assert_eq!(report.orphans.len(), 1);
     }
 
+    fn manifest_for_b() -> serde_json::Value {
+        let mut manifest = one_book_manifest();
+        manifest["items"][0]["id"] = serde_json::json!("b");
+        manifest["items"][0]["url"] = serde_json::json!("/api/v1/books/b/file");
+        manifest
+    }
+
+    #[test]
+    fn a_tracked_orphan_that_is_the_new_items_book_is_re_adopted_under_the_new_id() {
+        let server = book_server(manifest_for_b());
+        let fixture = Fixture::new("readopt", &server.url, false);
+        let orphan = current_book(&fixture, Some(1_900_000_100), |book| {
+            book.orphan = true;
+            book.pushed_sdr_mtime = 1_900_000_100;
+            book.thumbnail_filename = Some("cover.jpg".into());
+        });
+        let before = fs::metadata(&orphan).unwrap().modified().unwrap();
+
+        let dry = crate::plan::plan_lines(&fixture.config, None).unwrap();
+        assert!(dry.iter().any(|line| line.contains("re-adopt as item b")), "{dry:?}");
+        assert!(dry.iter().all(|line| !line.contains("filename_collision")), "{dry:?}");
+        assert!(fixture.state().books.contains_key("a"), "the dry run must not move anything");
+
+        let report = fixture.run();
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.downloaded, report.adopted, report.removed), (0, 1, 0));
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(server.count("GET", "/api/v1/books/b/file"), 0);
+        // The file and its sidecar were not touched.
+        assert_eq!(fs::read(&orphan).unwrap(), BOOK_BYTES);
+        assert_eq!(fs::metadata(&orphan).unwrap().modified().unwrap(), before);
+        assert_eq!(sidecar_text(&orphan), "local-progress");
+        // The state entry moved; the cover record travelled with it.
+        let state = fixture.state();
+        assert!(!state.books.contains_key("a"));
+        let book = &state.books["b"];
+        assert_eq!(book.path, orphan);
+        assert!(!book.orphan);
+        assert_eq!(book.thumbnail_filename.as_deref(), Some("cover.jpg"));
+        // The server knows nothing of the new id yet: the sidecar goes up to it.
+        assert_eq!(report.pushed_states, 1);
+        assert!(report.orphans.is_empty());
+    }
+
+    #[test]
+    fn only_an_exact_orphan_is_re_adopted_everything_else_stays_a_collision() {
+        let server = book_server(manifest_for_b());
+        let fixture = Fixture::new("readopt-not", &server.url, false);
+
+        // Recorded sha matches, but the file on disk is not those bytes.
+        let orphan = current_book(&fixture, None, |book| book.orphan = true);
+        fs::write(&orphan, b"same-length-xxx").unwrap();
+        let report = fixture.run();
+        assert_eq!(report.skipped, vec![("b".to_string(), Skip::FilenameCollision)]);
+        assert_eq!(fs::read(&orphan).unwrap(), b"same-length-xxx");
+        assert!(fixture.state().books.contains_key("a"));
+
+        // The file is right but the state's sha is another edition.
+        fs::write(&orphan, BOOK_BYTES).unwrap();
+        let mut state = fixture.state();
+        state.books.get_mut("a").unwrap().sha256 = "other".into();
+        state.save(&fixture.config.state_file).unwrap();
+        let report = fixture.run();
+        assert_eq!(report.skipped, vec![("b".to_string(), Skip::FilenameCollision)]);
+
+        // An orphan that is not (yet) flagged is not touched either.
+        let mut state = fixture.state();
+        let book = state.books.get_mut("a").unwrap();
+        book.sha256 = sha256_hex(BOOK_BYTES);
+        book.orphan = false;
+        state.save(&fixture.config.state_file).unwrap();
+        // (The pass itself flags it again after it ran to the end.)
+        let report = fixture.run();
+        assert_eq!(report.skipped, vec![("b".to_string(), Skip::FilenameCollision)]);
+        assert_eq!(report.downloaded + report.adopted, 0);
+        assert!(fixture.state().books.contains_key("a"));
+    }
+
+    fn manifest_of(value: serde_json::Value) -> Manifest {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_orphan_under_another_filename_is_not_re_adopted_for_the_same_bytes() {
+        // Right sha, right bytes, but the item wants a different name.
+        let mut value = manifest_for_b();
+        value["items"][0]["filename"] = serde_json::json!("Elsewhere.azw3");
+        let fixture = Fixture::new("readopt-name", "http://127.0.0.1:1", false);
+        current_book(&fixture, None, |book| book.orphan = true);
+        // The wanted name holds the right bytes too (an untracked copy), so
+        // only the orphan's own path tells the two apart.
+        fs::write(fixture.docs().join("Elsewhere.azw3"), BOOK_BYTES).unwrap();
+        let state = fixture.state();
+        assert!(readoptions(&fixture.config, &manifest_of(value), &state).is_empty());
+        // Control: with the name the orphan holds it is handed over.
+        let found = readoptions(&fixture.config, &manifest_of(manifest_for_b()), &state);
+        assert_eq!(found, vec![("a".to_string(), "b".to_string())]);
+    }
+
+    #[test]
+    fn an_item_that_already_has_its_own_state_entry_is_never_overwritten_by_an_orphan() {
+        let fixture = Fixture::new("readopt-own", "http://127.0.0.1:1", false);
+        current_book(&fixture, None, |book| book.orphan = true);
+        let own = fixture.docs().join("Own.azw3");
+        fs::write(&own, b"x").unwrap();
+        let mut state = fixture.state();
+        state.books.insert("b".into(), BookState { path: own, sha256: "own".into(), ..Default::default() });
+        assert!(readoptions(&fixture.config, &manifest_of(manifest_for_b()), &state).is_empty());
+    }
+
+    #[test]
+    fn an_orphan_is_handed_to_one_item_only() {
+        let manifest = serde_json::json!({
+            "version": 4,
+            "generated_at": unix_now(),
+            "items": [
+                {"id": "b", "title": "B", "format": "azw3", "filename": "Book.azw3",
+                 "size": BOOK_BYTES.len(), "sha256": sha256_hex(BOOK_BYTES), "url": "/api/v1/books/b/file"},
+                {"id": "c", "title": "C", "format": "azw3", "filename": "Book.azw3",
+                 "size": BOOK_BYTES.len(), "sha256": sha256_hex(BOOK_BYTES), "url": "/api/v1/books/c/file"},
+            ],
+            "status_url": STATUS_URL,
+        });
+        let server = book_server(manifest);
+        let fixture = Fixture::new("readopt-once", &server.url, false);
+        current_book(&fixture, None, |book| book.orphan = true);
+        let report = fixture.run();
+        assert_eq!(report.adopted, 1);
+        let state = fixture.state();
+        assert!(state.books.contains_key("b") && !state.books.contains_key("c"));
+        assert_eq!(report.skipped, vec![("c".to_string(), Skip::FilenameCollision)]);
+    }
+
     #[test]
     fn a_removal_sharing_a_sidecar_stem_with_a_delivered_book_touches_nothing() {
         let mut manifest = one_book_manifest();
@@ -4561,6 +5301,8 @@ mod tests {
             fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         }
         let old_path = std::env::var_os("PATH");
+        // The device has delivered books before, so its fingerprint is on record.
+        crate::state::write_firmware_file(&guard::firmware_file(&fixture.config), "Kindle 5.19.2").unwrap();
         age_everything(&fixture.root);
         let before = tree(&fixture.root);
         let spawns = lipc::SPAWNS.with(|n| n.get());

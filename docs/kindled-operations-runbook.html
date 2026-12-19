@@ -131,7 +131,7 @@ the log and <code>.sdr</code> backups also live on <code>/mnt/us</code>.</p>
 
 <h2 id="staged-install"><a id="first-run"></a>Staged install: the first run on the Paperwhite 12</h2>
 <div class="scope"><strong>Status: nothing here has been run on a real
-Paperwhite 12.</strong> kindled 0.3.0 has been tested on a development host
+Paperwhite 12.</strong> kindled 0.3.1 has been tested on a development host
 against a loopback test server only; it has not run on any Kindle. The stages
 below exist to find out, one small step at a time, what this device does.
 <strong>Do not skip a stage and do not go on until its check passes.</strong>
@@ -384,7 +384,7 @@ start kindled                            # or KUAL → Start background sync
 tail -n 20 kindled.log</pre>
 <p>The version the daemon reports to the server (device page) embeds the
 short git SHA of the build when <code>build-kindle.sh</code> produced it, e.g.
-<code>0.3.0+abc1234</code>; check it matches the commit you meant to ship.</p>
+<code>0.3.1+abc1234</code>; check it matches the commit you meant to ship.</p>
 <h3 id="rollback">Rollback</h3>
 <pre>cd /mnt/us/privatecloud
 stop kindled 2>/dev/null                 # or KUAL → Stop background sync
@@ -394,7 +394,13 @@ cp kindled.prev kindled &amp;&amp; chmod +x kindled
 sha256sum kindled                        # equals the kindled.prev line in deploy.log
 start kindled                            # or KUAL → Start background sync</pre>
 <p>If the new version had already rewritten <code>state.json</code> in a way
-the old one cannot read, restore <code>state.json.prev</code> as well. Over USB mass
+the old one cannot read, restore <code>state.json.prev</code> as well.
+<strong>Do not roll back to 0.3.0 while <code>kindled doctor</code> shows a
+firmware BLOCK</strong> (changed or lost fingerprint): 0.3.1 keeps the
+fingerprint in <code>firmware.accepted</code>, which 0.3.0 ignores, so a 0.3.0
+binary finds none in <code>state.json</code> and records the current firmware
+by itself on its next clean pass, resuming writes. Fix the fingerprint first
+(<code>kindled accept-firmware</code> after checking the device). Over USB mass
 storage the same rollback is two renames in a file manager.</p>
 <div class="warn"><strong>Do not roll back below 0.3.0 on the PW12.</strong>
 Before 0.2.5 a binary reconciles <code>/var/local</code> markers,
@@ -449,10 +455,17 @@ Wi-Fi, no SSH. What still works?</p>
   <code>kindled sync</code> reads it every time). Each switch only ever
   reduces what a pass does.</li>
   <li><strong>After a firmware update kindled stops by itself.</strong> The
-  first successful pass records the firmware string in
-  <code>state.json</code>. If a later pass sees a different one, it refuses every
-  book write and only sends a status report, until you have looked at the new
-  firmware and run <code>kindled accept-firmware</code>.</li>
+  first successful real pass records the firmware string in its own file,
+  <code>/mnt/us/privatecloud/firmware.accepted</code> (not in
+  <code>state.json</code>, so losing the state cannot re-record it). If a later
+  pass sees a different one, it refuses every book write and only sends a
+  status report, until you have looked at the new firmware and run
+  <code>kindled accept-firmware</code>. The same happens when that file is
+  missing although <code>state.json</code> shows books already delivered
+  (<code>last-sync.txt</code>: <code>firmware fingerprint lost</code>), which is
+  also what an install older than 0.3.0 looks like after the upgrade: check the
+  firmware, then run <code>kindled accept-firmware</code> once.
+  <code>kindled doctor</code> shows the file and its value.</li>
   <li><strong>Over USB (if the <a href="#preflight-record">pre-flight USB
   check</a> passed): rename or delete
   <code>privatecloud/kindled</code>.</strong> The upstart job's
@@ -596,9 +609,21 @@ after the reboot in step 4.</p>
   A second <code>kindled daemon</code> is refused outright by the daemon
   lock.</li>
   <li id="kb-fast-poll"><strong><code>FAST_POLL=0</code> is the battery / quiet knob.</strong>
-  It disables the awake-only probes (sidecar <code>stat</code>s plus a small
-  <code>GET /api/v1/queue_version</code> every <code>FAST_POLL</code> seconds,
-  default 30), leaving one pass per <code>POLL_INTERVAL</code> (default 300 s).
+  While the device is awake (<code>LIPC=1</code>) the daemon stats the books'
+  sidecars every <code>FAST_POLL</code> seconds (default 30; free, no network)
+  and probes the server with a small <code>GET /api/v1/queue_version</code> on
+  a gap that starts at <code>FAST_POLL</code> after any activity and doubles on
+  every quiet probe up to <code>PROBE_MAX</code> (default 300 s); a local
+  reading-position change is probed and pushed on the very next tick
+  regardless. While those probes answer, the full pass is only a safety net
+  every <code>FULL_PASS_INTERVAL</code> (default 1800 s), but only after a
+  pass that was clean and idle (no errors, no <code>book_in_use</code> /
+  <code>low_space</code> / <code>clock_skew</code> deferral, nothing done) and
+  with no reading position still waiting to be pushed; otherwise (asleep,
+  probe failing, <code>LIPC=0</code>) it stays at <code>POLL_INTERVAL</code>
+  (default 300 s). <code>PROBE_MAX=0</code> and <code>FULL_PASS_INTERVAL=0</code>
+  give back the 0.3.0 pace. <code>FAST_POLL=0</code> disables the awake-only
+  checks altogether, leaving one pass per <code>POLL_INTERVAL</code>.
   The config is read once at daemon start: restart the daemon after editing
   it. If the PW12 drains faster with the daemon running, try this first, then
   a longer <code>POLL_INTERVAL</code>.</li>
@@ -649,7 +674,9 @@ after the reboot in step 4.</p>
   status report's book list, so a book the server forgot for one manifest
   does not get its delivery closed. A new delivery that wants the orphan's
   file name is skipped (<code>filename_collision</code>) until the orphan is
-  deleted.</li>
+  deleted &mdash; unless the orphan is byte-for-byte that delivery's book (same
+  name, size and SHA-256): it is then re-adopted under the new id without a
+  download or a delete (<code>sync --dry-run</code> says <code>re-adopt</code>).</li>
   <li id="kb-usb-export"><strong>USB export with the daemon running is unobserved.</strong>
   When the Kindle exports the userstore to a computer, <code>/mnt/us</code> —
   the binary, config, state, log and documents — is taken away from the
@@ -714,11 +741,13 @@ sha256sum target/armv7-unknown-linux-musleabihf/release/kindled</pre>
 install</a>. Every later update: follow
 <a href="#deploy-rollback">Deploy / upgrade with rollback</a>.</p>
 <p>Config: <code>/mnt/us/privatecloud/config</code> (KEY=VALUE:
-SERVER_URL, API_TOKEN, DOCUMENT_DIR, POLL_INTERVAL, FAST_POLL, AUTO_DOWNLOAD,
+SERVER_URL, API_TOKEN, DOCUMENT_DIR, POLL_INTERVAL, FAST_POLL, PROBE_MAX,
+FULL_PASS_INTERVAL, AUTO_DOWNLOAD,
 SDR_PUSH, CLIPPINGS, SDR_APPLY, REMOVALS, THUMBNAILS, LIPC, MIN_FREE_MB,
 BOOK_IN_USE_SECS, THUMBNAIL_DIR, CLIPPINGS_PATH, HARDENING; every key and its
 default is in <code>kindled/README.md</code>). State: <code>state.json</code>
-next to it, plus <code>last-sync.txt</code> (the last pass in plain text).
+next to it, plus <code>firmware.accepted</code> (the trusted firmware string) and
+<code>last-sync.txt</code> (the last pass in plain text).
 Logs: <code>/mnt/us/privatecloud/kindled.log</code>. The release build is the
 default feature set: do not add <code>--features hardening</code> for the
 Paperwhite 12.</p>

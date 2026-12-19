@@ -59,7 +59,7 @@ pub fn describe(
             guard::pause_file(config).display()
         ));
     }
-    let (mode, record_firmware) = sync::decide_mode(manifest, state, firmware);
+    let (mode, record_firmware) = sync::decide_mode(config, manifest, state, firmware);
     let skew = manifest.clock_skew_secs(device_now);
     out.push(format!(
         "manifest: version {}, {} item(s), {} removal(s), server paused flag: {}",
@@ -92,6 +92,20 @@ pub fn describe(
     }
 
     let clock_trusted = sync::clock_ok(skew);
+    // A tracked orphan that is a new item's book is handed over first.
+    let readopted = sync::readoptions(config, manifest, state);
+    let handed_over;
+    let state = if readopted.is_empty() {
+        state
+    } else {
+        for (orphan_id, item_id) in &readopted {
+            out.push(format!("orphan {orphan_id}: re-adopt as item {item_id} (same name, size and sha256)"));
+        }
+        let mut copy = state.clone();
+        sync::apply_readoptions(&mut copy, &readopted);
+        handed_over = copy;
+        &handed_over
+    };
     let clashes = sync::collisions(config, manifest, state);
 
     // Phase 1: the light work, for books already on the device.

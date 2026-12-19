@@ -18,6 +18,14 @@ pub struct Config {
     /// this often and sync immediately on change. 0 disables the fast
     /// path (plain POLL_INTERVAL sleeps).
     pub fast_poll_secs: u64,
+    /// Ceiling of the adaptive server-probe interval (`PROBE_MAX`, default
+    /// 300). The probe starts at FAST_POLL after any activity and doubles on
+    /// each quiet probe up to this; 0 = probe every FAST_POLL like 0.3.0.
+    pub probe_max_secs: u64,
+    /// Safety-net full pass while probes keep working (`FULL_PASS_INTERVAL`,
+    /// default 1800). Never below POLL_INTERVAL; 0 = a full pass every
+    /// POLL_INTERVAL like 0.3.0.
+    pub full_pass_secs: u64,
     pub auto_download: bool,
     /// The firmware's Library thumbnail cache.
     pub thumbnail_dir: PathBuf,
@@ -68,6 +76,8 @@ pub struct Config {
 
 pub const DEFAULT_MIN_FREE_MB: u64 = 200;
 pub const DEFAULT_BOOK_IN_USE_SECS: u64 = 300;
+pub const DEFAULT_PROBE_MAX_SECS: u64 = 300;
+pub const DEFAULT_FULL_PASS_SECS: u64 = 1800;
 /// Everything the daemon touches must live under this root.
 pub const USERSTORE_ROOT: &str = "/mnt/us";
 
@@ -87,6 +97,8 @@ impl Config {
             state_file: base_dir.join("state.json"),
             poll_interval_secs: 300,
             fast_poll_secs: 30,
+            probe_max_secs: DEFAULT_PROBE_MAX_SECS,
+            full_pass_secs: DEFAULT_FULL_PASS_SECS,
             auto_download: true,
             thumbnail_dir: PathBuf::from(DEFAULT_THUMBNAIL_DIR),
             clippings_path: PathBuf::from(DEFAULT_CLIPPINGS_PATH),
@@ -152,6 +164,12 @@ impl Config {
         if let Some(seconds) = values.get("FAST_POLL").and_then(|s| s.parse().ok()) {
             config.fast_poll_secs = seconds;
         }
+        if let Some(seconds) = values.get("PROBE_MAX").and_then(|s| s.parse().ok()) {
+            config.probe_max_secs = seconds;
+        }
+        if let Some(seconds) = values.get("FULL_PASS_INTERVAL").and_then(|s| s.parse().ok()) {
+            config.full_pass_secs = seconds;
+        }
         config.auto_download = enabled_unless_off(values.get("AUTO_DOWNLOAD"));
         if let Some(dir) = values.get("THUMBNAIL_DIR") {
             config.thumbnail_dir = PathBuf::from(dir);
@@ -210,6 +228,12 @@ fn write_initial_at(path: &Path, server_url: &str, api_token: &str) -> io::Resul
 fn initial_body(server_url: &str, api_token: &str) -> String {
     format!(
         "SERVER_URL={}\nAPI_TOKEN={}\nDOCUMENT_DIR={}\nPOLL_INTERVAL=300\n\
+         # While the device is awake (needs LIPC=1): look for local changes every FAST_POLL\n\
+         # seconds (free), probe the server on an interval that starts at FAST_POLL after any\n\
+         # activity and doubles while quiet up to PROBE_MAX, and run a full pass every\n\
+         # FULL_PASS_INTERVAL as a safety net. FAST_POLL=0 disables all of it; PROBE_MAX=0 probes\n\
+         # every FAST_POLL; FULL_PASS_INTERVAL=0 runs a full pass every POLL_INTERVAL.\n\
+         FAST_POLL={}\nPROBE_MAX={}\nFULL_PASS_INTERVAL={}\n\
          # Free space that must remain after any write (MB).\nMIN_FREE_MB={}\n\
          # A book whose reading state changed this recently (seconds) counts as open:\n\
          # its replacement, restore and removal wait. 0 = never wait.\nBOOK_IN_USE_SECS={}\n\
@@ -224,6 +248,9 @@ fn initial_body(server_url: &str, api_token: &str) -> String {
         server_url.trim_end_matches('/'),
         api_token,
         DEFAULT_DOCUMENT_DIR,
+        30,
+        DEFAULT_PROBE_MAX_SECS,
+        DEFAULT_FULL_PASS_SECS,
         DEFAULT_MIN_FREE_MB,
         DEFAULT_BOOK_IN_USE_SECS
     )
@@ -467,6 +494,33 @@ mod tests {
         assert!(!values.contains_key("HARDENING"));
     }
 
+    #[test]
+    fn the_poll_keys_default_and_parse_and_init_writes_them() {
+        let dir = std::env::temp_dir().join(format!("kindled-test-poll-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config");
+        fs::write(&path, "SERVER_URL=http://h:1\n").unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!((config.fast_poll_secs, config.probe_max_secs, config.full_pass_secs), (30, 300, 1800));
+
+        fs::write(&path, "SERVER_URL=http://h:1\nPROBE_MAX=120\nFULL_PASS_INTERVAL=900\nFAST_POLL=10\n").unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!((config.fast_poll_secs, config.probe_max_secs, config.full_pass_secs), (10, 120, 900));
+        // A typo keeps the default.
+        fs::write(&path, "SERVER_URL=http://h:1\nPROBE_MAX=soon\n").unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().probe_max_secs, 300);
+
+        // `init` spells the three keys out, and the file it writes loads back.
+        let values = parse_key_values(&initial_body("http://h:1", "tok"));
+        assert_eq!(values.get("FAST_POLL").unwrap(), "30");
+        assert_eq!(values.get("PROBE_MAX").unwrap(), "300");
+        assert_eq!(values.get("FULL_PASS_INTERVAL").unwrap(), "1800");
+        fs::write(&path, initial_body("http://h:1", "tok")).unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!((config.fast_poll_secs, config.probe_max_secs, config.full_pass_secs), (30, 300, 1800));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn write_private_creates_file_with_0600() {
@@ -510,7 +564,7 @@ mod tests {
     #[test]
     fn the_permission_fix_up_runs_once_per_process() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("kindled-test-tighten-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("kindled-test-tighten-once-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let file = root.join("config");

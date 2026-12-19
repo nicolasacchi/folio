@@ -103,6 +103,36 @@ fn find_in_path(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     })
 }
 
+/// Read-only probe for the case-only rename guard: if the upper-cased
+/// spelling of an existing file also resolves (a case-insensitive userstore),
+/// both spellings must report one device+inode, which is what `same_file`
+/// relies on. Anything else is a WARN: a case-only rename could then delete the
+/// book it just placed (see the runbook). No such alias: nothing to say.
+fn case_alias_check(path: &Path) -> Option<Check> {
+    use std::os::unix::fs::MetadataExt;
+    let name = path.file_name()?.to_str()?;
+    let upper = name.to_uppercase();
+    if upper == name {
+        return None;
+    }
+    let alias = path.with_file_name(upper);
+    let (a, b) = (std::fs::metadata(path).ok()?, std::fs::metadata(&alias).ok()?);
+    Some(if a.dev() == b.dev() && a.ino() == b.ino() {
+        Check::new("case-rename", Level::Ok, "case-insensitive userstore; both spellings report one inode")
+    } else {
+        Check::new(
+            "case-rename",
+            Level::Warn,
+            format!(
+                "{} resolves to a different inode than {}: case-only renames are not \
+                 detected on this filesystem (kindled falls back to the directory listing)",
+                alias.display(),
+                path.display()
+            ),
+        )
+    })
+}
+
 fn dir_check(label: &'static str, path: &Path, needed: bool) -> Check {
     let shown = path.display();
     if path.is_dir() {
@@ -131,6 +161,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
     } else {
         Check::new("config", Level::Block, format!("{} NOT readable", config.config_path.display()))
     });
+    out.extend(case_alias_check(&config.config_path));
     out.push(dir_check("base-dir", &config.base_dir, true));
     out.push(dir_check("document-dir", &config.document_dir, true));
     out.push(dir_check("thumbnail-dir", &config.thumbnail_dir, config.thumbnails));
@@ -203,29 +234,75 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
         None => Check::new("free-space", Level::Block, "statvfs failed: downloads are refused (fail-closed)"),
     });
 
-    // Firmware + fingerprint.
-    let recorded = State::read_quiet(&config.state_file).and_then(|state| state.firmware);
-    out.push(match (&env.firmware, &recorded) {
-        (None, None) => Check::new("firmware", Level::Warn, "unreadable and nothing recorded"),
-        (None, Some(was)) => Check::new(
+    // Firmware + fingerprint (`firmware.accepted`).
+    let state = State::read_quiet(&config.state_file).unwrap_or_default();
+    let fingerprint = guard::fingerprint(config, &state, env.firmware.as_deref());
+    let file = guard::firmware_file(config);
+    out.push(match (&env.firmware, &fingerprint) {
+        (_, guard::Fingerprint::Lost(message)) => Check::new("firmware", Level::Block, message.clone()),
+        (None, guard::Fingerprint::Unset) => Check::new("firmware", Level::Warn, "unreadable and nothing recorded"),
+        (None, guard::Fingerprint::Known { value, .. }) => Check::new(
             "firmware",
             Level::Block,
-            format!("unreadable; recorded {was:?} - writes are refused"),
+            format!("unreadable; recorded {value:?} - writes are refused"),
         ),
-        (Some(now), None) => Check::new(
+        (Some(now), guard::Fingerprint::Unset) => Check::new(
             "firmware",
             Level::Ok,
-            format!("{now:?} (will be recorded after the first successful pass)"),
+            format!("{now:?} (will be recorded in {} after the first successful pass)", file.display()),
         ),
-        (Some(now), Some(was)) if now == was => {
-            Check::new("firmware", Level::Ok, format!("{now:?} matches the recorded fingerprint"))
-        }
-        (Some(now), Some(was)) => Check::new(
+        (Some(now), guard::Fingerprint::Known { value, legacy }) if now == value => Check::new(
+            "firmware",
+            Level::Ok,
+            format!(
+                "{now:?} matches the recorded fingerprint ({})",
+                if *legacy {
+                    "still in state.json; moves to firmware.accepted on the next pass".to_string()
+                } else {
+                    file.display().to_string()
+                }
+            ),
+        ),
+        (Some(now), guard::Fingerprint::Known { value, .. }) => Check::new(
             "firmware",
             Level::Block,
-            format!("{now:?} differs from recorded {was:?}; run `kindled accept-firmware` after checking"),
+            format!("{now:?} differs from recorded {value:?}; run `kindled accept-firmware` after checking"),
         ),
     });
+    out.push(match &fingerprint {
+        guard::Fingerprint::Known { value, legacy: false } => {
+            Check::new("fingerprint", Level::Ok, format!("{} holds {value:?}", file.display()))
+        }
+        guard::Fingerprint::Known { value, legacy: true } => Check::new(
+            "fingerprint",
+            Level::Ok,
+            format!("{value:?} is only in state.json (legacy); {} is written on the next pass", file.display()),
+        ),
+        guard::Fingerprint::Unset => {
+            Check::new("fingerprint", Level::Ok, format!("{} absent (nothing delivered yet)", file.display()))
+        }
+        guard::Fingerprint::Lost(_) => {
+            Check::new("fingerprint", Level::Block, format!("{} missing or unusable", file.display()))
+        }
+    });
+
+    // Polling.
+    out.push(Check::new(
+        "poll",
+        Level::Ok,
+        if config.fast_poll_secs == 0 {
+            format!("POLL_INTERVAL={}s; FAST_POLL=0: no fast poll", config.poll_interval_secs)
+        } else {
+            format!(
+                "POLL_INTERVAL={}s FAST_POLL={}s PROBE_MAX={}s FULL_PASS_INTERVAL={}s{}",
+                config.poll_interval_secs,
+                config.fast_poll_secs,
+                config.probe_max_secs,
+                config.full_pass_secs,
+                if config.lipc { "" } else { " (inactive: needs LIPC=1, plain POLL_INTERVAL passes)" }
+            )
+        },
+    ));
     out.push(Check::new(
         "architecture",
         if env.machine.is_empty() || !env.machine.starts_with(std::env::consts::ARCH) {
@@ -488,6 +565,44 @@ mod tests {
     }
 
     #[test]
+    fn the_fingerprint_file_is_shown_and_a_lost_one_blocks() {
+        let (root, config) = fixture("fp-file");
+        // Nothing yet, nothing delivered: fine, and it says where it will go.
+        let found = checks(&config, &env(&root, true), None);
+        assert_eq!(level(&found, "firmware", "firmware.accepted"), Level::Ok);
+        assert_eq!(level(&found, "fingerprint", "absent"), Level::Ok);
+
+        crate::state::write_firmware_file(&guard::firmware_file(&config), "Kindle 5.19.2").unwrap();
+        let found = checks(&config, &env(&root, true), None);
+        assert_eq!(level(&found, "firmware", "matches"), Level::Ok);
+        assert_eq!(level(&found, "fingerprint", "Kindle 5.19.2"), Level::Ok);
+        crate::state::write_firmware_file(&guard::firmware_file(&config), "Kindle 5.18.0").unwrap();
+        assert_eq!(level(&checks(&config, &env(&root, true), None), "firmware", "differs"), Level::Block);
+
+        // Books delivered, file gone: BLOCK with the way out.
+        fs::remove_file(guard::firmware_file(&config)).unwrap();
+        let mut state = State::default();
+        state.books.insert("a".into(), Default::default());
+        state.save(&config.state_file).unwrap();
+        let found = checks(&config, &env(&root, true), None);
+        assert_eq!(level(&found, "firmware", "accept-firmware"), Level::Block);
+        assert_eq!(level(&found, "fingerprint", "missing"), Level::Block);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_poll_settings_are_listed() {
+        let (root, mut config) = fixture("poll");
+        let found = checks(&config, &env(&root, true), None);
+        assert_eq!(level(&found, "poll", "PROBE_MAX=300s FULL_PASS_INTERVAL=1800s (inactive"), Level::Ok);
+        config.lipc = true;
+        assert_eq!(level(&checks(&config, &env(&root, true), None), "poll", "FAST_POLL=30s PROBE_MAX=300s"), Level::Ok);
+        config.fast_poll_secs = 0;
+        assert_eq!(level(&checks(&config, &env(&root, true), None), "poll", "no fast poll"), Level::Ok);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn lipc_binaries_are_found_but_never_run() {
         let (root, mut config) = fixture("lipc");
         let bin = root.join("bin");
@@ -540,5 +655,20 @@ mod tests {
         let none: Manifest = serde_json::from_str(r#"{"items": []}"#).unwrap();
         assert_eq!(level(&online_checks(&Ok(none)), "manifest-version", "<missing>"), Level::Block);
         assert_eq!(level(&online_checks(&Err("down".into())), "manifest", "down"), Level::Block);
+    }
+
+    #[test]
+    fn a_case_alias_with_another_inode_warns_and_one_with_the_same_inode_is_ok() {
+        let (root, config) = fixture("case-alias");
+        // Case-sensitive filesystem: no alias, nothing to report.
+        assert!(case_alias_check(&config.config_path).is_none());
+        // A different file under the upper-cased name stands in for a
+        // filesystem that hands out per-spelling inodes.
+        fs::write(root.join("base/CONFIG"), "x").unwrap();
+        let check = case_alias_check(&config.config_path).unwrap();
+        assert_eq!(check.level, Level::Warn, "{check:?}");
+        fs::remove_file(root.join("base/CONFIG")).unwrap();
+        fs::hard_link(&config.config_path, root.join("base/CONFIG")).unwrap();
+        assert_eq!(case_alias_check(&config.config_path).unwrap().level, Level::Ok);
     }
 }

@@ -17,10 +17,11 @@ pub struct State {
     /// Unix mtime of the My Clippings.txt we last uploaded.
     #[serde(default)]
     pub clippings_pushed_mtime: u64,
-    /// Firmware string recorded on the first successful real pass. A later
-    /// pass that sees a different one refuses every write until
-    /// `kindled accept-firmware` re-records it.
-    #[serde(default)]
+    /// LEGACY (kindled <= 0.3.0 kept the firmware fingerprint here). It is
+    /// only read, once, to migrate it into `firmware.accepted` (see
+    /// `read_firmware_file`); nothing writes it any more and it disappears
+    /// from the next save after the migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<String>,
 }
 
@@ -159,6 +160,48 @@ pub fn create_nofollow(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// The firmware fingerprint lives in its own file next to the config, so
+/// losing or rewriting `state.json` cannot silently re-record it.
+pub const FIRMWARE_FILE: &str = "firmware.accepted";
+
+/// `Ok(None)`: no such file. `Err`: it exists but cannot be trusted (a
+/// symlink, unreadable, empty, not UTF-8) — callers fail closed.
+pub fn read_firmware_file(path: &Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{} is unreadable ({error})", path.display())),
+    };
+    let mut text = String::new();
+    // A fingerprint is one short line; never slurp an arbitrary file.
+    (&mut file)
+        .take(4096)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("{} is unreadable ({error})", path.display()))?;
+    // Only the line terminator goes: the value must round-trip exactly (a
+    // firmware string ending in a space is compared as written). A line of
+    // nothing but whitespace is still "empty".
+    match text.lines().next().filter(|line| !line.trim().is_empty()) {
+        Some(line) => Ok(Some(line.to_string())),
+        None => Err(format!("{} is empty", path.display())),
+    }
+}
+
+/// Writes the fingerprint atomically (temp file in the same directory,
+/// `O_NOFOLLOW`, fsync, rename). Never creates a directory: a missing base
+/// directory is an error, not a reason to build one.
+pub fn write_firmware_file(path: &Path, firmware: &str) -> io::Result<()> {
+    let tmp = path.with_extension("accepted.tmp");
+    let mut file = create_nofollow(&tmp)?;
+    file.write_all(firmware.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
 fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
@@ -290,6 +333,54 @@ mod tests {
     }
 
     #[test]
+    fn the_fingerprint_file_roundtrips_and_never_creates_a_directory() {
+        let dir = temp_dir("fp-file");
+        let path = dir.join(FIRMWARE_FILE);
+        assert_eq!(read_firmware_file(&path), Ok(None));
+        write_firmware_file(&path, "Kindle 5.19.2").unwrap();
+        assert_eq!(read_firmware_file(&path), Ok(Some("Kindle 5.19.2".into())));
+        assert!(!dir.join("firmware.accepted.tmp").exists());
+        write_firmware_file(&path, "Kindle 5.20.0").unwrap();
+        assert_eq!(read_firmware_file(&path), Ok(Some("Kindle 5.20.0".into())));
+
+        // No parent: an error, and nothing is built.
+        let missing = dir.join("not-mounted").join(FIRMWARE_FILE);
+        assert!(write_firmware_file(&missing, "x").is_err());
+        assert!(!dir.join("not-mounted").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_or_empty_fingerprint_file_is_an_error_not_an_absence() {
+        let dir = temp_dir("fp-symlink");
+        let target = dir.join("elsewhere");
+        fs::write(&target, "Kindle 9.9\n").unwrap();
+        let path = dir.join(FIRMWARE_FILE);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(read_firmware_file(&path).is_err());
+        // Writing replaces the link itself and never writes through it.
+        write_firmware_file(&path, "Kindle 5.19.2").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "Kindle 9.9\n");
+        assert_eq!(read_firmware_file(&path), Ok(Some("Kindle 5.19.2".into())));
+
+        fs::write(&path, "\n  \n").unwrap();
+        assert!(read_firmware_file(&path).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_legacy_firmware_field_is_read_but_no_longer_written() {
+        let dir = temp_dir("fp-legacy");
+        let path = dir.join("state.json");
+        fs::write(&path, br#"{"books":{}, "firmware": "Kindle 5.19.2"}"#).unwrap();
+        let state = State::load(&path);
+        assert_eq!(state.firmware.as_deref(), Some("Kindle 5.19.2"));
+        State { firmware: None, ..state }.save(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("firmware"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn firmware_fingerprint_roundtrips_and_old_files_lack_it() {
         let dir = temp_dir("fingerprint");
         let path = dir.join("state.json");
@@ -299,6 +390,19 @@ mod tests {
         let state = State { firmware: Some("Kindle 5.19.2".into()), ..Default::default() };
         state.save(&path).unwrap();
         assert_eq!(State::load(&path).firmware.as_deref(), Some("Kindle 5.19.2"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_fingerprint_with_a_trailing_space_round_trips_exactly() {
+        let dir = std::env::temp_dir().join(format!("kindled-fwspace-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("firmware.accepted");
+        write_firmware_file(&path, "Kindle 5.19.2 ").unwrap();
+        assert_eq!(read_firmware_file(&path).unwrap().as_deref(), Some("Kindle 5.19.2 "));
+        // A whitespace-only first line is still an empty file.
+        fs::write(&path, b"  \n").unwrap();
+        assert!(read_firmware_file(&path).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
