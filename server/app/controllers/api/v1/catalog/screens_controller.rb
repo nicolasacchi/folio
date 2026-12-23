@@ -1,5 +1,6 @@
-# GET /api/v1/catalog/screen?k=&p=&q=&u= — any screen of the catalog, for the
-# reader `u` names when it names one.
+# GET /api/v1/catalog/screen?k=&p=&q=&u=&rows= — any screen of the catalog, for
+# the reader `u` names when it names one. `rows=9` asks for the longer pages of
+# a Kindle that shows Folio in full screen (see KindleCatalog::PageSize).
 class Api::V1::Catalog::ScreensController < Api::V1::Catalog::BaseController
   rescue_from KindleCatalog::NotFound do
     render_error "not_found", :not_found
@@ -11,7 +12,8 @@ class Api::V1::Catalog::ScreensController < Api::V1::Catalog::BaseController
 
   def show
     screen = KindleCatalog::Screen.call(device: current_device, key: string_param(:k), page: string_param(:p),
-                                        query: string_param(:q), reader: current_reader)
+                                        query: string_param(:q), reader: current_reader,
+                                        size: KindleCatalog::PageSize.for(string_param(:rows)))
     render json: screen
   end
 

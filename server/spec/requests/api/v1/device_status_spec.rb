@@ -110,6 +110,11 @@ RSpec.describe "API v1 device status", type: :request do
       expect(device.reload.daemon_features).to eq("catalog" => true, "removals" => false)
     end
 
+    it "records whether Folio fills the screen of the Kindle" do
+      post_status(features: { fullscreen: true, home: true })
+      expect(device.reload.daemon_features).to eq("fullscreen" => true, "home" => true)
+    end
+
     it "records the reader positions feature, on or off" do
       post_status(features: { positions: true, home: true })
       expect(device.reload.daemon_features).to eq("positions" => true, "home" => true)

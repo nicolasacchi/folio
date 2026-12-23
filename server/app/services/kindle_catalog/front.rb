@@ -1,12 +1,13 @@
 module KindleCatalog
-  # The front page: two sections (five book rows in all) and the browse links.
+  # The front page: two sections (PageSize#front_rows book rows in all) and the
+  # browse links.
   #
   # For nobody: "Next in your series" (at most two rows) and "New in Folio".
   # For a reader: "For <Name>" (at most three rows: the next books of that
   # reader's series, then picks like what they read, see Picks) and "New in
-  # Folio". A section with no rows is left out.
+  # Folio". A section with no rows is left out. The first section's limits are
+  # the same in every size: a longer page has more of "New in Folio".
   module Front
-    ROWS = 5
     NEXT_ROWS = 2
     PERSONAL_ROWS = 3
     # Series looked at, most recently delivered first.
@@ -15,10 +16,11 @@ module KindleCatalog
 
     module_function
 
-    def call(device, reader = nil)
+    def call(device, reader, size)
       first = reader ? personal(device, reader) : household(device)
       shown = first ? first[:rows].map { |row| row[:id] } : []
-      fresh = Book.where.not(public_id: shown).order(created_at: :desc, id: :desc).limit(ROWS - shown.size).to_a
+      fresh = Book.where.not(public_id: shown).order(created_at: :desc, id: :desc)
+        .limit(size.front_rows - shown.size).to_a
       sections = [
         first,
         section("New in Folio", { k: "new", label: "All new" }, Rows.books(fresh, device, context: :front_new))
