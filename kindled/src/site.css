@@ -3,5 +3,4 @@ body.site{display:block;min-height:0;max-width:none;padding:0;overflow:hidden}
 .fb,.fn{display:block;height:50px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .fb{flex:0 0 84px;padding-left:20px;font:bold 14px/50px sans-serif}
 .fn{flex:0 1 auto;min-width:60px;max-width:156px;padding:0 8px;font:14px/50px sans-serif}
-.site .tip{position:absolute;left:20px;right:20px;bottom:24px;text-align:center}
 .site iframe{position:absolute;top:50px;left:0;width:100%;height:calc(100% - 50px);border:0}

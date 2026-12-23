@@ -794,11 +794,20 @@ pub fn sites_online(config: &Config, ask: &dyn Fn(&str) -> Option<SiteAnswer>) -
                 format!(" (the site answered {})", answer.status)
             };
             let port = config.home_port;
+            let redirects = (300..400).contains(&answer.status);
             let (level, text) = match framing(
                 answer.x_frame_options.as_deref(),
                 answer.content_security_policy.as_deref(),
                 port,
             ) {
+                // The page behind it decides for itself, and may be on
+                // another host, which the frame would refuse.
+                Framing::Allowed if redirects => (
+                    Level::Warn,
+                    "the site sends the browser on to another address, which was not asked; \
+                     put the address it ends on into the link"
+                        .to_string(),
+                ),
                 Framing::Allowed => (
                     if answer.status >= 400 {
                         Level::Warn
@@ -1528,6 +1537,14 @@ mod tests {
         });
         assert_eq!(level(&found, label, "X-Frame-Options"), Level::Warn);
         assert_eq!(level(&found, label, "(the site answered 303)"), Level::Warn);
+        // A redirect says nothing about the page it leads to.
+        let found = row(|| {
+            Some(SiteAnswer {
+                status: 302,
+                ..Default::default()
+            })
+        });
+        assert_eq!(level(&found, label, "which was not asked"), Level::Warn);
         // Allowed, but there is no page at that address.
         let found = row(|| {
             Some(SiteAnswer {

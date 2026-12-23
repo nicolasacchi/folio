@@ -83,9 +83,9 @@ pub const POSITIONS_CSS: &str = include_str!("positions.css");
 /// every other sheet of Folio's pages, and only to such a page.
 pub const FULL_CSS: &str = include_str!("full.css");
 /// The rules of the page around a site: the body that never scrolls, the way
-/// back (`fb`) and the site's name (`fn`) in the header, the frame, and the
-/// line behind it. Only [`site_page`] has them, after [`FULL_CSS`], which
-/// draws the rest of the header.
+/// back (`fb`) and the site's name (`fn`) in the header, and the frame. Only
+/// [`site_page`] has them, after [`FULL_CSS`], which draws the rest of the
+/// header.
 const SITE_CSS: &str = include_str!("site.css");
 
 /// Covers per Library page (5 x 3).
@@ -1095,9 +1095,6 @@ fn header_html(token: &str, left: &str, hidden: &str, does: &str) -> String {
 /// site from its start again. The handle switches the browser's bars, which
 /// changes nothing in the page.
 ///
-/// A frame that has nothing to show is transparent, and the line behind it
-/// says what to do; a site covers the line with its own background.
-///
 /// The sandbox lets the site post its forms and keep its cookies. It runs no
 /// script, cannot replace this page, and is not told where it is shown.
 pub fn site_page(token: &str, link: &HomeLink) -> String {
@@ -1119,7 +1116,6 @@ pub fn site_page(token: &str, link: &HomeLink) -> String {
          <meta name='viewport' content='width=device-width, initial-scale=1'>\n\
          <title>Folio</title>\n<style>{CSS}{FULL_CSS}{SITE_CSS}</style>\n</head>\n\
          <body class='site'>\n{header}\
-         <p class='tip'>Nothing here? Check the Wi-Fi, then tap the name above.</p>\n\
          <iframe src='{}' sandbox='allow-forms allow-same-origin' referrerpolicy='no-referrer' title='{label}'></iframe>\n\
          </body>\n</html>\n",
         escape_html(&link.url)
@@ -6196,12 +6192,6 @@ mod tests {
         // The site's address is in the frame and nowhere else.
         assert_eq!(page.matches("kb.example").count(), 1);
         assert!(!page.contains("http-equiv") && !page.contains("<script"));
-        // The line for a frame that stays blank comes first, so the frame
-        // lies over it.
-        let line = page
-            .find("Nothing here? Check the Wi-Fi, then tap the name above.")
-            .unwrap();
-        assert!(line < page.find("<iframe").unwrap());
         // The header and the frame are the window, however tall it is.
         assert!(SITE_CSS.contains(&format!(
             "top:{0}px;left:0;width:100%;height:calc(100% - {0}px);border:0",
@@ -6442,7 +6432,7 @@ mod tests {
         for count in [0, 1, 2, 4, 5, 9] {
             put(format!("full-home-{count}-books"), model(unread(count)));
         }
-        // The site is nowhere: the header, and the line behind the frame.
+        // The site is nowhere: the header, and the frame below it.
         for (name, label) in [
             ("site", "Knowledge base"),
             ("site-long-name", "Wide words wander widely"),

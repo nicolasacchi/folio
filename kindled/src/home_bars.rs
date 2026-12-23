@@ -766,7 +766,8 @@ impl BarKeeper {
     /// The mark on the page around a site: the browser's bars come back, or go
     /// away again. The page stays as it is, so the site keeps its place; the
     /// window under it changes. `may`: this page may have them away right now.
-    /// When it may not, the mark only ever gives them back.
+    /// When it may not, or another app has come to the front since the tap, the
+    /// mark only ever gives them back.
     pub fn toggle(&self, config: &Config, target: Target, may: bool) {
         self.toggle_on(config, target, may && screen::enabled(config));
         self.wake();
@@ -776,7 +777,8 @@ impl BarKeeper {
         let mut state = self.state();
         let now = world.now();
         let away = state.wanted != Bars::Stock;
-        if away || !may || !state.listening || state.stopped || state.resting(now) {
+        let shown = state.listening && !state.covered && !state.stopped;
+        if away || !may || !shown || state.resting(now) {
             state.give_back(world);
             return;
         }
@@ -1883,6 +1885,21 @@ mod tests {
             (60_000, AWAY),
             (60_001, Says(FRONT_LIBRARY)),
             (60_002, BACK),
+        ]);
+    }
+
+    #[test]
+    fn a_tap_on_the_mark_that_arrives_behind_another_app_leaves_the_bars() {
+        play(&[
+            (0, SitePage(Frame::Full)),
+            (10_000, Mark(true)),
+            (10_001, BACK),
+            (20_000, Says(FRONT_SETTINGS)),
+            (20_500, Mark(true)),
+            (20_501, BACK),
+            (40_000, Says(FRONT_BROWSER)),
+            (41_000, Mark(true)),
+            (41_001, AWAY),
         ]);
     }
 

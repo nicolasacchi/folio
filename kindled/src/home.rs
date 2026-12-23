@@ -2214,8 +2214,8 @@ pub fn install_launcher(config: &Config, link: Option<usize>) -> Result<Vec<Stri
         Path::new(USERSTORE_ROOT),
         site,
     )?;
-    Ok(vec![
-        format!("wrote {}", installed.target.display()),
+    let mut said = vec![format!("wrote {}", installed.target.display())];
+    said.push(
         match site {
             None => "it needs HOME=1 and LIPC=1, and starts the daemon when none is running",
             Some(_) => {
@@ -2224,7 +2224,15 @@ pub fn install_launcher(config: &Config, link: Option<usize>) -> Result<Vec<Stri
             }
         }
         .to_string(),
-    ])
+    );
+    if site.is_some() {
+        said.push(
+            "a daemon that is running knows the link only after a restart, when the config has \
+             changed since it started"
+                .to_string(),
+        );
+    }
+    Ok(said)
 }
 
 /// `kindled home remove-launcher [n]`. The config is not asked: an icon can be

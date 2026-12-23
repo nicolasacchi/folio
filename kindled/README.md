@@ -561,8 +561,7 @@ site cannot run scripts there, so one that needs them does not work this way.
 
 **When the site does not come.** A site that is down, or that does not let itself
 be shown in a frame, leaves the browser's own error or an empty page below the
-header; the empty page says *Nothing here? Check the Wi-Fi, then tap the name
-above.* A link inside the site that leads to another site ends in such an error
+header. A link inside the site that leads to another site ends in such an error
 too, because only the site of the link may fill the frame; one that wants a new
 window does nothing. A tap on the label starts again.
 
@@ -581,8 +580,9 @@ in a frame the browser drops the others. For kb both are one setting:
 frame_ancestors = ["http://kindle:8765"]
 ```
 
-`kindled doctor --online` asks the site once and warns when it does not answer or
-forbids the frame.
+`kindled doctor --online` asks the site once and warns when it does not answer,
+forbids the frame or only redirects. When a site sends the same header twice, it
+sees the last one.
 
 **When it is an ordinary link.** With `FULLSCREEN=0`, while kindled is
 [paused](#pausing), without the guard or when the X server does not answer, the
@@ -594,8 +594,8 @@ the browser's bars; the handle takes them away.
 `/mnt/us/documents/Folio-link-1.sh`. The Kindle's library lists it under the
 link's label; a tap opens the site in full screen and starts the daemon when none
 is running. While kindled is paused it opens nothing, like the Folio icon. The file
-holds the number and the label, not the address. After a change of the label
-install it again. `kindled home remove-launcher 1` deletes it.
+holds the number and the label, not the address. After a change of the link
+restart the daemon, and after a change of the label install the icon again. `kindled home remove-launcher 1` deletes it.
 
 **Switching it off**: empty `FULLSCREEN_LINKS` and restart the daemon; the link
 opens with the browser's bars again. Remove the icon as well: it is refused from
