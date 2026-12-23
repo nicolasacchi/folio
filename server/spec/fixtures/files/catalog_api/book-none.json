@@ -1,0 +1,43 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:1d0761c5ac75212a2f5e",
+  "title": "The Cartographer's Winter",
+  "meta": "The Tidewater Quartet #3 · 2022",
+  "up": null,
+  "id": "1d0761c5ac75212a2f5e",
+  "by": "Ilse Varga",
+  "size_bytes": 1522073,
+  "blurb": "Ice closes the estuary for the first time in a century and the survey office is left with one season, one sledge and a map that must be finished before the thaw redraws it. The third book of the Tidewater Quartet.",
+  "cover": {
+    "sha256": "22c85d949b1bd5f91ba8f3810356433df42e0a138771139f5ef112241bf4633f",
+    "size": 10392
+  },
+  "delivery": {
+    "state": "none",
+    "reason": null,
+    "since": null,
+    "needs_conversion": false,
+    "can_send": true,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "ser:60608679b0675fc2",
+      "label": "More in this series (4)"
+    },
+    {
+      "k": "author:1f4e02f7b6354335",
+      "label": "More by this author"
+    }
+  ]
+}

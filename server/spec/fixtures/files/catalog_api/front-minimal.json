@@ -1,0 +1,83 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "front",
+  "key": "front",
+  "title": "Catalog",
+  "meta": "18 books",
+  "up": null,
+  "fulltext": false,
+  "sections": [
+    {
+      "title": "New in Folio",
+      "more": {
+        "k": "new",
+        "label": "All new"
+      },
+      "rows": [
+        {
+          "t": "book",
+          "id": "73512c3156f68f9dddb1",
+          "title": "Saltwater Catechism",
+          "sub": "Bram Okafor-Lind",
+          "state": "none",
+          "snippet": null
+        },
+        {
+          "t": "book",
+          "id": "f1ca523718476ad790bc",
+          "title": "Nine Rooms of Quiet",
+          "sub": "Dario Venturi",
+          "state": "none",
+          "snippet": null
+        },
+        {
+          "t": "book",
+          "id": "ab897eae9047ba910641",
+          "title": "Thirteen Tides",
+          "sub": "Ilse Varga",
+          "state": "none",
+          "snippet": null
+        },
+        {
+          "t": "book",
+          "id": "609b85855d5cc9e33d4d",
+          "title": "Beneath the Lichen Gate",
+          "sub": "Rowan Achterberg",
+          "state": "none",
+          "snippet": null
+        },
+        {
+          "t": "book",
+          "id": "bcffe94379b7fcece5e7",
+          "title": "Ember Tithe",
+          "sub": "Marguerite Oyelaran",
+          "state": "none",
+          "snippet": null
+        }
+      ]
+    }
+  ],
+  "nav": [
+    {
+      "k": "authors",
+      "label": "Authors"
+    },
+    {
+      "k": "series",
+      "label": "Series"
+    },
+    {
+      "k": "shelves",
+      "label": "Shelves"
+    },
+    {
+      "k": "all",
+      "label": "All books"
+    },
+    {
+      "k": "device",
+      "label": "This Kindle"
+    }
+  ]
+}

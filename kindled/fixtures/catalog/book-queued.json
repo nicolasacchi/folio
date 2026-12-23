@@ -1,0 +1,43 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:bcffe94379b7fcece5e7",
+  "title": "Ember Tithe",
+  "meta": "Ashfall Chronicles #2 · 2023",
+  "up": null,
+  "id": "bcffe94379b7fcece5e7",
+  "by": "Marguerite Oyelaran",
+  "size_bytes": 2377500,
+  "blurb": "Every tenth harvest belongs to the fire. This year the fire has sent a clerk to count it. The second book of the Ashfall Chronicles.",
+  "cover": {
+    "sha256": "b1a057df2af47b37eaf6d1fdf6ce683bac3f345a13a9150f6811820c52880acb",
+    "size": 18069
+  },
+  "delivery": {
+    "state": "ready",
+    "reason": null,
+    "since": 1797811060,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "ser:6145146993f1df23",
+      "label": "More in this series (2)"
+    },
+    {
+      "k": "author:0eee8d3054610f4d",
+      "label": "More by this author"
+    }
+  ]
+}

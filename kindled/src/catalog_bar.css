@@ -1,0 +1,13 @@
+.ca{flex:0 0 auto;position:relative;padding:0 10px;border-left:1px solid #000}
+.ca.on{font-weight:bold}
+.ca.on:before{content:'';position:absolute;left:0;right:0;top:-2px;height:6px;background:#000}
+.ca+.mo{border-left:1px solid #000}
+.dv{flex:1 1 0;min-width:0}
+.dv .bs{display:flex;justify-content:space-between;height:58px;padding:0 16px}
+.dv:first-child .bs{padding-left:20px}
+.tab+.dv{border-left:1px solid #000}
+.cta.alt{background:#fff;color:#000;border:2px solid #000;line-height:52px}
+.empty .cta.alt{margin-top:14px}
+.sy .bs{padding:0 8px}
+.bs b{margin-left:6px}
+.mo{padding:0 10px}

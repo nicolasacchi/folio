@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title><%= content_for(:title) || "Folio — private library" %></title>
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="application-name" content="Folio">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="theme-color" content="#f4efe3" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#171310" media="(prefers-color-scheme: dark)">
+    <%= csrf_meta_tags %>
+    <%= csp_meta_tag %>
+    <%# Live updates: pages that turbo_stream_from a channel reload
+        in place (DOM morph, scroll kept) when the server broadcasts. %>
+    <%= turbo_refreshes_with method: :morph, scroll: :preserve %>
+
+    <%= yield :head %>
+
+    <%= tag.link rel: "manifest", href: pwa_manifest_path(format: :json) %>
+
+    <link rel="icon" href="/icon.png" type="image/png">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/icon.png">
+
+    <%= stylesheet_link_tag :app, "data-turbo-track": "reload" %>
+    <%= javascript_importmap_tags %>
+  </head>
+
+  <body>
+    <% if authenticated? %>
+      <header class="site-header">
+        <%= link_to root_path, class: "wordmark" do %>
+          Folio<span class="fleuron">&nbsp;❧</span>
+        <% end %>
+        <span class="tagline">Private library</span>
+        <nav>
+          <%= link_to "Library", root_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(root_path) ? "page" : nil } %>
+          <%= link_to "Series", series_index_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(series_index_path) ? "page" : nil } %>
+          <%= link_to "Smart shelves", smart_shelves_path, class: "top-link top-link--nav",
+                aria: { current: controller_name == "smart_shelves" ? "page" : nil } %>
+          <%= link_to "Reading", reading_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(reading_path) ? "page" : nil } %>
+          <%= link_to "Notes", annotations_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(annotations_path) ? "page" : nil } %>
+          <%= link_to "Vocab", vocab_entries_path, class: "top-link top-link--nav",
+                aria: { current: controller_name == "vocab_entries" ? "page" : nil } %>
+          <% queued = Delivery.pending.count %>
+          <%= link_to queued.positive? ? "Queue (#{queued})" : "Queue", queue_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(queue_path) ? "page" : nil } %>
+          <%= link_to "Upload", new_upload_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(new_upload_path) ? "page" : nil } %>
+          <%= link_to "Catalog", library_scan_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(library_scan_path) ? "page" : nil } %>
+          <%= link_to "Duplicates", duplicates_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(duplicates_path) ? "page" : nil } %>
+          <%= link_to "Devices", devices_path, class: "top-link top-link--nav",
+                aria: { current: current_page?(devices_path) ? "page" : nil } %>
+          <% if Current.user&.admin? %>
+            <%= link_to "Users", users_path, class: "top-link top-link--nav",
+                  aria: { current: current_page?(users_path) ? "page" : nil } %>
+          <% end %>
+        </nav>
+        <%# Who is reading, and one tap to become another reader (no password
+            between the people of one Folio). A <details>, so it opens
+            without JavaScript; it stays in the header on phones too. %>
+        <details class="reader-menu">
+          <summary class="top-link" title="Reader and sign out">
+            <span class="reader-monogram" aria-hidden="true"><%= Current.user.name.first %></span>
+            <span class="visually-hidden">Reading as</span>
+            <span class="reader-menu-name"><%= Current.user.name %></span>
+          </summary>
+          <div class="reader-menu-panel">
+            <% others = readers.reject { |reader| reader == Current.user } %>
+            <% if others.any? %>
+              <p class="reader-menu-label">Switch reader</p>
+              <% others.each do |reader| %>
+                <%= button_to session_path(user_id: reader.id), method: :patch, class: "reader-menu-item" do %>
+                  <span class="reader-monogram" aria-hidden="true"><%= reader.name.first %></span><%= reader.name %>
+                <% end %>
+              <% end %>
+            <% end %>
+            <%= button_to "Sign out", session_path, method: :delete, class: "reader-menu-item reader-menu-item--quiet" %>
+          </div>
+        </details>
+      </header>
+    <% end %>
+
+    <main>
+      <% if notice.present? %><p class="flash" role="status"><%= notice %></p><% end %>
+      <% if alert.present? %><p class="flash flash--alert" role="alert"><%= alert %></p><% end %>
+      <%= yield %>
+    </main>
+
+    <% if authenticated? %>
+      <nav class="bottom-nav" aria-label="Primary">
+        <%= link_to "Library", root_path, aria: { current: current_page?(root_path) ? "page" : nil } %>
+        <%= link_to "Reading", reading_path, aria: { current: current_page?(reading_path) ? "page" : nil } %>
+        <%= link_to "Notes", annotations_path, aria: { current: current_page?(annotations_path) ? "page" : nil } %>
+        <%= link_to "Queue", queue_path, aria: { current: current_page?(queue_path) ? "page" : nil } %>
+        <%= link_to "Upload", new_upload_path, aria: { current: current_page?(new_upload_path) ? "page" : nil } %>
+        <%= link_to "Devices", devices_path, aria: { current: current_page?(devices_path) ? "page" : nil } %>
+      </nav>
+    <% end %>
+  </body>
+</html>

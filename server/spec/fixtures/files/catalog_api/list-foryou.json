@@ -1,0 +1,50 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "list",
+  "key": "foryou",
+  "title": "For Nicola",
+  "meta": "4 books",
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "page": 1,
+  "pages": 1,
+  "total": 4,
+  "empty": null,
+  "rows": [
+    {
+      "t": "book",
+      "id": "73512c3156f68f9dddb1",
+      "title": "Saltwater Catechism",
+      "sub": "Bram Okafor-Lind · 2025",
+      "state": "none",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "f1ca523718476ad790bc",
+      "title": "Nine Rooms of Quiet",
+      "sub": "Dario Venturi · 2024",
+      "state": "none",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "ab897eae9047ba910641",
+      "title": "Thirteen Tides",
+      "sub": "Ilse Varga · The Tidewater Quartet #4",
+      "state": "none",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "bcffe94379b7fcece5e7",
+      "title": "Ember Tithe",
+      "sub": "Marguerite Oyelaran · Ashfall Chronicles #2",
+      "state": "queued",
+      "snippet": null
+    }
+  ]
+}

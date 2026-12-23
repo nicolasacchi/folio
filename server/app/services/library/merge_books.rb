@@ -1,0 +1,58 @@
+# Folds one book into another (duplicate resolution). Non-conflicting
+# formats move over — managed files are physically moved under the target's
+# directory, external (scanned) ones just re-point — and the source book is
+# destroyed once nothing is left on it.
+#
+# When the target already has the format, an external (scanned) source file
+# is dropped: only the library *reference* goes away — the file in the scan
+# root is never touched, and the ledger remembers the removal so rescans
+# don't resurrect it. Managed files (uploads/conversions) are never deleted
+# on conflict; they stay on the source book. Likewise a usable file is never
+# dropped in favour of a DRM-protected one of the same format.
+class Library::MergeBooks
+  def self.call(source, target)
+    raise ArgumentError, "cannot merge a book into itself" if source.id == target.id
+    # A file-less external entry has nothing to move and must not be deleted
+    # by the "source is empty now" cleanup below.
+    return [] if source.external_entry?
+
+    moved = []
+    source.book_files.each do |file|
+      if (kept = target.file_for(file.format))
+        # A protected file already in the slot must never cost the owner the
+        # usable copy: the incoming file stays on its own book.
+        next if kept.drm_protected? && !file.drm_protected?
+
+        file.destroy! if file.external? && kept.available?
+        next
+      end
+
+      if file.external?
+        file.update!(book_id: target.id)
+      else
+        destination = Library.file_path(target, file.format)
+        FileUtils.mkdir_p(destination.dirname)
+        FileUtils.mv(file.absolute_path, destination)
+        file.update!(book_id: target.id, path: destination.relative_path_from(Library.root).to_s)
+      end
+      moved << file.format
+    end
+
+    if !target.cover? && source.cover?
+      FileUtils.mkdir_p(Library.covers_root)
+      FileUtils.cp(source.cover_path, target.cover_path)
+    end
+
+    # A file that lands on an external entry makes it a normal book.
+    target.update!(external_entry: false) if moved.any? && target[:external_entry]
+
+    source.reload
+    if source.book_files.none?
+      # Reading history is the owner's long-term record: it follows the book.
+      source.reading_samples.update_all(book_id: target.id)
+      source.reload.destroy!
+    end
+    BookSearch.index_book!(target)
+    moved
+  end
+end

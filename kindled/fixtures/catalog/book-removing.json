@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:609b85855d5cc9e33d4d",
+  "title": "Beneath the Lichen Gate",
+  "meta": "2023",
+  "up": null,
+  "id": "609b85855d5cc9e33d4d",
+  "by": "Rowan Achterberg",
+  "size_bytes": 1730150,
+  "blurb": "The gate at the top of the valley has been locked since the survey of 1911. Botanist Maud Verhey has the key, a permit for six weeks and a growing suspicion that the moss is keeping count.",
+  "cover": {
+    "sha256": "32568efe22350921a6f2903044bd79e4126b0483a3c0c2bc3350d9c50d6456a1",
+    "size": 13635
+  },
+  "delivery": {
+    "state": "removing",
+    "reason": null,
+    "since": 1797810600,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": true,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "author:213df245575f2a03",
+      "label": "More by this author"
+    }
+  ]
+}

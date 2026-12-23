@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: server
+    env:
+      RAILS_ENV: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvips calibre
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          working-directory: server
+          bundler-cache: true
+
+      - name: "Style: Ruby"
+        run: bin/rubocop
+
+      - name: "Security: Gem audit"
+        run: bin/bundler-audit
+
+      - name: "Security: Brakeman code analysis"
+        run: bin/brakeman --quiet --no-pager --exit-on-warn --exit-on-error
+
+      - name: "Tests: RSpec"
+        run: bundle exec rspec
+
+  e2e:
+    runs-on: ubuntu-24.04
+    env:
+      CI: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvips
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          working-directory: server
+          bundler-cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/e2e/package-lock.json
+
+      - name: Install e2e dependencies
+        working-directory: server/e2e
+        run: npm ci && npx playwright install --with-deps chromium
+
+      - name: "Tests: e2e (Playwright)"
+        working-directory: server/e2e
+        run: npx playwright test
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: playwright-report
+          path: server/e2e/playwright-report
+          retention-days: 7
+
+  kindled:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: kindled
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # kindled/rust-toolchain.toml pins the exact compiler (plus clippy
+      # and the armv7 target); install that rather than whatever "stable"
+      # is today.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: "Lint: clippy"
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The same test run writes every catalog page (and the Home bars with
+      # the catalog on) as HTML, so the layout can be looked at in a browser
+      # at 636 x 740 without a Kindle.
+      - name: Test
+        run: cargo test --locked
+        env:
+          CATALOG_PAGES_DIR: ${{ runner.temp }}/catalog-pages
+
+      - name: Upload the rendered catalog pages
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: catalog-pages
+          path: ${{ runner.temp }}/catalog-pages/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The device binary (ARMv7, static musl), built the same way as a local
+  # ./build-kindle.sh and kept as an artifact, so an install can use the
+  # exact binary CI built from a commit instead of a workstation build.
+  kindled-arm:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: kindled
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Cross-compile for the Kindle
+        run: ./build-kindle.sh
+
+      # The docker build leaves target/ owned by root, so the files to
+      # publish are staged in a directory of the runner's own.
+      - name: Stage and checksum
+        run: |
+          mkdir -p "$RUNNER_TEMP/kindled-armv7"
+          cp target/armv7-unknown-linux-musleabihf/release/kindled "$RUNNER_TEMP/kindled-armv7/"
+          cd "$RUNNER_TEMP/kindled-armv7"
+          sha256sum kindled | tee kindled.sha256
+
+      - name: Upload the device binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: kindled-armv7
+          path: ${{ runner.temp }}/kindled-armv7/
+          retention-days: 30

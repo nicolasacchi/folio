@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="kb-category" content="architecture">
+  <meta name="kb-tags" content="folio, kindle, rails, rust, sync, architecture">
+  <title>Folio — Kindle private cloud architecture (server, daemon, device API)</title>
+  <template id="kb-prompt">Document the kindle-private-cloud system as kb artifacts: the Folio Rails server, the kindled Rust daemon, the v3 device API contract, storage management/evictions, annotations, live web UI, and the delivery-preparation pipeline, as built and deployed 2026-07-10 → 2026-07-12.</template>
+  <style>
+    body { font: 16px/1.6 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    h1, h2, h3 { line-height: 1.25; }
+    code, pre { font-family: ui-monospace, monospace; font-size: .9em; background: #f4f4f2; }
+    pre { padding: .8rem; overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; }
+    td, th { text-align: left; border-bottom: 1px solid #ddd; padding: .4rem .5rem; vertical-align: top; }
+    .note { border-left: 3px solid #0b57d0; background: #f0f4ff; padding: .6rem .9rem; }
+  </style>
+</head>
+<body>
+<h1 id="overview">Folio — Kindle private cloud architecture</h1>
+
+<p>A privacy-preserving, self-hosted library for jailbroken Kindles.
+Live at <code>YOUR_HOST</code>; source in
+the repo. The design deliberately does
+<em>not</em> impersonate Amazon's backend: a private server publishes a
+per-device manifest and book files; a device-side daemon downloads them
+into <code>/mnt/us/documents/PrivateCloud</code>, where the stock scanner
+indexes them into the normal Library UI. Reading progress, highlights and
+storage management ride the same device-initiated channel.</p>
+
+<h2 id="components">Components</h2>
+<table>
+  <tr><th>Component</th><th>Stack</th><th>Role</th></tr>
+  <tr><td><code>server/</code> (Folio)</td><td>Rails 8, SQLite-only (primary + queue + cache + cable), Calibre CLI, FTS5, sqlite-vec + informers embeddings</td>
+      <td>Catalog, conversion, search, phone-first PWA, device API, send queue, eviction planning, annotations</td></tr>
+  <tr><td><code>kindled/</code></td><td>Rust, single static ARMv7 musl binary (~1.1&nbsp;MB), rustls HTTPS</td>
+      <td>Manifest mirror, sdr reading-state sync, removals, telemetry, clippings upload; KUAL extension + upstart job</td></tr>
+  <tr><td><code>observer/</code></td><td>shell capture scripts</td><td>The original on-device research that shaped the design (read-only)</td></tr>
+</table>
+
+<h2 id="data-model">Server data model</h2>
+<ul>
+  <li><strong>books</strong> — one row per logical work (<code>public_id</code> is the external id everywhere).</li>
+  <li><strong>book_files</strong> — one row per format; <code>source</code> ∈ upload/converted/scan. Scan rows reference files in place (read-only mounts, e.g. the Komga library). Carries the <em>prepared delivery copy</em> columns (<code>prepared_path/sha256/size/at/source_sha256</code>) and the cached EXTH identity (<code>asin</code>, <code>cde_type</code>).</li>
+  <li><strong>devices</strong> — token-authenticated Kindles; telemetry columns (free/total bytes, battery, firmware, serial, kindled version) plus storage policy (<code>low_space_threshold_mb</code>, <code>auto_evict</code>).</li>
+  <li><strong>users</strong> — the people who sign in, and the <em>readers</em> of the Kindle's People screen: <code>name</code> (1 to 24 characters, what a person is called everywhere) beside the email used to sign in. Once signed in, anyone switches to any other reader from the header menu with no password (<code>PATCH /session?user_id=</code> points the session row at that user). A session therefore says nothing about who signed in: removing a user or an admin changing a password ends every session but the admin's own, and a self-service password reset ends them all.</li>
+  <li><strong>deliveries</strong> — the per-device send queue and lifecycle: created (queued) → <code>delivered_at</code> (device downloaded) → optional <code>evict_requested_at</code> → <code>removed_at</code> (device deleted + acked). Re-sending reactivates the row. <code>user_id</code> is the <em>owner</em>: the reader who sent the book (from the web or from the Kindle), or NULL for a shared book (every delivery from before reader profiles). The web reassigns it per book (<code>PATCH /deliveries/:id</code>) or gives every shared book of a Kindle to one reader (<code>POST /devices/:id/give_shared</code>). An owner change moves <code>updated_at</code> (and so the device's queue version) only on a delivered row: before delivery that column is the clock of the preparation and conversion-start graces.</li>
+  <li><strong>reading_samples</strong> — the append-only trail behind the Reading page. A Kindle sample is stamped with the reader of the reading state it came from; for nobody's state that is the owner of that book on that device when it is recorded (nobody for a shared book). A series is a book on a device for one reader: two readers taking turns in a book on one Kindle are two series, compared and thinned apart, and never one session. Giving a book to a reader, or sending it as the reader who then owns it, also gives them the samples that Kindle recorded for nobody. A reader's statistics count the Kindle samples that are theirs or nobody's, never another reader's.</li>
+  <li><strong>reading_states</strong> — one <code>.sdr</code> bundle per book, device and reader (<code>user_id</code>; NULL is nobody's: a shared book no named reader has opened, and everything a Kindle uploads without naming a reader for a book with no owner). One file per row: <code>device-&lt;id&gt;.tar.gz</code> for nobody's, <code>device-&lt;id&gt;-user-&lt;uid&gt;.tar.gz</code> for a reader's. Parsed best-effort into <code>progress_percent</code>/<code>last_position</code> (MBP) with <code>content_mtime</code> as the reliable recency signal. Giving a book to a reader gives them nobody's state of it on that Kindle when they have none of their own, and so does a send that gives the delivery an owner (a new one, or a removed one sent again: a shared book comes back with its bookmark); a reader who is deleted leaves their Kindle states behind as nobody's (or, where nobody's exists already, they go).</li>
+  <li><strong>device_syncs</strong> — one row per daemon pass (downloaded/removed/pushed/applied/errors, duration, free bytes) for the device-page history.</li>
+  <li><strong>annotations</strong> — highlights/notes/bookmarks parsed from My&nbsp;Clippings.txt, deduped by SHA-256 fingerprint per device, matched to books by title + author word-set. <code>user_id</code> is who made it (NULL is nobody's): the reader whose sidecar holds it on a Kindle, the signed-in user in the web reader. See "Whose a highlight is" below.</li>
+</ul>
+
+<h2 id="device-api">Device API (manifest v4)</h2>
+<p>All endpoints under <code>/api/v1</code>, authenticated by the
+per-device <code>X-Api-Token</code>. The daemon is the only client; the
+contract is additive so old daemons keep working.</p>
+<pre>GET  /manifest                      → { version: 4, items: [...], removals: [...],
+                                        status_url, clippings_url,
+                                        readers: [...], default_reader }
+                                        items[].home = { progress_percent,
+                                        last_read_at, cover: { url, sha256, size },
+                                        cover_large: { url, sha256, size }, reader }
+                                        readers[] = { id, name,
+                                        stats: { streak_days, week_minutes, finished_year },
+                                        quote: { text, title } }
+GET  /books/:id/file?fmt=…          → book bytes (delivered_at stamped)
+GET  /books/:id/thumbnail           → cover JPEG (EBOK fallback path)
+GET  /books/:id/home_cover[?size=large] → grayscale JPEG for kindled's Folio Home page
+GET  /books/:id/reading_state       → newest .sdr bundle of one reader (tar.gz; X-Reader-Id)
+PUT  /books/:id/reading_state       → upload bundle (X-Sdr-Mtime, X-Reader-Id)
+POST /device/status                 → telemetry + sync report + on-disk book list
+POST /removals/:delivery_id/ack     → closes an eviction
+PUT  /clippings                     → whole My Clippings.txt</pre>
+<p>Manifest <code>items[]</code> serve the <em>prepared</em> file's
+sha/size/filename (see <a href="#delivery-prep">delivery preparation</a>);
+<code>removals[]</code> list evict-requested deliveries with an ack URL.
+The status POST reconciles reality: books the daemon no longer has are
+closed out (<code>removed_at</code>, reason "missing on device"), pending
+deliveries found on disk get their <code>delivered_at</code> backfilled.</p>
+<p><strong>Folio Home fields.</strong> Each item also carries an optional
+<code>home</code> object (always present on this server, each member
+nullable): <code>progress_percent</code> and <code>last_read_at</code> are the
+newest of the sidecar states of the book's owner on this device (any device; nobody's states for a shared
+book) and the owner's web-reader position (the device's main user's for a shared book); <code>cover</code> points at <code>/books/:id/home_cover</code>
+with the SHA-256 and size of its bytes (a grayscale baseline JPEG, at most
+240&times;320, never upscaled, quality 75); <code>cover_large</code> is the same
+for the hero, fit within 480&times;720 (<code>?size=large</code>, quality 80). A
+cover that is a blank white page (mean luminance 0.97 or more) is announced as no
+cover, so the Home page typesets one. At most 12 covers (both sizes) are
+generated per manifest request. The manifest stays at version 4 on purpose: a higher number
+would freeze every older daemon. The status POST may report
+<code>features.home</code> (kindled's <code>HOME</code> switch); the device page
+lists it with the other daemon features.</p>
+<p><strong>Reader profiles.</strong> Several people share one Folio and one Kindle, with no
+passwords between them. The manifest (still version 4, both members optional for the daemon) says who they
+are: <code>readers</code> lists every user, the device's main user first and then by id, and is
+<code>[]</code> while the device's <code>reader_profiles</code> switch (device page: "Reader profiles", on by
+default) is off; kindled 0.6.0 shows its People screen with two or more readers and behaves like 0.5.0 with
+fewer. <code>id</code> is the user id as a decimal string (<code>^[0-9]{1,9}$</code>), <code>name</code> the
+display name. <code>stats</code> (object or null for a reader with no reading of their own) comes from
+<code>ReadingHistory</code> over the samples stamped with that reader: <code>streak_days</code> (consecutive
+local days ending today or yesterday), <code>week_minutes</code> (known minutes of the sessions started in
+the last seven local days) and <code>finished_year</code> (books first finished in the current local year);
+it is cached under the reader's newest sample id, sample count and the local date. <code>quote</code> is one
+highlight a day (text at most 280 characters, book title at most 120, cleaned like every catalog string)
+from the highlights that reader made and nobody's highlights of the books that are or were theirs on a Kindle
+or that they opened in the web reader, never another reader's; it is picked by a digest of reader and local
+date, kept in <code>Rails.cache</code> for the day, and
+is null unless the device's catalog is available (<code>catalog_enabled</code>, a physical Kindle) and its
+<code>catalog_notes</code> is on. <code>default_reader</code> is the id kindled
+starts with when nobody was chosen on the Kindle: the first of <code>readers</code> (the main user when
+set), null without readers. <code>items[].home.reader</code> is the id of the book's owner on this device,
+null for a shared book and while the switch is off. All of it costs a fixed number of queries, whatever
+the number of items.</p>
+<p><strong>Reader positions.</strong> Each reader has a bookmark, highlights and notes of their own in a
+book several of them read on one Kindle (kindled 0.7.0 with <code>POSITIONS=1</code> keeps one sidecar per
+reader and swaps them when a book is opened). On the server a reading state is one reader's, and both
+reading-state calls take the optional header <code>X-Reader-Id: &lt;user id&gt;</code>
+(<code>^[0-9]{1,9}$</code>) that says whose sidecar the call is about; without it the reader is the book's
+owner on the calling device, nobody for a shared book. The header is taken at its word whatever the
+device's <code>reader_profiles</code> switch says; one that is malformed or names no user is answered 422
+<code>{"error":"unknown reader"}</code> and nothing is stored. An upload goes to that reader's row for the
+book on the device. The first named reader to upload a shared book takes over nobody's row there (its file
+moves with it) as long as no reader has a row for it yet; in an owned book nobody's row is never taken
+over. A download is the reader's newest bundle across devices and never another reader's; a web-reader
+write-back is still offered only to a device with <code>reader_writeback</code>. In the manifest (still
+version 4) <code>items[].reading_state</code> is the newest bundle of the book's owner (nobody's for a
+shared book), which is what a daemon that names no reader applies. With the <code>reader_profiles</code>
+switch on, <code>items[].reading_states</code> is an object keyed by reader id with
+<code>{ mtime, sha256, size, device_id }</code> of every reader's newest bundle, and
+<code>items[].home.readers</code> an object keyed by reader id with each reader's own
+<code>{ progress_percent, last_read_at }</code>: the newest of their states of the book on any device and
+their web-reader position. A reader with neither is not listed, the owner is listed like anybody else, and
+both members are left out while the switch is off. Web write-back is per reader as well: it is made from
+the user's own state on a Kindle or from nobody's, never from another reader's, and the state it writes
+under the web device belongs to whoever the bundle it continues does: the user's own stays theirs, and
+nobody's stays nobody's (one shared bookmark, as on the Kindle), so a shared book on a Kindle with
+<code>reader_writeback</code> is offered it. The eviction planner calls a book finished only when every reader's state of
+it on the device is, and dormant by the newest of them. The status POST may report
+<code>features.positions</code> (kindled's <code>POSITIONS</code> switch); the device page lists it with
+the other daemon features. Smart shelves stay household-wide (the newest state of a book, whoever read
+it).</p>
+<p><strong>Whose a highlight is.</strong> An annotation has a reader (<code>annotations.user_id</code>), and
+the Notes page, the book page and the web reader name them beside each highlight and note when Folio has two
+or more users; the Notes page also filters by reader (<code>?reader=&lt;user id&gt;</code>). On a Kindle the
+reader is written nowhere but in which sidecar holds the annotation: a bundle is one reader's, and its
+<code>.azw3r</code> member lists that reader's <code>annotation.personal.highlight|note|bookmark</code>
+objects (on the Paperwhite 12, firmware 5.18.5: start and end as plain text offsets, then the created and
+modified times in epoch milliseconds, and for a note its text). <code>Library::SidecarAnnotations</code>
+takes kind, positions and created time from it and no text. The text of a highlight is only in
+<code>My&nbsp;Clippings.txt</code>, which names no reader, so the two are joined: a clipping and a sidecar
+entry of the same book, device and kind are one annotation when they were made in the same second, or,
+for clippings parsed in another time zone, whole hours apart (at most 14) at the same Kindle location
+(<code>position / 150 + 1</code>). A candidate is taken only when no other fits as well. A sidecar
+entry is the row with its kind and positions that is its reader's or nobody's (nobody's becomes the
+reader's), else the clipping it joins, else a new row of source <code>sidecar</code>; a clipping that
+arrives after its sidecar fills that row's text, location and page, and one that arrives first is nobody's
+until its sidecar is read. Whichever comes first, an annotation ends as one row with text, location,
+positions and reader. Two readers who mark the same passage in one book have a row each. Imports only add:
+no row is deleted, no filled field is overwritten and a reader once set is never changed. A highlight made
+in the web reader is the signed-in user's. <code>BackfillAnnotationReadersJob</code>
+(<code>rake reading:backfill_annotation_readers</code>) reads every stored Kindle bundle again and gives each
+annotation it holds its reader; it changes nothing the second time. A deleted user's annotations become
+nobody's.</p>
+
+<h2 id="kindle-catalog">Kindle catalog API (<code>/api/v1/catalog</code>)</h2>
+<p>The Kindle browser talks only to kindled on the device
+(<code>http://kindle:8765/&lt;token&gt;/…</code>); kindled draws every catalog page itself.
+The server's part is this small device-token API: it says what is on each screen and it
+performs <em>send</em>, <em>remove</em> and <em>make it mine</em> for the calling device. One read endpoint serves every
+screen (five templates: front, grid, list, book, text), so a new list is a server change, not a new
+daemon binary. The daemon's single <code>catalog</code> worker thread is the only new caller; it makes
+one call at a time with an 8&nbsp;s timeout, keeps a small RAM cache (never a file), and never takes
+the sync pass lock.</p>
+<pre>GET  /catalog/screen?k=&amp;p=&amp;q=&amp;u=              → one screen (k defaults to front)
+GET  /catalog/books/:public_id/cover             → small grayscale JPEG, any catalog book
+POST /catalog/books/:public_id/delivery[?u=]     → send to the calling device
+POST /catalog/books/:public_id/eviction          → ask for removal from the calling device
+POST /catalog/books/:public_id/eviction/cancel   → take that request back
+POST /catalog/books/:public_id/reader?u=         → make this device's copy reader u's</pre>
+<p><strong>Rules for all of them.</strong> The device is always the one the token belongs to; no
+<code>device_id</code> is read anywhere and a POST body is ignored. Books are named by
+<code>public_id</code> (20 hex); no integer id appears in an answer. Success is 200
+<code>{"ok":true,"v":1,…}</code>; every key of a screen is always present (<code>null</code> or
+<code>[]</code> when empty) and kindled ignores unknown keys. Every string is plain text (scrubbed,
+control characters replaced by a space, squished, cut to a length: title 200, sub 200, label 120,
+blurb 600, snippet 240 in all, quote 400, note 200); no HTML ever crosses, a description goes through
+<code>strip_tags</code> and entity decoding first. An answer is at most 64&nbsp;KiB. The contract is
+the JSON in <code>server/spec/fixtures/files/catalog_api/</code>, shared byte for byte with kindled
+(<code>SHA256SUMS</code> pinned in both test suites).</p>
+<p><strong>The reader, <code>u</code>.</strong> Any catalog request may carry <code>u=&lt;reader id&gt;</code> in the
+query string (also on a POST): the reader who is using the Kindle, as chosen on its People screen. Absent,
+malformed (anything but <code>^[0-9]{1,9}$</code>), unknown, or sent by a device whose <code>reader_profiles</code>
+switch is off, it names nobody and the answer is exactly the one without it; kindled 0.5.0 never sends it.
+A reader changes three screens (the front page's first section, <code>foryou</code>, the book page's
+<code>reader</code> and <code>delivery.can_claim</code>), whose book a send makes, and is required by
+<em>make it mine</em>.</p>
+<table>
+  <tr><th><code>screen</code></th><th>Keys (<code>k</code>)</th><th>Content</th></tr>
+  <tr><td><code>front</code></td><td><code>front</code></td><td>"Next in your series" (at most 2 rows), "New in Folio" (5 rows in all), up to 6 browse links, <code>fulltext</code> flag. With a reader the first section is "For &lt;Name&gt;" instead: the next books of that reader's series (at most 2), then picks like what they read, 3 rows at most, <code>more</code> leading to <code>foryou</code> when there are picks; left out when it has no rows</td></tr>
+  <tr><td><code>grid</code></td><td><code>all</code>, <code>authors</code>, <code>series</code></td><td>Always 27 cells, A to Z then #; <code>k</code> null for an empty letter</td></tr>
+  <tr><td><code>list</code></td><td><code>new</code>, <code>all:&lt;l&gt;</code>, <code>authors:&lt;l&gt;</code>, <code>author:&lt;h&gt;</code>, <code>series:&lt;l&gt;</code>, <code>ser:&lt;h&gt;</code>, <code>shelves</code>, <code>cat:&lt;root&gt;</code>, <code>cat:&lt;root&gt;.&lt;sub&gt;</code>, <code>catall:&lt;root&gt;</code>, <code>uncat</code>, <code>shelf:&lt;h&gt;</code>, <code>search</code>, <code>fulltext</code>, <code>device</code>, <code>foryou</code></td><td>8 rows a page: book rows (<code>t:"book"</code>) or navigation rows (<code>t:"nav"</code>); <code>page</code>, <code>pages</code>, <code>total</code>, <code>empty</code>. <code>foryou</code> is the reader's picks (up to 24), an empty list for nobody</td></tr>
+  <tr><td><code>book</code></td><td><code>book:&lt;id&gt;</code></td><td>Title, author, size of the file this device would download, blurb, cover hash, <code>delivery</code> state and flags, <code>device</code> (<code>paused</code>, <code>removals</code>), <code>reader</code>, up to 3 links</td></tr>
+  <tr><td><code>text</code></td><td><code>notes</code>, <code>notes:&lt;id&gt;</code></td><td>4 highlights or notes a page, read-only; needs <code>catalog_notes</code>. Each item's <code>who</code> is the name of the reader who made it, for a device told about two or more readers; null otherwise and for an item nobody is known to have made</td></tr>
+</table>
+<p><code>&lt;l&gt;</code> is <code>a</code> to <code>z</code> or <code>0</code>; <code>&lt;h&gt;</code> is the first
+16 hex characters of SHA-256 over <code>"author\0"+name</code> (<code>series\0</code>,
+<code>shelf\0</code>), resolved through an index of distinct names cached for 10 minutes. Authors and
+series are filed under the transliterated first letter (É under E); titles are filed as stored, so an
+accented initial is under #. <code>q</code> (search and full text only) is cut to 80 bytes and its FTS
+syntax characters are neutralised; at most 40 results. <code>p</code> is 1 to 999 and clamped to the last page.
+Full-text snippets are lists of <code>[text, is_hit]</code> pairs: hits are marked in the index query with
+control characters that are removed from indexed text, so a book can never forge a hit.</p>
+<p><strong>Delivery state</strong> comes from <code>KindleCatalog::BookStatus</code>, in this order:
+<code>unsendable</code> (reason <code>external</code>); <code>removing</code> (active delivery with a removal
+requested); <code>on_device</code>; <code>unsendable</code> (reason <code>drm</code>); <code>converting</code> (queued,
+no Kindle file, a conversion to mobi or azw3 active, or a delivery under 2 minutes old with no conversion yet);
+<code>failed</code> (<code>can_retry</code> when a conversion source exists and Calibre has not refused it for good);
+<code>preparing</code> (the same 15-minute grace test as the manifest, now one shared
+<code>Delivery#held_back_for_preparation?</code>); <code>ready</code> (the manifest lists it);
+<code>unsendable</code> (reason <code>no_source</code>); <code>none</code> (<code>needs_conversion</code> when no Kindle file
+exists). <code>can_remove</code> follows the daemon's last reported <code>removals</code> feature (false only when it
+reported false). List rows fold <code>ready</code>, <code>preparing</code> and <code>converting</code> into <code>queued</code>.</p>
+<p><strong>Whose book.</strong> Both keys are always present. For a reader, the book page's <code>reader</code> is
+<code>{id, name}</code> of the owner of this device's active delivery (null for no delivery or a shared book), and
+<code>delivery.can_claim</code> is true when the device has an active delivery of the book whose owner is somebody
+else or nobody. For nobody (no valid <code>u</code>) they are <code>null</code> and <code>false</code>.
+<code>POST …/reader?u=</code> (<em>make it mine</em>) sets the owner of this device's active delivery to the reader
+(<code>Delivery#give_to!</code>, which also gives them the reading this Kindle recorded for nobody) and answers
+<code>claimed</code> or <code>already</code>.</p>
+<p><strong>Picks.</strong> "Like what the reader read" comes from <code>Library::Embeddings.nearest</code>, which can
+take longer than the 8&nbsp;s a Kindle waits (a cold call took 21&nbsp;s in production), so no request ever calls it.
+<code>RefreshReaderPicksJob</code> computes them (<code>KindleCatalog::Picks</code>): the seeds are the five books the
+reader read most recently, on the Kindles where the book is theirs and in the web reader; each seed's nearest books are
+taken in turn; books the reader already had on a Kindle or opened in the web reader, external entries and books DRM
+keeps from a Kindle are left out, and so is another edition of any of those or of an earlier pick (same title once
+downcased, with whitespace collapsed and surrounding punctuation stripped; the best-ranked edition stays); up to 24 are
+stored in <code>Rails.cache</code> with the seeds and the time. A
+request only reads that entry, drops the picks the calling device already has, and queues one refresh (an atomic
+counter in the cache, 10 minutes) when the entry is missing, older than 12 hours, or made from other seeds. With no
+embedding index, or nothing cached yet, the reader's section has only its series rows, or is left out.</p>
+<p><strong>Send</strong> uses the same <code>Deliveries::Request</code> service as the web button (it creates or
+re-arms the delivery and queues the prepare or convert job with <code>force: true</code>; the web controller keeps its own
+wording), with <code>requested_via: "kindle"</code>, which the queue and device pages show as "sent from the Kindle". A
+delivery it creates or re-arms belongs to reader <code>u</code> (to nobody without one); an already active one keeps its owner. A book
+that cannot be sent is refused (422 <code>unsendable</code> with <code>reason</code>); a send that meets a removal-requested
+row only cancels the removal and never clears <code>delivered_at</code> of a book still on the Kindle. Results:
+<code>queued</code>, <code>rearmed</code>, <code>already</code> (eviction: <code>requested</code>, <code>already</code>;
+cancel: <code>cancelled</code>, <code>already</code>; make it mine: <code>claimed</code>, <code>already</code>); all four
+answer <code>{"ok":true,"v":1,"result","state"}</code> and are idempotent.</p>
+<table>
+  <tr><th>Status</th><th>Body</th><th>When</th></tr>
+  <tr><td>401</td><td><code>{"error":"unauthorized"}</code></td><td>No or wrong token (existing shape)</td></tr>
+  <tr><td>404</td><td><code>{"ok":false,"error":"catalog_off"}</code></td><td>The device's <code>catalog_enabled</code> is off, or it is not a physical Kindle</td></tr>
+  <tr><td>404</td><td><code>{"ok":false,"error":"notes_off"}</code></td><td>A <code>notes</code> key while <code>catalog_notes</code> is off</td></tr>
+  <tr><td>404</td><td><code>{"ok":false,"error":"not_found"}</code></td><td>Unknown key, letter, digest or book; a book with no cover</td></tr>
+  <tr><td>409</td><td><code>not_on_device</code></td><td>Eviction for a book with no delivered delivery here; cancel or make it mine with no active one</td></tr>
+  <tr><td>409</td><td><code>removals_off</code></td><td>Eviction while the daemon last reported <code>removals: false</code></td></tr>
+  <tr><td>422</td><td><code>unsendable</code> + <code>reason</code> (<code>drm</code>, <code>external</code>, <code>no_source</code>)</td><td>Send of a book that cannot be sent</td></tr>
+  <tr><td>422</td><td><code>no_reader</code></td><td>Make it mine without a valid <code>u</code></td></tr>
+  <tr><td>429</td><td><code>send_cap</code>, <code>queue_full</code></td><td>The 31st new send of the UTC day; the 51st pending delivery. <strong>No <code>Retry-After</code></strong>: a cap that resets at midnight must not freeze browsing</td></tr>
+  <tr><td>429</td><td><code>rate_limited</code> + <code>Retry-After</code></td><td>Rack::Attack, on a path under <code>/api/v1/catalog/</code> only</td></tr>
+  <tr><td>503</td><td><code>{"error":"database busy"}</code> + <code>Retry-After: 60</code></td><td>SQLite write lock (existing shape)</td></tr>
+</table>
+<p>A switched-off surface is a 404 <em>with a code</em>, because a server without this API answers a plain 404:
+kindled tells the two apart by the code. Checks run in order: Rack::Attack, the token, the catalog switch, the route.</p>
+<p><strong>Limits.</strong> The catalog shares the 300 requests a minute per token of the rest of
+<code>/api/v1/</code>; it adds <code>catalog/mutations</code>, 20 POSTs a minute per token. Over a Rack::Attack
+limit, and only under <code>/api/v1/catalog/</code>, the 429 carries <code>{"ok":false,"error":"rate_limited"}</code> as JSON with the same
+<code>Retry-After</code>; every other path keeps the default <code>text/plain</code> answer. Send cap: 30 new or re-armed
+deliveries per device per UTC day (counted in <code>Rails.cache</code>; an <code>already</code> does not count). Pending
+cap: 50 deliveries waiting. Removals are capped by kindled itself (10 an hour).</p>
+<p><strong>Switches and what they widen.</strong> <code>devices.catalog_enabled</code> (page: "Catalog on the
+Kindle") and <code>devices.catalog_notes</code> ("Show notes and highlights on the Kindle"), both off by default and both set on
+the device page, each with a help sentence. The device token was worth "the books queued for this device"; with the catalog on it is also
+worth the household's catalog (titles and descriptions), the ability to queue any non-DRM book for itself and then download it
+(30 a day), and removal of its own delivered books; with notes on, every highlight and note of every reader, read-only.
+It never reaches a DRM-protected file, another device, an edit or delete, an upload, or a web session. Books
+and shelves have no owner column and a note's reader says who made it, not who may read it, so the catalog is the household's; a delivery's owner says whose shelf a book sits on, never who
+may see, open or remove it, and <code>u</code> is a choice made on the Kindle, not a credential: with
+<code>devices.reader_profiles</code> on, the token is also worth every reader's name, reading numbers and (with notes on) one
+highlight a day, and the ability to make any book on that Kindle any reader's. A lost Kindle's token is ended by
+<strong>token regeneration</strong> (<code>POST /devices/:id/regenerate_token</code>, physical devices only): the old digest is
+replaced at once, the new token is shown once (like at creation, only its digest is stored), and the device and its history stay.
+The status report's <code>features.catalog</code> (kindled's <code>CATALOG</code>) is listed with the other daemon features.</p>
+
+<h2 id="sync-flow">Daemon sync pass</h2>
+<ol>
+  <li>Fetch manifest.</li>
+  <li>Per item: download when new/changed/missing (stream to <code>.part</code>, SHA-256 verify, atomic rename). <strong>Replacements delete the old file and let the scanner drop the row before the new bytes land</strong> — verified on 5.19.2 that in-place overwrites keep stale catalog metadata. Renamed deliverables (container changes) remove the old file; same-stem renames share the <code>.sdr</code> so position survives.</li>
+  <li>Reading state: newest content mtime wins across devices; local sidecars are backed up before overwrite; restored files get the server mtime pinned so they never bounce back.</li>
+  <li>Removals: push newer reading state first, delete book + sidecar + any installed thumbnail, drop the catalog row, ack.</li>
+  <li>Upload My&nbsp;Clippings.txt when its mtime moved.</li>
+  <li>POST device status (statvfs of the documents volume, battery via <code>powerd battLevel</code>, firmware, serial, pass report, on-disk book list).</li>
+</ol>
+
+<h2 id="delivery-prep">Delivery preparation (the cover fix)</h2>
+<p class="note">Every queued book is served from a prepared copy built by
+<code>Library::KindlePrep</code>. See the companion artifact
+<em>Kindle 5.19 cover tiles: the three conditions</em> for the on-device
+evidence. In short: ASIN EXTH records neutralized, cdeType rewritten
+EBOK→PDOC in <em>every</em> MOBI header, and KF8-only AZW3 transcoded to
+a joint MOBI6+KF8 container (<code>--mobi-file-type both</code>) because
+the 5.19 Library UI only renders cover art for MOBI6 containers. Covers
+are embedded via <code>ebook-meta</code> when the source lacks one.
+Preparation is queued on delivery, on conversion completion, and
+self-heals from the manifest (raw file serves until the prep lands; the
+sha change re-delivers).</p>
+
+<h2 id="storage">Storage management</h2>
+<p>Each device reports storage every sync. When projected free space
+(after the pending queue lands) drops under the device's threshold,
+<code>Library::EvictionPlanner</code> proposes removals in order:
+finished (progress &gt; 96%, the one threshold of all of Folio), never
+opened (delivered ≥ 7 days), dormant
+(untouched ≥ 45 days) — sized to clear the shortfall, never touching
+recently-active books. Suggestions surface on the device page
+(one-tap "remove all"); with <code>auto_evict</code> the status endpoint
+applies the plan automatically. Removals ride the manifest and the row
+survives as history. A device whose daemon reports <code>removals: false</code>
+is asked for none: the website says so instead of offering the button, and a
+removal still pending when that report arrives is taken back, because a book
+with one is not among the manifest's items and its page and notes would stop
+syncing.</p>
+
+<h2 id="web-ui">Web UI</h2>
+<ul>
+  <li>Phone-first PWA; bottom nav scrolls horizontally on narrow screens.</li>
+  <li>Live updates via Turbo 8 morph refreshes over solid_cable —
+      Delivery/Device/DeviceSync/Conversion/BookFile/ReadingState broadcast;
+      the queue page, device pages, book pages and reading feed update in place.</li>
+  <li>Search: default mode matches titles/authors/series (FTS5 column
+      filter); "full text" adds descriptions + Calibre-extracted text with
+      snippets; "meaning" uses bge-small embeddings over sqlite-vec.</li>
+  <li>Book page facts link to filtered library views: author, series,
+      language, publication year, added-date, per-format stamps.</li>
+  <li>"Keep reading" shelf (the signed-in reader's own recent reading states and nobody's, &lt; 96%),
+      progress bars per device and, with two or more readers, per reader (the book page, the Reading
+      page and the device page name whose each Kindle bookmark is), highlights &amp; notes section,
+      /notes browser (both name who made each highlight and note with two or more readers; /notes
+      filters by reader).</li>
+  <li>Reader profiles: the header names who is reading and switches reader in one tap
+      (a <code>&lt;details&gt;</code> menu, no JavaScript, on phones too). With two or more
+      readers, the book page, the queue and the device page show whose each book on a Kindle
+      is and let anyone change it (a reader, or everyone); the library has an "On my Kindle"
+      filter (<code>?reader=&lt;id&gt;</code>).</li>
+</ul>
+
+<h2 id="deploy">Deployment</h2>
+<p>Docker behind a reverse proxy (your compose file,
+service <code>folio</code>, build context <code>server/</code>). Solid Queue
+runs inside Puma. Storage under <code>/var/lib/folio/storage</code>; the
+ebook folder is mounted read-only at <code>/books</code> and referenced in
+place. Deploy = <code>docker compose build folio &amp;&amp; docker compose
+up -d folio</code>; the entrypoint runs <code>db:prepare</code>.
+The daemon cross-builds with <code>kindled/build-kindle.sh</code>
+(rust-musl-cross docker image) and installs to
+<code>/mnt/us/privatecloud/kindled</code>; an upstart job
+(<code>kindled/upstart/kindled.conf</code>) starts it at boot and
+respawns it on crash.</p>
+
+</body>
+</html>

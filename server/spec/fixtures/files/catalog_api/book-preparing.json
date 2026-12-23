@@ -1,0 +1,43 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:ab897eae9047ba910641",
+  "title": "Thirteen Tides",
+  "meta": "The Tidewater Quartet #4 · 2024",
+  "up": null,
+  "id": "ab897eae9047ba910641",
+  "by": "Ilse Varga",
+  "size_bytes": 1610233,
+  "blurb": "The last survey. Nell Rask has thirteen tides to prove that the coast she charted is the one the city was built on. The fourth and final book of the Tidewater Quartet.",
+  "cover": {
+    "sha256": "b88b82c4bdcf5db6b5ea10b9ba7029cf5fcf13cbfe9c4562316fa9ce6140026f",
+    "size": 17232
+  },
+  "delivery": {
+    "state": "preparing",
+    "reason": null,
+    "since": 1797811180,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "ser:60608679b0675fc2",
+      "label": "More in this series (4)"
+    },
+    {
+      "k": "author:1f4e02f7b6354335",
+      "label": "More by this author"
+    }
+  ]
+}

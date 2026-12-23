@@ -1,0 +1,50 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "list",
+  "key": "search",
+  "title": "4 results for \"varga\"",
+  "meta": null,
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "page": 1,
+  "pages": 1,
+  "total": 4,
+  "empty": null,
+  "rows": [
+    {
+      "t": "book",
+      "id": "d980a6bd12e65ec65a6b",
+      "title": "The Salt Meridian",
+      "sub": "Ilse Varga · The Tidewater Quartet #1",
+      "state": "on_device",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "e7b5786676cad3a14fd9",
+      "title": "A Lantern for the Drowned",
+      "sub": "Ilse Varga · The Tidewater Quartet #2",
+      "state": "on_device",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "1d0761c5ac75212a2f5e",
+      "title": "The Cartographer's Winter",
+      "sub": "Ilse Varga · The Tidewater Quartet #3",
+      "state": "none",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "ab897eae9047ba910641",
+      "title": "Thirteen Tides",
+      "sub": "Ilse Varga · The Tidewater Quartet #4",
+      "state": "none",
+      "snippet": null
+    }
+  ]
+}

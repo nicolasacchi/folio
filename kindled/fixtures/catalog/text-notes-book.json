@@ -1,0 +1,58 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "text",
+  "key": "notes:e7b5786676cad3a14fd9",
+  "title": "A Lantern for the Drowned",
+  "meta": "12 notes",
+  "up": {
+    "k": "book:e7b5786676cad3a14fd9",
+    "label": "Book"
+  },
+  "page": 1,
+  "pages": 3,
+  "total": 12,
+  "empty": null,
+  "items": [
+    {
+      "kind": "highlight",
+      "quote": "A coast is an argument between two maps, and the sea has never once conceded.",
+      "note": null,
+      "source": null,
+      "book": "e7b5786676cad3a14fd9",
+      "where": "loc. 1203",
+      "when": 1797110040,
+      "who": "Nicola"
+    },
+    {
+      "kind": "highlight",
+      "quote": "She had been taught that a ledger is a promise. Nobody had told her whose.",
+      "note": "Compare with the harbour court scene in book one.",
+      "source": null,
+      "book": "e7b5786676cad3a14fd9",
+      "where": "loc. 1877–1879",
+      "when": 1796886000,
+      "who": "Serena"
+    },
+    {
+      "kind": "note",
+      "quote": null,
+      "note": "The lamplighters count in base twelve. Check the dates in chapter 9 again.",
+      "source": null,
+      "book": "e7b5786676cad3a14fd9",
+      "where": "page 214 · loc. 3270",
+      "when": 1796853600,
+      "who": "Serena"
+    },
+    {
+      "kind": "highlight",
+      "quote": "Every harbour keeps two tides: the one in the almanac and the one the pilots use.",
+      "note": null,
+      "source": null,
+      "book": "e7b5786676cad3a14fd9",
+      "where": null,
+      "when": null,
+      "who": null
+    }
+  ]
+}

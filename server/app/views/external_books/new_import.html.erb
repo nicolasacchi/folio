@@ -1,0 +1,51 @@
+<% content_for :title, "Import external books — Folio" %>
+
+<p class="kicker">Acquisitions</p>
+<h1 class="page-title">Import external books from CSV</h1>
+<p class="muted small">
+  Paste a CSV or upload one. The first row must be a header. Columns (any order, all but
+  <b>title</b> optional): <code>title</code>, <code>author</code>, <code>store</code>,
+  <code>url</code> (http/https), <code>purchased_on</code> (YYYY-MM-DD or DD/MM/YYYY),
+  <code>drm_free</code> (yes/no). Comma, semicolon or tab separated. Rows that are already
+  in the catalog (same title, author and store) are skipped, so importing the same list twice
+  changes nothing. Up to <%= Library::ExternalCsvImport::MAX_ROWS %> rows or
+  <%= number_to_human_size(Library::ExternalCsvImport::MAX_BYTES) %>.
+</p>
+
+<% if @result %>
+  <% if @result.error %>
+    <p class="flash flash--alert"><%= @result.error %></p>
+  <% else %>
+    <div class="csv-result">
+      <p class="flash flash--notice">
+        <%= pluralize(@result.created, "book") %> added,
+        <%= pluralize(@result.skipped, "row") %> already in the catalog,
+        <%= pluralize(@result.rejected.size, "row") %> rejected.
+        <%= link_to "View external books", root_path(external: 1) %>
+      </p>
+      <% if @result.rejected.any? %>
+        <p class="section-label">Rejected rows</p>
+        <ul>
+          <% @result.rejected.each do |row| %>
+            <li>Row <%= row[:row] %><%= " (#{row[:title]})" if row[:title].present? %>: <%= row[:reason] %></li>
+          <% end %>
+        </ul>
+        <p class="small muted">Row 1 is the header. Fix these rows and import again; the rows that worked are not duplicated.</p>
+      <% end %>
+    </div>
+  <% end %>
+<% end %>
+
+<%= form_with url: import_external_books_path, multipart: true do %>
+  <%= label_tag :csv_file, "CSV file" %>
+  <%= file_field_tag :csv_file, accept: ".csv,.tsv,.txt,text/csv" %>
+
+  <%= label_tag :csv_text, "…or paste it here" %>
+  <%= text_area_tag :csv_text, params[:csv_text], rows: 10, class: "mono",
+        placeholder: "title,author,store,url,purchased_on,drm_free\nThe Name of the Rose,Umberto Eco,Kobo,https://example.com/book,2024-03-01,no" %>
+
+  <div class="actions">
+    <button class="btn btn--primary" type="submit">Import</button>
+    <%= link_to "Add one by hand", new_external_book_path, class: "btn btn--quiet" %>
+  </div>
+<% end %>

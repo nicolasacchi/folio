@@ -1,0 +1,17 @@
+<%# Whose book this is on that Kindle: a select of every reader and
+    "Everyone" (a shared book) that saves on change, with a plain button
+    for a browser without JavaScript. Only drawn where there are readers
+    to tell apart (two or more users).
+
+    Locals: delivery. %>
+<% if reader_profiles? %>
+  <%= form_with url: delivery_path(delivery), method: :patch, class: "owner-form" do %>
+    <%= select_tag :user_id,
+          options_for_select([ [ "Everyone", "" ] ] + readers.map { |reader| [ reader.name, reader.id ] }, delivery.user_id.to_s),
+          id: dom_id(delivery, :owner), class: "owner-select #{"owner-select--shared" unless delivery.user_id}",
+          onchange: "this.form.requestSubmit()",
+          title: "Whose book this is on #{delivery.device.name}",
+          "aria-label": "Whose book “#{delivery.book.title}” is on #{delivery.device.name}" %>
+    <noscript><button class="btn btn--quiet" type="submit">Set</button></noscript>
+  <% end %>
+<% end %>

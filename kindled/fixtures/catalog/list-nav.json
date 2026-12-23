@@ -1,0 +1,66 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "list",
+  "key": "authors:m",
+  "title": "Authors: M",
+  "meta": "104 authors",
+  "up": {
+    "k": "authors",
+    "label": "Authors"
+  },
+  "page": 1,
+  "pages": 13,
+  "total": 104,
+  "empty": null,
+  "rows": [
+    {
+      "t": "nav",
+      "k": "author:afd70355bc6c7e03",
+      "label": "Mabel Okonjo-Hart",
+      "meta": "3 books"
+    },
+    {
+      "t": "nav",
+      "k": "author:bbadbb790034c0ad",
+      "label": "Maddalena Corvi",
+      "meta": "1 book"
+    },
+    {
+      "t": "nav",
+      "k": "author:2d399626120c3814",
+      "label": "Magnus Thorvaldsen",
+      "meta": "7 books"
+    },
+    {
+      "t": "nav",
+      "k": "author:0eee8d3054610f4d",
+      "label": "Marguerite Oyelaran",
+      "meta": "2 books"
+    },
+    {
+      "t": "nav",
+      "k": "author:d2338451bfbff1b5",
+      "label": "Marek Zielonka",
+      "meta": "12 books"
+    },
+    {
+      "t": "nav",
+      "k": "author:9c3afe0c46ae9501",
+      "label": "Mariam Haddad-Ruiz",
+      "meta": "1 book"
+    },
+    {
+      "t": "nav",
+      "k": "author:aa508adf2e4c6d0f",
+      "label": "Matthias Engelbrecht",
+      "meta": "4 books"
+    },
+    {
+      "t": "nav",
+      "k": "author:0706eb97bda8c4b7",
+      "label": "Mirela Stanescu",
+      "meta": "2 books"
+    }
+  ]
+}

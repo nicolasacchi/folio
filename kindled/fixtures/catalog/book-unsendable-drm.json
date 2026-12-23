@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:3887772a66cf6e58a82d",
+  "title": "The Paper Admiral",
+  "meta": "2016",
+  "up": null,
+  "id": "3887772a66cf6e58a82d",
+  "by": "Constance Whitlow-Baird",
+  "size_bytes": null,
+  "blurb": "A naval archivist discovers that the most decorated officer of the Channel fleet exists only in correspondence.",
+  "cover": {
+    "sha256": "6987ae37563b5ed6b831addec24727cd555e053f7a666e860c94f1f2a82b4fcc",
+    "size": 11712
+  },
+  "delivery": {
+    "state": "unsendable",
+    "reason": "drm",
+    "since": null,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "author:8a8effa4aff9de9f",
+      "label": "More by this author"
+    }
+  ]
+}

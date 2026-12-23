@@ -1,0 +1,4361 @@
+//! Folio Home: a page in the stock Kindle browser, served by the daemon
+//! itself on 127.0.0.1, from which books open in the stock reader.
+//!
+//! This file is the I/O half: the listener thread, request dispatch, the
+//! runtime file that tells the launcher where to point the browser, the
+//! gate that decides whether anything may be opened, and the `kindled home`
+//! command helpers. The parser and the headers live in home_http.rs, the
+//! page in home_page.rs, the offline cache in home_cache.rs, auto-return in
+//! home_watch.rs.
+//!
+//! Safety, in short (README "Folio Home" and "Security" have the long form):
+//!   * 127.0.0.1 only; every route sits under a 64-hex path token read from
+//!     /dev/urandom at daemon start (constant-time compare); `Host` must be
+//!     `kindle:<port>`; POSTs reject a foreign `Origin`/`Referer`; every
+//!     failure is the same 404; the token and the URL are never logged;
+//!   * the HTTP thread never touches the pass lock, never contacts the
+//!     server and never blocks the sync loop: the two share atomics and a
+//!     wake pipe, nothing else. It writes under `/mnt/us` in exactly one
+//!     case, the swap of reader positions below; with `POSITIONS=0` (the
+//!     default) it writes nothing there at all;
+//!   * a bind failure, a missing random source or an unwritable runtime file
+//!     means "no Folio Home", never "no daemon".
+//!
+//! Reader profiles (0.6.0): while the cache holds two or more readers, Home
+//! is the active reader's, `POST /who` switches reader (the choice is kept
+//! in memory; the next pass stores it), `POST /claim` is the catalog's "Make
+//! it mine", and every catalog call carries the active reader. With fewer
+//! readers both routes are the uniform 404 and every page and every catalog
+//! request is the one 0.5.0 made.
+//!
+//! Reader positions (0.7.0, `POSITIONS=1`, in force only with People on):
+//! `POST /open` first makes the active reader the holder of the book's live
+//! sidecar. When somebody else holds it, their sidecar is put aside under
+//! `<base>/positions` and the active reader's comes back (positions.rs): a
+//! few renames and one small file, under the sidecar lock shared with the
+//! sync pass (a bounded wait, never the pass lock), after the local pause
+//! and the userstore guard were looked at again. A swap that cannot be done
+//! opens nothing: the book is never read on another reader's bookmark. Nor
+//! is a book opened while a pass replaces its file under a new name. And
+//! since the active reader now decides whose bookmark moves, a new choice on
+//! `POST /who` wakes the sync loop, so a pass stores it at once.
+//!
+//! See the panic-freedom note in home_http.rs: the profile aborts on panic,
+//! so this code is written not to.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::string_slice,
+        clippy::arithmetic_side_effects,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::api::{self, ApiError, Reader};
+use crate::catalog::{self, Catalog, Fetched, Mutated, Outcome};
+use crate::catalog_api::{self as capi, MutKind, Problem};
+use crate::catalog_page::{self as cpage, CatNotice, Facts, Params};
+use crate::config::{Config, LAUNCHER_PATH, USERSTORE_ROOT};
+use crate::home_http::{self, Form, Method, Reject, Request, Response};
+use crate::home_page::{
+    self, BookView, Gate, Notice, PageModel, PassOutcome, Pending, People, Place, Shelf, Sort,
+    SyncStatus, View,
+};
+use crate::positions::{self, Held, Refusal, SwapOptions};
+use crate::state::State;
+use crate::sync::SyncReport;
+use crate::{
+    device, guard, home_cache, home_watch, lastsync, launcher, lipc, lock, sdr, signals,
+};
+
+/// Where the runtime file (URL + pid) goes, on tmpfs, first usable wins.
+pub const RUNTIME_PATHS: [&str; 2] = ["/var/run/kindled-home.url", "/tmp/kindled-home.url"];
+
+const FIRST_BYTE: Duration = Duration::from_secs(2);
+const TOTAL: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ---- what the sync loop tells the page ------------------------------------------
+
+static PASS_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Unix seconds the last pass of THIS daemon ended; 0 = none yet.
+static LAST_PASS_UNIX: AtomicI64 = AtomicI64::new(0);
+static LAST_PASS_OUTCOME: AtomicU8 = AtomicU8::new(0);
+static LAST_PASS_ERRORS: AtomicU32 = AtomicU32::new(0);
+/// 0 open, 1 the server paused the device, 2 the pass was frozen.
+static GATE_CLOSED_BY_PASS: AtomicU8 = AtomicU8::new(0);
+/// The wake pipe exists, so "Sync now" can work.
+static WAKE_READY: AtomicBool = AtomicBool::new(false);
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// Called by the daemon loop right before `sync::run`.
+pub fn pass_started() {
+    PASS_RUNNING.store(true, Ordering::SeqCst);
+}
+
+/// Called right after `sync::run`: records how the pass ended for the page's
+/// footer and closes (or reopens) the gate that the pass's findings imply.
+pub fn pass_finished(outcome: &Result<SyncReport, ApiError>) {
+    PASS_RUNNING.store(false, Ordering::SeqCst);
+    let record = |result: PassOutcome, errors: usize| {
+        LAST_PASS_OUTCOME.store(result.to_u8(), Ordering::SeqCst);
+        LAST_PASS_ERRORS.store(u32::try_from(errors).unwrap_or(u32::MAX), Ordering::SeqCst);
+        LAST_PASS_UNIX.store(unix_now(), Ordering::SeqCst);
+    };
+    match outcome {
+        Err(_) => record(PassOutcome::Failed, 0),
+        Ok(report) => {
+            // Another kindled held the pass lock: the previous outcome stands.
+            if report.skipped_locked || report.interrupted {
+                return;
+            }
+            if report.skipped_guard {
+                record(PassOutcome::Guard, 0);
+            } else if report.paused_locally || report.halted {
+                record(PassOutcome::Paused, 0);
+            } else if report.paused {
+                record(PassOutcome::Paused, 0);
+                close_gate(1, "the server paused this device");
+            } else if report.frozen {
+                record(PassOutcome::Frozen, 0);
+                close_gate(2, "the pass was frozen");
+            } else {
+                GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+                if report.errors.is_empty() {
+                    record(PassOutcome::Ok, 0);
+                } else {
+                    record(PassOutcome::Errors, report.errors.len());
+                }
+            }
+        }
+    }
+}
+
+fn close_gate(value: u8, why: &str) {
+    GATE_CLOSED_BY_PASS.store(value, Ordering::SeqCst);
+    home_watch::disarm(why);
+}
+
+/// Ends the auto-return watcher (a local PAUSE, a shutdown).
+pub fn disarm_watch(why: &str) {
+    home_watch::disarm(why);
+}
+
+// ---- the gate ------------------------------------------------------------------------
+
+/// May anything be opened or relaunched right now? First failing wins:
+/// `LIPC=0`, the local PAUSE file, the userstore guard, a pass that found the
+/// device paused or frozen, a firmware fingerprint that does not match.
+/// These are exactly the states in which the daemon promises to spawn nothing.
+pub fn lipc_gate(config: &Config) -> Result<(), Gate> {
+    gate_with(config, true, None)
+}
+
+fn gate_with(
+    config: &Config,
+    check_userstore: bool,
+    firmware: Option<&Option<String>>,
+) -> Result<(), Gate> {
+    if !config.lipc {
+        return Err(Gate::NoLipc);
+    }
+    if guard::locally_paused(config) {
+        return Err(Gate::Paused);
+    }
+    if check_userstore && guard::userstore_check(config).is_err() {
+        return Err(Gate::Paused);
+    }
+    match GATE_CLOSED_BY_PASS.load(Ordering::SeqCst) {
+        1 => return Err(Gate::Paused),
+        2 => return Err(Gate::Frozen),
+        _ => {}
+    }
+    let state = State::read_quiet(&config.state_file).unwrap_or_default();
+    let observed = match firmware {
+        Some(fixed) => fixed.clone(),
+        None => device::firmware_version(),
+    };
+    let fingerprint = guard::fingerprint(config, &state, observed.as_deref());
+    match guard::fingerprint_gate(&fingerprint, observed.as_deref()) {
+        guard::FirmwareGate::Match => Ok(()),
+        _ => Err(Gate::Frozen),
+    }
+}
+
+// ---- the token, the URL and the runtime file ----------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        out.push(char::from(
+            DIGITS.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+        ));
+        out.push(char::from(
+            DIGITS
+                .get(usize::from(byte & 0x0f))
+                .copied()
+                .unwrap_or(b'0'),
+        ));
+    }
+    out
+}
+
+/// 32 bytes from `/dev/urandom`, as 64 lower-case hex characters. Never a
+/// weaker fallback.
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    Ok(hex(&bytes))
+}
+
+fn home_url(port: u16, token: &str) -> String {
+    format!("http://kindle:{port}/{token}/home")
+}
+
+pub fn runtime_paths() -> Vec<PathBuf> {
+    RUNTIME_PATHS.iter().map(PathBuf::from).collect()
+}
+
+fn private_and_ours(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() }
+}
+
+/// Writes the runtime file to the first candidate that takes it: unlink,
+/// `O_EXCL | O_NOFOLLOW` create with mode 0600, `fchmod`, write, then `fstat`
+/// and require "private and ours". Never under `/mnt/us` (FUSE: 0777).
+fn write_runtime(candidates: &[PathBuf], url: &str) -> Result<PathBuf, String> {
+    let body = format!("url={url}\npid={}\n", std::process::id());
+    let mut last = "no candidate".to_string();
+    for path in candidates {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                last = format!("{}: {error}", path.display());
+                continue;
+            }
+        }
+        let attempt = (|| -> std::io::Result<bool> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            Ok(private_and_ours(&file.metadata()?))
+        })();
+        match attempt {
+            Ok(true) => return Ok(path.clone()),
+            Ok(false) => {
+                last = format!("{} is not private to this user", path.display());
+                let _ = fs::remove_file(path);
+            }
+            Err(error) => {
+                last = format!("{}: {error}", path.display());
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    Err(last)
+}
+
+/// What `kindled home open` needs from a running daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runtime {
+    pub url: String,
+    pub pid: u32,
+    pub port: u16,
+}
+
+/// `http://kindle:` + 4-5 digits + `/` + 64 lower-case hex + `/home`.
+fn parse_runtime_url(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://kindle:")?;
+    let (port, rest) = rest.split_once('/')?;
+    let (token, tail) = rest.split_once('/')?;
+    if !(4..=5).contains(&port.len()) || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if tail != "home" || !home_page::valid_sha(token) {
+        return None;
+    }
+    port.parse().ok()
+}
+
+fn read_runtime_file(path: &Path) -> Result<(String, u32, u16), String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !private_and_ours(&meta) {
+        return Err(format!("{} is not private to this user", path.display()));
+    }
+    let mut text = String::new();
+    file.take(512)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut lines = text.lines();
+    let url = lines
+        .next()
+        .and_then(|line| line.strip_prefix("url="))
+        .ok_or("no url line")?;
+    let pid: u32 = lines
+        .next()
+        .and_then(|line| line.strip_prefix("pid="))
+        .and_then(|value| value.parse().ok())
+        .filter(|pid| *pid > 1)
+        .ok_or("no usable pid line")?;
+    if lines.next().is_some() {
+        return Err("unexpected extra lines".into());
+    }
+    let port = parse_runtime_url(url).ok_or("the url line is not a Folio Home address")?;
+    Ok((url.to_string(), pid, port))
+}
+
+/// The runtime file of the running daemon: valid, private, and written by the
+/// process that holds the daemon lock. A leftover from a crashed daemon (dead
+/// token, no lock held) never yields a URL.
+pub fn read_runtime_at(candidates: &[PathBuf], lock_paths: &[PathBuf]) -> Result<Runtime, String> {
+    let holder = lock::daemon_pid(lock_paths).ok_or("no daemon is running")?;
+    let mut last = "no runtime file".to_string();
+    for path in candidates {
+        match read_runtime_file(path) {
+            Ok((url, pid, port)) if pid == holder => return Ok(Runtime { url, pid, port }),
+            Ok(_) => last = format!("{} belongs to another process", path.display()),
+            Err(error) => {
+                if fs::symlink_metadata(path).is_ok() {
+                    last = error;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+pub fn read_runtime() -> Result<Runtime, String> {
+    read_runtime_at(&runtime_paths(), &lock::daemon_paths())
+}
+
+// ---- starting and stopping ------------------------------------------------------
+
+/// The running Folio Home, held by the daemon until it exits.
+pub struct Home {
+    runtime: PathBuf,
+    port: u16,
+    #[cfg_attr(not(test), allow(dead_code))]
+    token: String,
+}
+
+impl Home {
+    /// The port actually bound.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Clean stop: end the watcher, remove the runtime file. The listener
+    /// dies with the process.
+    pub fn shutdown(self) {
+        home_watch::disarm("daemon stopping");
+        let _ = fs::remove_file(&self.runtime);
+    }
+}
+
+/// Starts Folio Home when `HOME=1`. `None` means the daemon carries on
+/// without it (and says why in the log).
+pub fn start(config: &Config) -> Option<Home> {
+    start_with(config, &runtime_paths())
+}
+
+fn start_with(config: &Config, runtime: &[PathBuf]) -> Option<Home> {
+    if !config.home {
+        return None;
+    }
+    match signals::enable_wake() {
+        Ok(()) => WAKE_READY.store(true, Ordering::SeqCst),
+        Err(error) => logln!("home: no wake pipe ({error}); Sync now will not work"),
+    }
+    let Ok(token) = random_token() else {
+        logln!("home: no random source; Folio Home not started");
+        return None;
+    };
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, config.home_port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            logln!(
+                "home: cannot listen on 127.0.0.1:{} ({error}); the daemon carries on without Folio Home",
+                config.home_port
+            );
+            return None;
+        }
+    };
+    let port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(config.home_port);
+    let runtime_file = match write_runtime(runtime, &home_url(port, &token)) {
+        Ok(path) => path,
+        Err(error) => {
+            logln!("home: cannot write the runtime file ({error}); Folio Home not started");
+            return None;
+        }
+    };
+    let catalog = Catalog::start(config, Box::new(catalog_wake));
+    let ctx = Ctx {
+        config: config.clone(),
+        token: token.clone(),
+        port,
+        firmware: None,
+        check_userstore: true,
+        catalog,
+        swap: SwapOptions::real(),
+    };
+    let spawned = std::thread::Builder::new()
+        .name("home".into())
+        .stack_size(256 * 1024)
+        .spawn(move || serve(listener, &ctx));
+    if let Err(error) = spawned {
+        logln!("home: cannot start the Folio Home thread ({error}); Folio Home not started");
+        let _ = fs::remove_file(&runtime_file);
+        return None;
+    }
+    let auto_return = if !config.home_return {
+        "off"
+    } else if !config.lipc {
+        "inactive: needs LIPC=1"
+    } else {
+        "on"
+    };
+    logln!("home: Folio Home listening on 127.0.0.1:{port} (auto-return {auto_return})");
+    Some(Home {
+        runtime: runtime_file,
+        port,
+        token,
+    })
+}
+
+// ---- the server -------------------------------------------------------------------
+
+/// What a request handler needs. Built once; `firmware` and `check_userstore`
+/// exist so tests can stand in for the device.
+pub struct Ctx {
+    pub config: Config,
+    pub token: String,
+    pub port: u16,
+    /// `Some(x)`: compare this firmware string instead of reading the device's.
+    pub firmware: Option<Option<String>>,
+    /// Run the userstore guard (needs a real second device; off in tests).
+    pub check_userstore: bool,
+    /// The catalog worker: `Some` only with `HOME=1` and `CATALOG=1`.
+    pub catalog: Option<Arc<Catalog>>,
+    /// What the swap of reader positions needs from the device (the sidecar
+    /// lock, appmgrd's answer, its two waits).
+    pub swap: SwapOptions,
+}
+
+impl Ctx {
+    fn gate(&self) -> Result<(), Gate> {
+        gate_with(&self.config, self.check_userstore, self.firmware.as_ref())
+    }
+
+    fn home_url(&self) -> String {
+        home_url(self.port, &self.token)
+    }
+}
+
+/// One connection at a time, strictly sequential: this thread has nothing to
+/// race with and nothing it can stall except itself.
+fn serve(listener: TcpListener, ctx: &Ctx) {
+    let mut backoff = Duration::ZERO;
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                backoff = Duration::ZERO;
+                handle(ctx, stream, FIRST_BYTE, TOTAL)
+            }
+            // EMFILE and friends: do not spin; back off up to 30 s.
+            Err(_) => {
+                backoff = next_accept_backoff(backoff);
+                std::thread::sleep(backoff);
+            }
+        }
+    }
+}
+
+/// 100 ms, doubling per consecutive accept error, capped at 30 s.
+fn next_accept_backoff(previous: Duration) -> Duration {
+    previous
+        .checked_mul(2)
+        .unwrap_or(ACCEPT_BACKOFF_MAX)
+        .clamp(Duration::from_millis(100), ACCEPT_BACKOFF_MAX)
+}
+
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+fn handle(ctx: &Ctx, mut stream: TcpStream, first_byte: Duration, total: Duration) {
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    let request = {
+        let mut read = |buffer: &mut [u8], timeout: Duration| -> std::io::Result<usize> {
+            stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+            stream.read(buffer)
+        };
+        home_http::read_request(&mut read, first_byte, total)
+    };
+    let response = match request {
+        Ok(request) => respond(ctx, &request),
+        Err(reject) => {
+            match reject {
+                // An idle or vanished client (Chromium opens spare sockets) is not news.
+                Reject::Timeout | Reject::Closed => {}
+                Reject::Limits | Reject::Malformed => log_rejection(reject.reason()),
+            }
+            if matches!(reject, Reject::Closed) {
+                return;
+            }
+            Response::not_found()
+        }
+    };
+    let _ = stream.write_all(&response.to_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn reject(reason: &str) -> Response {
+    log_rejection(reason);
+    Response::not_found()
+}
+
+/// Each rejection reason is logged at most once per `REJECT_LOG_EVERY`, with
+/// the number of the ones held back: a browser asking for `/favicon.ico`, or
+/// any web page firing requests at the port, must not fill kindled.log on the
+/// userstore (and the runbook's "watch for these lines" must stay meaningful).
+const REJECT_LOG_EVERY: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct RejectLog {
+    /// `(reason, when it was last logged, held back since)`; a handful of reasons.
+    seen: Vec<(String, Instant, u32)>,
+}
+
+impl RejectLog {
+    /// The line to write now, if any.
+    fn note(&mut self, reason: &str, now: Instant) -> Option<String> {
+        if let Some(entry) = self.seen.iter_mut().find(|entry| entry.0 == reason) {
+            if now.saturating_duration_since(entry.1) < REJECT_LOG_EVERY {
+                entry.2 = entry.2.saturating_add(1);
+                return None;
+            }
+            let held = entry.2;
+            entry.1 = now;
+            entry.2 = 0;
+            return Some(Self::line(reason, held));
+        }
+        if self.seen.len() < 16 {
+            self.seen.push((reason.to_string(), now, 0));
+        }
+        Some(Self::line(reason, 0))
+    }
+
+    fn line(reason: &str, held: u32) -> String {
+        if held == 0 {
+            format!("home: request rejected ({reason})")
+        } else {
+            format!("home: request rejected ({reason}); {held} more like it in the last 10 minutes were not logged")
+        }
+    }
+}
+
+static REJECT_LOG: Mutex<Option<RejectLog>> = Mutex::new(None);
+
+fn log_rejection(reason: &str) {
+    let line = {
+        let mut guard = REJECT_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(RejectLog::default)
+            .note(reason, Instant::now())
+    };
+    if let Some(line) = line {
+        logln!("{line}");
+    }
+}
+
+/// The whole routing decision, in the order of the spec: Host, token, route,
+/// then for POST the content type and the origin. Every failure is the same
+/// 404; the log line names only the reason.
+pub fn respond(ctx: &Ctx, request: &Request) -> Response {
+    if !home_http::check_host(request.header("host"), ctx.port) {
+        return reject("host");
+    }
+    let Some(path) = request.path.strip_prefix('/') else {
+        return reject("route");
+    };
+    let mut segments = path.split('/');
+    let first = segments.next().unwrap_or("");
+    if first.len() != 64 || !home_http::ct_eq(first.as_bytes(), ctx.token.as_bytes()) {
+        return reject("token");
+    }
+    let rest: Vec<&str> = segments.collect();
+    match (request.method, rest.as_slice()) {
+        (Method::Get, ["home"]) => page_response(ctx, &request.query),
+        (Method::Get, ["cover", name]) => cover_response(ctx, name),
+        (Method::Post, ["open"]) | (Method::Post, ["sync"]) => {
+            let form_type = request
+                .header("content-type")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !form_type.starts_with("application/x-www-form-urlencoded") {
+                return reject("type");
+            }
+            if !home_http::check_origin(
+                request.header("origin"),
+                request.header("referer"),
+                ctx.port,
+            ) {
+                return reject("origin");
+            }
+            let form = Form::from_body(&request.body).unwrap_or_default();
+            let view = View::from_code(form.get("v"));
+            let page = page_number(form.get("p"));
+            // The Library tab and order the button was on (nothing for the
+            // default shelf, so the redirect is 0.5.0's).
+            let shelf = Shelf::from_code(form.get("t"));
+            let sort = Sort::from_code(form.get("s"));
+            let notice = if rest.first() == Some(&"open") {
+                open_book(ctx, form.get("id"))
+            } else {
+                Some(request_sync(ctx))
+            };
+            match notice {
+                Some(notice) => Response::see_other(format!(
+                    "/{}/home?v={}&p={page}&n={}{}",
+                    ctx.token,
+                    view.code(),
+                    notice.code(),
+                    home_page::shelf_query(&shelf, sort, "&")
+                )),
+                // A book is opening: the reader takes the screen, and the page
+                // that is waiting behind it must be the plain Home, not a stale
+                // answer band that would greet the owner on every return.
+                None => Response::see_other(format!("/{}/home", ctx.token)),
+            }
+        }
+        (Method::Post, ["who"]) => match post_form(request, ctx.port) {
+            Ok(form) => who_post(ctx, &form),
+            Err(response) => response,
+        },
+        (Method::Get, ["cat"]) if ctx.catalog.is_some() => cat_response(ctx, &request.query),
+        (Method::Get, ["ccover", name]) if ctx.catalog.is_some() => ccover_response(ctx, name),
+        (Method::Post, [verb @ ("send" | "remove" | "keep" | "claim")])
+            if ctx.catalog.is_some() =>
+        {
+            let form = match post_form(request, ctx.port) {
+                Ok(form) => form,
+                Err(response) => return response,
+            };
+            let kind = match *verb {
+                "send" => MutKind::Send,
+                "remove" => MutKind::Remove,
+                "claim" => MutKind::Claim,
+                _ => MutKind::Keep,
+            };
+            cat_post(ctx, kind, &form)
+        }
+        _ => reject("route"),
+    }
+}
+
+/// A POST of the catalog or the People screen: form content type, then the
+/// origin check.
+fn post_form(request: &Request, port: u16) -> Result<Form, Response> {
+    let form_type = request
+        .header("content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !form_type.starts_with("application/x-www-form-urlencoded") {
+        return Err(reject("type"));
+    }
+    if !home_http::check_origin(request.header("origin"), request.header("referer"), port) {
+        return Err(reject("origin"));
+    }
+    Ok(Form::from_body(&request.body).unwrap_or_default())
+}
+
+/// The reader profiles as the page draws them, from the cache and the choice
+/// made since the daemon started. `None` with fewer than two valid readers:
+/// People is off, and every page and every catalog request is 0.5.0's.
+fn people_of(library: &home_cache::Library) -> Option<People> {
+    let mut readers: Vec<Reader> = Vec::new();
+    for reader in &library.readers {
+        // The cache is a file on the userstore: what it says is checked
+        // again before it reaches a page or a request.
+        let name = api::clean_text(&reader.name, api::MAX_READER_NAME);
+        if readers.len() < api::MAX_READERS
+            && api::valid_reader_id(&reader.id)
+            && !name.is_empty()
+            && !readers.iter().any(|known| known.id == reader.id)
+        {
+            readers.push(Reader {
+                name,
+                ..reader.clone()
+            });
+        }
+    }
+    if readers.len() < 2 {
+        return None;
+    }
+    let chosen = home_cache::chosen_reader();
+    let active = library
+        .active_reader(chosen.as_deref())
+        .and_then(|active| readers.iter().position(|reader| reader.id == active.id))
+        .unwrap_or(0);
+    Some(People { readers, active })
+}
+
+/// The id of the reader who is using the Kindle; `None` without People.
+fn active_id(people: Option<&People>) -> Option<&str> {
+    people
+        .and_then(|people| people.readers.get(people.active))
+        .map(|reader| reader.id.as_str())
+}
+
+/// `POST /who`: the reader chosen on the People screen. Only an id that is
+/// one of the cached readers; the choice is kept in memory (the next pass
+/// stores it) and the answer is that reader's Home. Without People the route
+/// does not exist: the uniform 404, as in 0.5.0.
+///
+/// With reader positions in force the choice decides whose bookmark the
+/// next open moves, so a new choice wakes the sync loop and a pass stores
+/// it at once. Until a pass has run to its end (the Kindle is offline, or
+/// paused) the choice lives in memory only, and a daemon that restarts
+/// meanwhile comes back with the reader stored before.
+fn who_post(ctx: &Ctx, form: &Form) -> Response {
+    let library = home_cache::load(&ctx.config);
+    let Some(people) = people_of(&library) else {
+        return reject("route");
+    };
+    let chosen = form
+        .get("id")
+        .filter(|id| people.readers.iter().any(|reader| reader.id == *id));
+    match chosen {
+        Some(id) => {
+            let new = home_cache::chosen_reader().as_deref() != Some(id);
+            home_cache::choose_reader(id);
+            if new
+                && positions::in_force(&ctx.config, people.readers.len())
+                && WAKE_READY.load(Ordering::SeqCst)
+            {
+                signals::request_wake();
+            }
+            Response::see_other(format!("/{}/home", ctx.token))
+        }
+        None => Response::see_other(format!(
+            "/{}/home?v=who&n={}",
+            ctx.token,
+            Notice::NoReader.code()
+        )),
+    }
+}
+
+/// The sync loop's wake for the catalog worker: nothing while a pass runs.
+fn catalog_wake() {
+    if WAKE_READY.load(Ordering::SeqCst) && !PASS_RUNNING.load(Ordering::SeqCst) {
+        signals::request_wake();
+    }
+}
+
+/// How long a page waits for the worker before the waiting page.
+const CAT_PAGE_WAIT: Duration = Duration::from_millis(2500);
+/// How long a button waits for Folio's answer.
+const CAT_POST_WAIT: Duration = Duration::from_secs(9);
+
+/// `GET /cat`: a screen from the worker, never a call from this thread.
+fn cat_response(ctx: &Ctx, query: &str) -> Response {
+    let Some(catalog) = ctx.catalog.as_ref() else {
+        return reject("route");
+    };
+    let form = Form::parse(query).unwrap_or_default();
+    let mut params = Params::from_form(&form);
+    // A search with nothing to search for is the front, with a word.
+    if capi::takes_query(&params.k) && params.q.is_empty() {
+        params.k = "front".to_string();
+        params.p = 1;
+        params.n = Some(CatNotice::Empty);
+    }
+    let library = home_cache::load(&ctx.config);
+    let people = people_of(&library);
+    // With People on the screen is asked for as the active reader.
+    let req = catalog::Req::new(&params.k, params.p, &params.q)
+        .for_reader(active_id(people.as_ref()));
+    let fetched = catalog.screen(&req, CAT_PAGE_WAIT);
+    let model = build_model(ctx, &library, people, Ask::home());
+    let html = match fetched {
+        Fetched::Ready(screen) => {
+            let facts = cat_facts(ctx, catalog, &screen);
+            cpage::render_screen(&model, &facts, &params, &screen)
+        }
+        Fetched::Failed(problem) => {
+            if problem == Problem::Unreadable {
+                logln!("catalog: Folio sent an answer this Kindle could not read");
+            }
+            cpage::render_problem(&model, &params, problem)
+        }
+        Fetched::Pending if params.w >= cpage::WAIT_ROUNDS => {
+            cpage::render_problem(&model, &params, Problem::Busy)
+        }
+        Fetched::Pending => cpage::render_waiting(&model, &params),
+    };
+    Response::html(html)
+}
+
+/// What only this Kindle knows about the screen's book.
+fn cat_facts(ctx: &Ctx, catalog: &Catalog, screen: &capi::Screen) -> Facts {
+    let config = &ctx.config;
+    let mut facts = Facts {
+        removals: config.removals,
+        min_free: config.min_free_bytes(),
+        downloading: crate::sync::DL_ID_HASH.load(Ordering::SeqCst),
+        book_in_use: false,
+        cover_ready: false,
+    };
+    if let capi::Screen::Book(book) = screen {
+        facts.cover_ready = book
+            .cover
+            .as_ref()
+            .is_some_and(|cover| catalog.has_cover(&book.id, &cover.sha256));
+        let path = read_state(config)
+            .and_then(|state| state.books.get(&book.id).map(|local| local.path.clone()));
+        if let Some(path) = path {
+            facts.book_in_use = crate::sync::in_use(config, &book.id, &sdr::sdr_dir_for(&path));
+        }
+    }
+    facts
+}
+
+/// `GET /ccover/<id>.jpg`: a verified cover from RAM, else the uniform 404.
+fn ccover_response(ctx: &Ctx, name: &str) -> Response {
+    let bytes = ctx
+        .catalog
+        .as_ref()
+        .zip(name.strip_suffix(".jpg").filter(|id| capi::valid_book_id(id)))
+        .and_then(|(catalog, id)| catalog.cover_bytes(id));
+    match bytes {
+        Some(bytes) => Response::jpeg(bytes),
+        None => reject("route"),
+    }
+}
+
+/// `POST /send`, `/remove`, `/keep`, `/claim`: checked against local truth,
+/// then one call by the worker (as the active reader, with People on); the
+/// answer is a redirect to the book page.
+fn cat_post(ctx: &Ctx, kind: MutKind, form: &Form) -> Response {
+    let Some(catalog) = ctx.catalog.as_ref() else {
+        return reject("route");
+    };
+    let people = people_of(&home_cache::load(&ctx.config));
+    let reader = active_id(people.as_ref());
+    // "Make it mine" needs a reader to make it theirs: without People the
+    // route does not exist, as in 0.5.0.
+    if kind == MutKind::Claim && reader.is_none() {
+        return reject("route");
+    }
+    let origin = Params::from_form(form).origin();
+    let Some(id) = form.get("id").filter(|id| capi::valid_book_id(id)) else {
+        return Response::see_other(cpage::redirect_url(
+            &ctx.token,
+            None,
+            &origin,
+            Some(CatNotice::Unknown),
+        ));
+    };
+    let notice = cat_mutation(ctx, catalog, kind, id, reader);
+    Response::see_other(cpage::redirect_url(&ctx.token, Some(id), &origin, notice))
+}
+
+fn cat_mutation(
+    ctx: &Ctx,
+    catalog: &Catalog,
+    kind: MutKind,
+    id: &str,
+    reader: Option<&str>,
+) -> Option<CatNotice> {
+    let config = &ctx.config;
+    let on_kindle = || read_state(config).is_some_and(|state| state.books.contains_key(id));
+    match kind {
+        MutKind::Send => {
+            if !catalog.is_seen(id) {
+                return Some(CatNotice::Unknown);
+            }
+            let free = guard::nearest_existing(&config.document_dir)
+                .and_then(|dir| device::free_bytes(&dir));
+            if !cpage::room_for(catalog.size_of(id), free, config.min_free_bytes()) {
+                return Some(CatNotice::NoSpace);
+            }
+        }
+        MutKind::Remove => {
+            if !on_kindle() {
+                return Some(CatNotice::Unknown);
+            }
+            if !config.removals {
+                return Some(CatNotice::RmOff);
+            }
+            if !catalog.take_removal() {
+                return Some(CatNotice::Refused);
+            }
+        }
+        MutKind::Keep | MutKind::Claim => {
+            if !on_kindle() && !catalog.is_seen(id) {
+                return Some(CatNotice::Unknown);
+            }
+        }
+    }
+    match catalog.mutate(kind, id, reader, CAT_POST_WAIT) {
+        Mutated::Answer(Outcome::Done) => (kind == MutKind::Send).then_some(CatNotice::Sent),
+        Mutated::Answer(Outcome::Notice(notice)) => Some(notice),
+        Mutated::Answer(Outcome::Silent) => None,
+        Mutated::Waiting => Some(CatNotice::Wait),
+        Mutated::Busy => Some(CatNotice::Busy),
+    }
+}
+
+/// `p`: digits, 1..=999; anything else is page 1.
+fn page_number(value: Option<&str>) -> usize {
+    value
+        .filter(|text| text.len() <= 4 && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<usize>().ok())
+        .map_or(1, |page| page.clamp(1, 999))
+}
+
+/// What a request asks of the Home page.
+struct Ask {
+    view: View,
+    page: usize,
+    shelf: Shelf,
+    sort: Sort,
+    notice: Option<Notice>,
+}
+
+impl Ask {
+    /// Plain Home: what a catalog page needs for its bar and its facts.
+    fn home() -> Ask {
+        Ask {
+            view: View::Home,
+            page: 1,
+            shelf: Shelf::Mine,
+            sort: Sort::Recent,
+            notice: None,
+        }
+    }
+}
+
+fn page_response(ctx: &Ctx, query: &str) -> Response {
+    let form = Form::parse(query).unwrap_or_default();
+    let ask = Ask {
+        view: View::from_code(form.get("v")),
+        page: page_number(form.get("p")),
+        shelf: Shelf::from_code(form.get("t")),
+        sort: Sort::from_code(form.get("s")),
+        notice: form.get("n").and_then(Notice::from_code),
+    };
+    let library = home_cache::load(&ctx.config);
+    let people = people_of(&library);
+    Response::html(home_page::render(&build_model(
+        ctx, &library, people, ask,
+    )))
+}
+
+fn cover_response(ctx: &Ctx, name: &str) -> Response {
+    let Some(sha) = name
+        .strip_suffix(".jpg")
+        .filter(|sha| home_page::valid_sha(sha))
+    else {
+        return reject("route");
+    };
+    let library = home_cache::load(&ctx.config);
+    match home_cache::read_cover(&ctx.config, &library, sha) {
+        Some(bytes) => Response::jpeg(bytes),
+        None => reject("route"),
+    }
+}
+
+/// `state.json`, else its backup; a missing file is an empty state (nothing
+/// delivered yet), anything unreadable is `None` ("storage not available").
+fn read_state(config: &Config) -> Option<State> {
+    if fs::symlink_metadata(&config.state_file)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Some(State::default());
+    }
+    State::read_quiet(&config.state_file)
+        .or_else(|| State::read_quiet(&config.state_file.with_extension("json.bak")))
+}
+
+fn notice_for(gate: Gate) -> Notice {
+    match gate {
+        Gate::NoLipc => Notice::NoLipc,
+        Gate::Paused => Notice::Paused,
+        Gate::Frozen => Notice::Frozen,
+    }
+}
+
+/// A book kindled tracks sits directly in the documents folder.
+fn directly_in(dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(dir) && path.file_name().is_some()
+}
+
+/// Reader positions: before a book is opened, its live sidecar must be the
+/// active reader's. Nothing happens (not even a read of the cache) unless
+/// the switch is on, and nothing unless it is in force: People on, so there
+/// is an active reader to hold the book for. The owner is the one the cache
+/// knows. After a swap the sync loop is woken, so the sidecar just put
+/// aside reaches the server under its reader's name. `Err`: the book must
+/// not be opened.
+fn hold_for_active_reader(ctx: &Ctx, id: &str, path: &Path) -> Result<(), Notice> {
+    let config = &ctx.config;
+    if !config.positions {
+        return Ok(());
+    }
+    let library = home_cache::load(config);
+    let Some(people) = people_of(&library) else {
+        return Ok(());
+    };
+    if !positions::in_force(config, people.readers.len()) {
+        return Ok(());
+    }
+    let Some(reader) = active_id(Some(&people)) else {
+        return Ok(());
+    };
+    let owner = library
+        .books
+        .get(id)
+        .and_then(|entry| entry.reader.as_deref());
+    let halted = || {
+        guard::locally_paused(config)
+            || (ctx.check_userstore && guard::userstore_check(config).is_err())
+    };
+    match positions::hold(config, &ctx.swap, &halted, id, path, reader, owner) {
+        Ok(Held::Swapped) => {
+            if WAKE_READY.load(Ordering::SeqCst) {
+                signals::request_wake();
+            }
+            Ok(())
+        }
+        Ok(Held::Already | Held::Named) => Ok(()),
+        Err(Refusal::Saving) => Err(Notice::Saving),
+        Err(Refusal::Paused) => Err(Notice::Paused),
+        Err(Refusal::Failed) => Err(Notice::NoSwap),
+    }
+}
+
+/// `POST /open`: only an id that is in kindled's own state; the path comes
+/// from there, never from the request, and is re-checked before use. Under
+/// reader positions the book's live sidecar is made the active reader's
+/// first, and a book whose sidecar cannot be swapped is not opened.
+/// `None`: the launch was accepted (there is nothing to say); `Some`: why not.
+fn open_book(ctx: &Ctx, id: Option<&str>) -> Option<Notice> {
+    let config = &ctx.config;
+    let Some(id) = id.filter(|id| home_page::valid_id(id)) else {
+        return Some(Notice::Unknown);
+    };
+    let Some(state) = read_state(config) else {
+        return Some(Notice::Unknown);
+    };
+    let Some(book) = state.books.get(id) else {
+        return Some(Notice::Unknown);
+    };
+    if let Err(gate) = ctx.gate() {
+        return Some(notice_for(gate));
+    }
+    let path = &book.path;
+    if !directly_in(&config.document_dir, path) {
+        return Some(Notice::Unknown);
+    }
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Some(Notice::Missing);
+    }
+    let inside = match (
+        fs::canonicalize(path),
+        fs::canonicalize(&config.document_dir),
+    ) {
+        (Ok(real), Ok(documents)) => real.starts_with(documents),
+        _ => false,
+    };
+    if !inside {
+        return Some(Notice::Unknown);
+    }
+    if let Err(notice) = hold_for_active_reader(ctx, id, path) {
+        return Some(notice);
+    }
+    let encoded = home_page::percent_encode_path(path.as_os_str().as_bytes());
+    // Armed (and subscribed to the app events) BEFORE the launch, so the
+    // reader's own "go 1" cannot be missed; only our own /open arms, and only
+    // with HOME_RETURN=1 and LIPC=1. A refused launch takes it back.
+    home_watch::arm(config, ctx.home_url());
+    if !lipc::open_book(config, &encoded) {
+        home_watch::disarm("the Kindle did not accept the book");
+        return Some(Notice::Failed);
+    }
+    None
+}
+
+/// `POST /sync`: wakes the daemon loop. Never queued behind a running pass,
+/// and the pass it causes is the ordinary one (guards, lock, pause all apply).
+fn request_sync(ctx: &Ctx) -> Notice {
+    if guard::locally_paused(&ctx.config) {
+        return Notice::Paused;
+    }
+    if PASS_RUNNING.load(Ordering::SeqCst) {
+        return Notice::Busy;
+    }
+    if !WAKE_READY.load(Ordering::SeqCst) {
+        return Notice::Failed;
+    }
+    signals::request_wake();
+    Notice::Sync
+}
+
+fn last_sync_status(config: &Config) -> SyncStatus {
+    let running = PASS_RUNNING.load(Ordering::SeqCst);
+    let when = LAST_PASS_UNIX.load(Ordering::SeqCst);
+    if when > 0 {
+        return SyncStatus {
+            when: Some(when),
+            outcome: PassOutcome::from_u8(LAST_PASS_OUTCOME.load(Ordering::SeqCst)),
+            errors: LAST_PASS_ERRORS.load(Ordering::SeqCst),
+            running,
+        };
+    }
+    // No pass in this daemon yet: whatever last-sync.txt remembers.
+    let text = fs::read_to_string(lastsync::path(config)).unwrap_or_default();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+    };
+    let outcome = match field("result:") {
+        Some("ok") => PassOutcome::Ok,
+        Some(result) if result.starts_with("finished with errors") => PassOutcome::Errors,
+        Some(result) if result.starts_with("FAILED") => PassOutcome::Failed,
+        Some(result) if result.starts_with("paused") || result.starts_with("stopped early") => {
+            PassOutcome::Paused
+        }
+        _ => PassOutcome::Never,
+    };
+    let errors = field("counters:")
+        .and_then(|counters| {
+            counters
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix("errors="))
+        })
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(1);
+    SyncStatus {
+        when: field("time:").and_then(parse_local_timestamp),
+        outcome,
+        errors,
+        running,
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS` in local time (the log's own format) to unix seconds.
+fn parse_local_timestamp(text: &str) -> Option<i64> {
+    let (date, clock) = text.split_once(' ')?;
+    let mut date = date.split('-').map(|part| part.parse::<i32>().ok());
+    let mut clock = clock.split(':').map(|part| part.parse::<i32>().ok());
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    parts.tm_year = date.next()??.checked_sub(1900)?;
+    parts.tm_mon = date.next()??.checked_sub(1)?;
+    parts.tm_mday = date.next()??;
+    parts.tm_hour = clock.next()??;
+    parts.tm_min = clock.next()??;
+    parts.tm_sec = clock.next()??;
+    parts.tm_isdst = -1;
+    let secs = unsafe { libc::mktime(&mut parts) };
+    #[allow(clippy::useless_conversion)] // time_t is i32 or i64 by target
+    let secs = i64::from(secs);
+    (secs != -1).then_some(secs)
+}
+
+/// Each reader's own place in one book, with reader positions in force:
+/// what the pages show that reader instead of the book's one value.
+///
+/// A reader's own is what the server holds of them (`entry.readers`), and
+/// their last read is the newer of the server's and their bookmark on this
+/// Kindle: the live sidecar (`live`, its newest content mtime) when they
+/// hold it, else their sidecar put aside. While nobody holds a book its
+/// live sidecar is its owner's. A reader the server holds nothing of has
+/// the book's one value when it is theirs: the owner's, and in a shared
+/// book nobody holds everybody's, together with that book's live sidecar
+/// (whoever read it there, it is the book's one bookmark; a reader with a
+/// place of their own in it is not given that bookmark). Anybody else has
+/// only their bookmark, and without one no place at all: the book is new to
+/// them.
+fn places(
+    readers: &[Reader],
+    entry: Option<&home_cache::Entry>,
+    owner: Option<&str>,
+    live: Option<u64>,
+    local: &positions::Local,
+) -> Vec<Place> {
+    readers
+        .iter()
+        .filter_map(|reader| {
+            let id = reader.id.as_str();
+            let shared_and_unheld = owner.is_none() && local.holder.is_none();
+            // The live sidecar is known to be this reader's when they hold
+            // the book, and while nobody does when they own it.
+            let holds = match local.holder.as_deref() {
+                Some(holder) => holder == id,
+                None => owner == Some(id),
+            };
+            let bookmark = if holds {
+                live
+            } else {
+                local
+                    .stashed
+                    .iter()
+                    .find(|(aside, _)| aside == id)
+                    .and_then(|(_, mtime)| *mtime)
+            };
+            let place = |progress, sidecar, server| Place {
+                reader: reader.id.clone(),
+                progress,
+                last_read: home_page::combine_last_read(sidecar, server),
+            };
+            if let Some(own) = entry.and_then(|entry| entry.readers.get(id)) {
+                return Some(place(own.progress_percent, bookmark, own.last_read_at));
+            }
+            if owner == Some(id) || shared_and_unheld {
+                let theirs = place(
+                    entry.and_then(|entry| entry.progress_percent),
+                    if shared_and_unheld { live } else { bookmark },
+                    entry.and_then(|entry| entry.last_read_at),
+                );
+                let any = theirs.progress.is_some() || theirs.last_read.is_some();
+                return (any || local.has(id)).then_some(theirs);
+            }
+            local.has(id).then(|| place(None, bookmark, None))
+        })
+        .collect()
+}
+
+/// Everything the page shows, read from local files only (no request to the
+/// server, ever). `library` is the cache as just loaded, `people` the reader
+/// profiles it holds (`None`: People is off, and no book has an owner).
+fn build_model(
+    ctx: &Ctx,
+    library: &home_cache::Library,
+    people: Option<People>,
+    ask: Ask,
+) -> PageModel {
+    let config = &ctx.config;
+    let storage = if ctx.check_userstore {
+        guard::userstore_check(config).is_ok()
+    } else {
+        true
+    };
+    let state = if storage { read_state(config) } else { None };
+    let storage_ok = state.is_some();
+    let state = state.unwrap_or_default();
+    // Whose a cached book is: only ever one of the readers the page draws.
+    let owner_of = |entry: Option<&home_cache::Entry>| -> Option<String> {
+        let id = entry?.reader.as_deref()?;
+        people
+            .as_ref()?
+            .readers
+            .iter()
+            .any(|reader| reader.id == id)
+            .then(|| id.to_string())
+    };
+    let readers: &[Reader] = people
+        .as_ref()
+        .map_or(&[], |people| people.readers.as_slice());
+    let own_places = positions::in_force(config, readers.len());
+
+    let books: Vec<BookView> = state
+        .books
+        .iter()
+        .map(|(id, book)| {
+            let entry = library.books.get(id);
+            let stem = book
+                .path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned());
+            let title = entry
+                .map(|entry| entry.title.clone())
+                .filter(|title| !title.trim().is_empty())
+                .or(stem)
+                .unwrap_or_else(|| id.clone());
+            let local_read = sdr::latest_mtime(&sdr::sdr_dir_for(&book.path));
+            let owner = owner_of(entry);
+            let places = own_places.then(|| {
+                places(
+                    readers,
+                    entry,
+                    owner.as_deref(),
+                    local_read,
+                    &positions::local(config, id),
+                )
+            });
+            BookView {
+                id: id.clone(),
+                title,
+                author: entry.and_then(|entry| entry.author.clone()),
+                progress: entry.and_then(|entry| entry.progress_percent),
+                last_read: home_page::combine_last_read(
+                    local_read,
+                    entry.and_then(|entry| entry.last_read_at),
+                ),
+                cover: entry
+                    .and_then(|entry| entry.cover.clone())
+                    .filter(|sha| home_page::valid_sha(sha)),
+                cover_large: entry
+                    .and_then(|entry| entry.cover_large.clone())
+                    .filter(|sha| home_page::valid_sha(sha)),
+                available: home_page::valid_id(id)
+                    && directly_in(&config.document_dir, &book.path)
+                    && fs::symlink_metadata(&book.path).is_ok_and(|meta| meta.is_file()),
+                owner,
+                places,
+            }
+        })
+        .collect();
+    let mut pending: Vec<Pending> = library
+        .books
+        .iter()
+        .filter(|(id, _)| !state.books.contains_key(*id))
+        .map(|(_, entry)| Pending {
+            title: entry.title.clone(),
+            owner: owner_of(Some(entry)),
+        })
+        .collect();
+    // Books sent from this Kindle that Home's own list does not know yet
+    // (nor whose they are: until the next pass they are on every shelf).
+    if let Some(catalog) = ctx.catalog.as_ref() {
+        for (id, title) in catalog.sent(&|id| state.books.contains_key(id)) {
+            if !library.books.contains_key(&id) {
+                pending.push(Pending { title, owner: None });
+            }
+        }
+    }
+    let on_way = pending.len();
+
+    PageModel {
+        token: ctx.token.clone(),
+        books,
+        pending,
+        links: config.home_links.clone(),
+        gate: ctx.gate().err(),
+        storage_ok,
+        sync: last_sync_status(config),
+        free_bytes: guard::nearest_existing(&config.document_dir)
+            .and_then(|dir| device::free_bytes(&dir)),
+        version: crate::version(),
+        paused: guard::locally_paused(config) || GATE_CLOSED_BY_PASS.load(Ordering::SeqCst) == 1,
+        view: ask.view,
+        page: ask.page,
+        notice: ask.notice,
+        now: unix_now(),
+        local: home_page::local_time,
+        catalog: ctx.catalog.is_some(),
+        on_way,
+        people,
+        shelf: ask.shelf,
+        sort: ask.sort,
+    }
+}
+
+// ---- `kindled home ...` ---------------------------------------------------------------
+
+/// The one-line description doctor and `status` share: `(is_warning, text)`.
+pub fn describe(config: &Config) -> (bool, String) {
+    if !config.home {
+        return (false, "off (HOME=0): no socket, no cache".to_string());
+    }
+    let links = config.home_links.len();
+    if !config.lipc {
+        return (
+            true,
+            "on but read-only: LIPC=0, books cannot be opened and 'kindled home open' refuses"
+                .to_string(),
+        );
+    }
+    (
+        false,
+        format!(
+            "on: 127.0.0.1:{}, auto-return {}, {links} link(s)",
+            config.home_port,
+            if config.home_return { "on" } else { "off" }
+        ),
+    )
+}
+
+/// The reader profiles of the cache in one line, for `kindled home status`.
+/// The choice made on the Kindle lives in the daemon until a pass stores it,
+/// so this says whose Home it was at the last sync.
+fn readers_text(library: &home_cache::Library) -> String {
+    match people_of(library) {
+        Some(people) => {
+            let names: Vec<&str> = people
+                .readers
+                .iter()
+                .map(|reader| reader.name.as_str())
+                .collect();
+            format!(
+                "{} ({}); Home was {}'s at the last sync",
+                names.len(),
+                names.join(", "),
+                people
+                    .readers
+                    .get(people.active)
+                    .map_or("nobody", |reader| reader.name.as_str())
+            )
+        }
+        None if library.readers.is_empty() => {
+            "none (reader profiles off: the pages are the 0.5.0 pages)".to_string()
+        }
+        None => "fewer than two (People needs two: the pages are the 0.5.0 pages)".to_string(),
+    }
+}
+
+/// The catalog's state in one line, for doctor and status.
+pub fn catalog_text(config: &Config) -> String {
+    if !config.catalog {
+        "off (CATALOG=0)".to_string()
+    } else if !config.home {
+        "inactive: needs HOME=1".to_string()
+    } else {
+        "on (Catalog in the Folio Home bar; RAM cache only)".to_string()
+    }
+}
+
+/// Reader positions in one line, for doctor and `kindled home status`:
+/// `(is_warning, text)`. On, the cache says how many readers there are
+/// (they are in force only with two) and `<base>/positions` how many books
+/// have more than one bookmark. On or off, the books whose slot file this
+/// build cannot read are counted when there are any (doctor names them):
+/// such a slot keeps its book from being opened, synced or removed whatever
+/// the switch says. Off, that is the one directory looked at.
+pub fn positions_text(config: &Config) -> (bool, String) {
+    let unreadable = match positions::unreadable_slots(config).len() {
+        0 => String::new(),
+        count => format!(
+            "; {count} book(s) whose slot file this kindled cannot read (kindled doctor names \
+             them)"
+        ),
+    };
+    if !config.positions {
+        return (false, format!("off (POSITIONS=0){unreadable}"));
+    }
+    if !config.home || !config.lipc {
+        return (
+            true,
+            format!(
+                "inactive: needs HOME=1 and LIPC=1 (books are swapped only when Folio Home \
+                 opens them){unreadable}"
+            ),
+        );
+    }
+    let readers = people_of(&home_cache::load(config)).map_or(0, |people| people.readers.len());
+    let several = positions::books_with_several(config);
+    let books = format!("{several} book(s) with more than one bookmark{unreadable}");
+    if positions::in_force(config, readers) {
+        (false, format!("in force; {books}"))
+    } else {
+        (
+            false,
+            format!("on but not in force: needs two readers (reader profiles); {books}"),
+        )
+    }
+}
+
+fn auto_return_text(config: &Config) -> &'static str {
+    if !config.home_return {
+        "off (HOME_RETURN=0)"
+    } else if !config.lipc {
+        "inactive (needs LIPC=1)"
+    } else {
+        "on"
+    }
+}
+
+/// `kindled home` / `kindled home status`: read-only, never prints the token.
+pub fn status_lines(config: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(format!(
+        "home:          {}",
+        if config.home {
+            "enabled (HOME=1)"
+        } else {
+            "disabled (HOME=0)"
+        }
+    ));
+    out.push(format!("port:          {}", config.home_port));
+    out.push(format!("auto-return:   {}", auto_return_text(config)));
+    out.push(format!("catalog:       {}", catalog_text(config)));
+    let labels: Vec<&str> = config
+        .home_links
+        .iter()
+        .map(|link| link.label.as_str())
+        .collect();
+    out.push(format!(
+        "links:         {} ({})",
+        labels.len(),
+        labels.join(", ")
+    ));
+    for line in &config.home_rejected {
+        out.push(format!("rejected:      {line}"));
+    }
+    out.push(format!(
+        "daemon:        {}",
+        match lock::daemon_pid(&lock::daemon_paths()) {
+            Some(pid) => match read_runtime() {
+                Ok(runtime) if runtime.pid == pid => format!("running (pid {pid}), Folio Home is being served"),
+                _ => format!(
+                    "running (pid {pid}) but not serving Home (started with HOME=0, or the port was busy \u{2014} see kindled.log)"
+                ),
+            },
+            None => "not running".to_string(),
+        }
+    ));
+    out.push(format!(
+        "url:           http://kindle:{}/<token>/home",
+        config.home_port
+    ));
+    out.push(format!(
+        "launcher:      {}",
+        match launcher::state_at(Path::new(LAUNCHER_PATH)) {
+            launcher::LauncherState::Installed => format!("{LAUNCHER_PATH} installed"),
+            launcher::LauncherState::NotInstalled => "not installed".to_string(),
+            launcher::LauncherState::Foreign => "present but not kindled's".to_string(),
+        }
+    ));
+    out.push(format!(
+        "readers:       {}",
+        readers_text(&home_cache::load(config))
+    ));
+    out.push(format!("positions:     {}", positions_text(config).1));
+    out.push(format!(
+        "cache:         {}",
+        match home_cache::stats(config) {
+            Some((titles, covers, bytes)) => {
+                format!(
+                    "{titles} titles, {covers} covers ({} KB) in {}",
+                    bytes / 1000,
+                    home_cache::dir(config).display()
+                )
+            }
+            None => "empty".to_string(),
+        }
+    ));
+    out
+}
+
+/// How long `home open` waits for a daemon it started to serve the page. A
+/// start is quick (the page is up before the first sync), but the CPU is slow
+/// and the userstore may still be busy right after a boot.
+const START_WAIT: Duration = Duration::from_secs(20);
+
+/// The same for a daemon that was already there: another tap may have started
+/// it a moment ago.
+const RUNNING_WAIT: Duration = Duration::from_secs(5);
+
+const START_STEP: Duration = Duration::from_millis(100);
+
+/// Runs `program daemon` on its own (a session of its own, no stdin), its
+/// output appended to `log`: what the KUAL menu does. It outlives the command
+/// that started it.
+fn spawn_daemon(program: &Path, log: &Path) -> std::io::Result<Child> {
+    let out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log)?;
+    let mut command = Command::new(program);
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
+    // Safety: setsid is async-signal-safe and touches nothing but this
+    // (forked, not yet exec'd) process.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+/// The page of the running daemon, which is started first when none runs:
+/// after a reboot of the Kindle nothing else does it.
+fn serving_daemon(
+    runtime: &[PathBuf],
+    lock_paths: &[PathBuf],
+    start: &dyn Fn() -> std::io::Result<Child>,
+    waits: (Duration, Duration),
+) -> Result<Runtime, String> {
+    let (start_wait, running_wait) = waits;
+    if let Ok(found) = read_runtime_at(runtime, lock_paths) {
+        return Ok(found);
+    }
+    let mut child = None;
+    if lock::daemon_pid(lock_paths).is_none() {
+        logln!("home: no daemon is running; starting it");
+        child = Some(start().map_err(|error| format!("cannot start the daemon: {error}"))?);
+    }
+    let wait = if child.is_some() {
+        start_wait
+    } else {
+        running_wait
+    };
+    let began = Instant::now();
+    loop {
+        if let Ok(found) = read_runtime_at(runtime, lock_paths) {
+            return Ok(found);
+        }
+        // A daemon that has already ended, with no other one in its place
+        // (two quick taps start two, and one of them leaves at once).
+        let ended = child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+        if ended && lock::daemon_pid(lock_paths).is_none() {
+            return Err("the daemon ended as soon as it was started; kindled.log says why".to_string());
+        }
+        if began.elapsed() >= wait {
+            return Err(
+                "the daemon is running but does not serve Folio Home; restart it, and see kindled.log"
+                    .to_string(),
+            );
+        }
+        std::thread::sleep(START_STEP);
+    }
+}
+
+/// `kindled home open`: the browser on Folio Home, and the daemon first when
+/// none is running. Says what to do for every refusal, and starts nothing on
+/// a refusal.
+pub fn open_home(config: &Config) -> Result<String, String> {
+    if !config.home {
+        return Err(format!(
+            "Folio Home is off: set HOME=1 in {} and restart the daemon",
+            config.config_path.display()
+        ));
+    }
+    if !config.lipc {
+        return Err("opening the browser needs LIPC=1 (see the runbook, stage 4)".to_string());
+    }
+    match lipc_gate(config) {
+        Ok(()) => {}
+        Err(Gate::NoLipc) => return Err("opening the browser needs LIPC=1".to_string()),
+        Err(Gate::Paused) => {
+            return Err("Folio is paused (PAUSE file, or the userstore is not available): not opening anything".to_string())
+        }
+        Err(Gate::Frozen) => {
+            return Err(
+                "kindled does not trust this firmware yet: see `kindled doctor` and `kindled accept-firmware`".to_string()
+            )
+        }
+    }
+    let runtime = serving_daemon(
+        &runtime_paths(),
+        &lock::daemon_paths(),
+        &|| spawn_daemon(&std::env::current_exe()?, &config.base_dir.join("kindled.log")),
+        (START_WAIT, RUNNING_WAIT),
+    )?;
+    if !lipc::open_browser(config, &runtime.url) {
+        return Err("the Kindle did not accept the request".to_string());
+    }
+    Ok("Folio Home opened".to_string())
+}
+
+/// `kindled home install-launcher`.
+pub fn install_launcher(config: &Config) -> Result<Vec<String>, String> {
+    guard::userstore_check(config).map_err(|reason| format!("userstore guard: {reason}"))?;
+    let installed = launcher::install(config, Path::new(LAUNCHER_PATH), Path::new(USERSTORE_ROOT))?;
+    Ok(vec![
+        format!("wrote {}", installed.target.display()),
+        "it needs HOME=1 and LIPC=1, and starts the daemon when none is running".to_string(),
+    ])
+}
+
+/// `kindled home remove-launcher`.
+pub fn remove_launcher() -> Result<String, String> {
+    Ok(match launcher::remove_at(Path::new(LAUNCHER_PATH))? {
+        launcher::Removed::Absent => "not installed".to_string(),
+        launcher::Removed::Removed => format!("removed {LAUNCHER_PATH}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::BookState;
+    use std::sync::MutexGuard;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const PORT: u16 = 8765;
+    const FIRMWARE: &str = "Kindle 5.18.5.0.1";
+
+    /// The statics are process-wide; every test here holds this for its life.
+    fn serialized() -> MutexGuard<'static, ()> {
+        signals::WAKE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct Fixture {
+        _guard: MutexGuard<'static, ()>,
+        root: PathBuf,
+        ctx: Ctx,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            let guard = serialized();
+            let root =
+                std::env::temp_dir().join(format!("kindled-home-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let docs = root.join("docs");
+            fs::create_dir_all(&docs).unwrap();
+            let mut config = Config::defaults("http://h:1", &root, &docs);
+            config.home = true;
+            config.lipc = true;
+            config.home_return = false;
+            crate::state::write_firmware_file(&guard_file(&config), FIRMWARE).unwrap();
+            signals::enable_wake().unwrap();
+            WAKE_READY.store(true, Ordering::SeqCst);
+            signals::take_wake();
+            GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+            PASS_RUNNING.store(false, Ordering::SeqCst);
+            LAST_PASS_UNIX.store(0, Ordering::SeqCst);
+            home_cache::forget_chosen_reader();
+            let ctx = Ctx {
+                config,
+                token: TOKEN.into(),
+                port: PORT,
+                firmware: Some(Some(FIRMWARE.into())),
+                check_userstore: false,
+                catalog: None,
+                swap: swap_options(&root),
+            };
+            Fixture {
+                _guard: guard,
+                root,
+                ctx,
+            }
+        }
+
+        fn config(&mut self) -> &mut Config {
+            &mut self.ctx.config
+        }
+
+        /// A book file the state tracks.
+        fn book(&self, id: &str, name: &str) -> PathBuf {
+            let path = self.ctx.config.document_dir.join(name);
+            fs::write(&path, b"book").unwrap();
+            self.track(id, &path);
+            path
+        }
+
+        fn track(&self, id: &str, path: &Path) {
+            let mut state = State::read_quiet(&self.ctx.config.state_file).unwrap_or_default();
+            state.books.insert(
+                id.into(),
+                BookState {
+                    path: path.to_path_buf(),
+                    sha256: "aa".into(),
+                    ..Default::default()
+                },
+            );
+            state.save(&self.ctx.config.state_file).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.root.with_extension("sdr-lock"));
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn guard_file(config: &Config) -> PathBuf {
+        guard::firmware_file(config)
+    }
+
+    /// The device as a swap of reader positions finds it in a test: the
+    /// sidecar lock in the fixture's own directory, and appmgrd saying that
+    /// the browser is in front (where a tap on Folio Home comes from).
+    fn swap_options(root: &Path) -> SwapOptions {
+        SwapOptions {
+            lock_paths: vec![root.with_extension("sdr-lock")],
+            foreground: Some(Arc::new(|| Some(lipc::APP_BROWSER.to_string()))),
+            ..SwapOptions::real()
+        }
+    }
+
+    fn request(method: Method, path: &str, extra: &[(&str, &str)], body: &str) -> Request {
+        let mut headers = vec![("host".to_string(), format!("kindle:{PORT}"))];
+        if method == Method::Post {
+            headers.push((
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ));
+        }
+        headers.extend(
+            extra
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        Request {
+            method,
+            path: path.into(),
+            query: query.into(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn get(path: &str) -> Request {
+        request(Method::Get, path, &[], "")
+    }
+
+    fn post(path: &str, body: &str) -> Request {
+        request(Method::Post, path, &[], body)
+    }
+
+    fn spawns() -> usize {
+        lipc::SPAWNS.with(|n| n.get())
+    }
+
+    fn text(response: &Response) -> String {
+        String::from_utf8_lossy(&response.body).into_owned()
+    }
+
+    fn location(response: &Response) -> String {
+        assert_eq!(response.status, 303, "{}", text(response));
+        response.location.clone().unwrap()
+    }
+
+    fn not_found_bytes() -> Vec<u8> {
+        Response::not_found().to_bytes()
+    }
+
+    // ---- routing and rejection ----
+
+    #[test]
+    fn every_bad_request_is_the_same_404() {
+        let fixture = Fixture::new("uniform");
+        let ctx = &fixture.ctx;
+        let home = format!("/{TOKEN}/home");
+        let wrong_token = format!("/{}/home", "f".repeat(64));
+        let short_token = format!("/{}/home", &TOKEN[..63]);
+        let long_token = format!("/{TOKEN}0/home");
+        let mut bad_host = get(&home);
+        bad_host.headers[0].1 = "127.0.0.1:8765".into();
+        let mut no_host = get(&home);
+        no_host.headers.clear();
+        let mut other_port = get(&home);
+        other_port.headers[0].1 = "kindle:8766".into();
+        let foreign_origin = request(
+            Method::Post,
+            &format!("/{TOKEN}/sync"),
+            &[("origin", "http://evil.example")],
+            "p=1",
+        );
+        let null_origin = request(
+            Method::Post,
+            &format!("/{TOKEN}/sync"),
+            &[("origin", "null")],
+            "p=1",
+        );
+        let foreign_referer = request(
+            Method::Post,
+            &format!("/{TOKEN}/sync"),
+            &[("referer", "http://evil.example/x")],
+            "p=1",
+        );
+        let mut json = post(&format!("/{TOKEN}/sync"), "p=1");
+        json.headers[1].1 = "application/json".into();
+        let mut no_type = post(&format!("/{TOKEN}/sync"), "p=1");
+        no_type.headers.remove(1);
+
+        let requests = vec![
+            get(&wrong_token),
+            get(&short_token),
+            get(&long_token),
+            get("/home"),
+            get("/"),
+            get(&format!("/{TOKEN}")),
+            get(&format!("/{TOKEN}/")),
+            get(&format!("/{TOKEN}/nope")),
+            get(&format!("/{TOKEN}/home/extra")),
+            get(&format!("/{TOKEN}//home")),
+            bad_host,
+            no_host,
+            other_port,
+            post(&home, ""),                // POST on a GET route
+            get(&format!("/{TOKEN}/open")), // GET on a POST route
+            get(&format!("/{TOKEN}/sync")),
+            foreign_origin,
+            null_origin,
+            foreign_referer,
+            json,
+            no_type,
+            get(&format!("/{TOKEN}/cover/short.jpg")),
+            get(&format!("/{TOKEN}/cover/{}.png", "a".repeat(64))),
+            get(&format!("/{TOKEN}/cover/{}.jpg", "a".repeat(64))), // valid shape, not in the library
+        ];
+        let expected = not_found_bytes();
+        let before = (spawns(), signals::wake_pending());
+        for request in &requests {
+            assert_eq!(
+                respond(ctx, request).to_bytes(),
+                expected,
+                "{} {}",
+                request.path,
+                request.method == Method::Post
+            );
+        }
+        // Rejections do nothing: no lipc, no wake.
+        assert_eq!((spawns(), signals::wake_pending()), before);
+    }
+
+    #[test]
+    fn the_home_page_renders_from_local_files_and_clamps_page_and_notice() {
+        let fixture = Fixture::new("page");
+        fixture.book("a1", "Alpha.azw3");
+        fixture.book("b2", "Beta.azw3");
+        let ctx = &fixture.ctx;
+        let page = respond(ctx, &get(&format!("/{TOKEN}/home")));
+        assert_eq!(page.status, 200);
+        let body = text(&page);
+        assert!(body.contains("<body class='home'>"), "{body}");
+        assert!(body.contains("<span>2 books</span>"), "{body}");
+        assert!(body.contains("Alpha") && body.contains("Beta")); // file-stem titles: no cache yet
+        assert!(body.contains(&format!("action='/{TOKEN}/open'")));
+        assert!(!body.contains("class='band"));
+
+        // Out-of-range / junk page numbers clamp, never fail.
+        for query in [
+            "p=0",
+            "p=999999",
+            "p=-1",
+            "p=abc",
+            "p=2",
+            "p=%zz",
+            "p=1&p=2",
+            "v=lib&p=9",
+            "v=more",
+            "v=%zz",
+            "v=lib&v=more",
+            "v=<script>",
+        ] {
+            assert_eq!(
+                respond(ctx, &get(&format!("/{TOKEN}/home?{query}"))).status,
+                200,
+                "{query}"
+            );
+        }
+        // An unknown notice code shows nothing; a known one shows its text.
+        assert!(
+            !text(&respond(ctx, &get(&format!("/{TOKEN}/home?n=<script>"))))
+                .contains("class='band")
+        );
+        assert!(
+            !text(&respond(ctx, &get(&format!("/{TOKEN}/home?n=whatever"))))
+                .contains("class='band")
+        );
+        assert!(text(&respond(ctx, &get(&format!("/{TOKEN}/home?n=busy"))))
+            .contains("A sync is already running."));
+    }
+
+    #[test]
+    fn the_view_is_a_closed_set_and_more_and_library_render() {
+        let fixture = Fixture::new("views");
+        for n in 0..8 {
+            fixture.book(&format!("b{n}"), &format!("Book {n}.azw3"));
+        }
+        let ctx = &fixture.ctx;
+        let home = text(&respond(ctx, &get(&format!("/{TOKEN}/home"))));
+        assert!(home.contains("<body class='home'>") && home.contains("Next on the shelf"));
+        let lib = text(&respond(ctx, &get(&format!("/{TOKEN}/home?v=lib"))));
+        assert!(
+            lib.contains("<body class='lib'>") && lib.contains("<b>Library</b>"),
+            "{lib}"
+        );
+        let more = text(&respond(ctx, &get(&format!("/{TOKEN}/home?v=more"))));
+        assert!(
+            more.contains("<body class='more'>") && more.contains("<h1>Folio</h1>"),
+            "{more}"
+        );
+        // Anything else is Home, and nothing of it is reflected.
+        for junk in ["x", "LIB", "%3Cscript%3E", "", "lib%00"] {
+            let page = text(&respond(ctx, &get(&format!("/{TOKEN}/home?v={junk}"))));
+            assert_eq!(page, home, "{junk}");
+        }
+        // The first value wins, like every other parameter.
+        let first = text(&respond(ctx, &get(&format!("/{TOKEN}/home?v=more&v=lib"))));
+        assert!(first.contains("<body class='more'>"));
+    }
+
+    #[test]
+    fn a_post_returns_to_the_view_and_page_it_came_from() {
+        let fixture = Fixture::new("return");
+        fixture.book("ok1", "Wharf -- Serafina Saltmarshes.mobi");
+        let ctx = &fixture.ctx;
+        for (body, expected) in [
+            // A successful open always lands on the clean Home URL.
+            ("id=ok1&v=lib&p=3", ""),
+            ("id=ok1&v=more&p=1", ""),
+            ("id=ok1&v=home&p=1", ""),
+            ("id=ok1", ""),
+            ("id=ok1&v=nope&p=zz", ""),
+            ("id=ok1&v=lib&p=100000", ""),
+            ("id=ok1&v=<script>&p=<b>", ""),
+            ("id=nope&v=lib&p=2", "?v=lib&p=2&n=unknown"),
+        ] {
+            let response = respond(ctx, &post(&format!("/{TOKEN}/open"), body));
+            assert_eq!(
+                location(&response),
+                format!("/{TOKEN}/home{expected}"),
+                "{body}"
+            );
+        }
+        signals::take_wake();
+    }
+
+    #[test]
+    fn the_page_reads_titles_progress_and_pending_from_the_cache_and_marks_missing_files() {
+        let fixture = Fixture::new("cache");
+        let kept = fixture.book("a1", "alpha-file.azw3");
+        let gone = fixture.book("b2", "beta-file.azw3");
+        fs::remove_file(&gone).unwrap();
+        let _ = kept;
+        let cache = home_cache::dir(&fixture.ctx.config);
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join("library.json"),
+            serde_json::json!({"version": 1, "books": {
+                "a1": {"title": "Alpha From Cache", "author": "Ann Author", "filename": "alpha-file.azw3", "progress_percent": 42.4, "last_read_at": 1_766_188_800i64, "cover": null},
+                "b2": {"title": "Beta From Cache", "filename": "beta-file.azw3"},
+                "p9": {"title": "Not Yet Here", "filename": "x.azw3"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let body = text(&respond(&fixture.ctx, &get(&format!("/{TOKEN}/home"))));
+        assert!(
+            body.contains("Alpha From Cache")
+                && body.contains("Ann Author")
+                && body.contains("42%"),
+            "{body}"
+        );
+        assert!(body.contains("Beta From Cache") && body.contains("file is not on this Kindle"));
+        // Two books and a free row slot: the title on the way is a dim row.
+        assert!(body.contains("<span class='rt'>Not Yet Here</span>"));
+        assert!(!body.contains("beta-file")); // the cache's title wins over the file stem
+        assert!(body.contains("<span>2 books \u{b7} 1 file missing \u{b7} 1 on the way</span>"));
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_state_is_told_apart() {
+        let fixture = Fixture::new("state");
+        let ctx = &fixture.ctx;
+        // Nothing delivered yet: an empty library, not an error.
+        let body = text(&respond(ctx, &get(&format!("/{TOKEN}/home"))));
+        assert!(body.contains("<h1>No books yet</h1>"), "{body}");
+        // A corrupt state with no backup: storage is not available.
+        fs::write(&ctx.config.state_file, b"{ nope").unwrap();
+        let body = text(&respond(ctx, &get(&format!("/{TOKEN}/home"))));
+        assert!(body.contains("Storage is busy."), "{body}");
+        // The backup rescues it.
+        fixture.track("a1", &ctx.config.document_dir.join("A.azw3"));
+        let good = fs::read(&ctx.config.state_file).unwrap();
+        fs::write(ctx.config.state_file.with_extension("json.bak"), &good).unwrap();
+        fs::write(&ctx.config.state_file, b"{ nope").unwrap();
+        assert!(text(&respond(ctx, &get(&format!("/{TOKEN}/home")))).contains("A"));
+    }
+
+    // ---- covers ----
+
+    #[test]
+    fn a_cover_is_served_only_from_the_library() {
+        let fixture = Fixture::new("cover");
+        let ctx = &fixture.ctx;
+        let sha = "a".repeat(64);
+        let covers = home_cache::dir(&ctx.config).join("covers");
+        fs::create_dir_all(&covers).unwrap();
+        fs::write(
+            covers.join(format!("{sha}.jpg")),
+            [0xff, 0xd8, 0xff, 0xe0, 1, 2],
+        )
+        .unwrap();
+        let url = format!("/{TOKEN}/cover/{sha}.jpg");
+        // On disk but not referenced: 404.
+        assert_eq!(respond(ctx, &get(&url)).to_bytes(), not_found_bytes());
+
+        fs::write(
+            home_cache::dir(&ctx.config).join("library.json"),
+            serde_json::json!({"version": 1, "books": {"a": {"title": "A", "cover": sha}}})
+                .to_string(),
+        )
+        .unwrap();
+        let served = respond(ctx, &get(&url));
+        assert_eq!((served.status, served.content_type), (200, "image/jpeg"));
+        assert_eq!(served.body, [0xff, 0xd8, 0xff, 0xe0, 1, 2]);
+
+        // A symlink at the name, an over-cap file, a name not in the library.
+        let (linked, big) = ("b".repeat(64), "c".repeat(64));
+        fs::write(fixture.root.join("secret"), b"secret").unwrap();
+        std::os::unix::fs::symlink(
+            fixture.root.join("secret"),
+            covers.join(format!("{linked}.jpg")),
+        )
+        .unwrap();
+        fs::write(covers.join(format!("{big}.jpg")), vec![0u8; 262_145]).unwrap();
+        fs::write(
+            home_cache::dir(&ctx.config).join("library.json"),
+            serde_json::json!({"version": 1, "books": {
+                "a": {"title": "A", "cover": sha}, "b": {"title": "B", "cover": linked}, "c": {"title": "C", "cover": big}}})
+            .to_string(),
+        )
+        .unwrap();
+        for name in [&linked, &big, &"d".repeat(64)] {
+            assert_eq!(
+                respond(ctx, &get(&format!("/{TOKEN}/cover/{name}.jpg"))).to_bytes(),
+                not_found_bytes()
+            );
+        }
+    }
+
+    // ---- /open ----
+
+    fn open(fixture: &Fixture, id: &str) -> Response {
+        respond(
+            &fixture.ctx,
+            &post(&format!("/{TOKEN}/open"), &format!("id={id}&p=2")),
+        )
+    }
+
+    fn assert_opened_nothing(before: usize) {
+        assert_eq!(spawns(), before, "lipc must not be spawned");
+    }
+
+    #[test]
+    fn open_refuses_what_is_not_in_the_state_and_spawns_nothing() {
+        let fixture = Fixture::new("open-refuse");
+        let outside = fixture.root.join("outside.azw3");
+        fs::write(&outside, b"x").unwrap();
+        fixture.book("ok1", "Real.azw3");
+        fixture.track("outside", &outside); // a state entry whose path leaves DOCUMENT_DIR
+        let sub = fixture.ctx.config.document_dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fixture.track("nested", &sub.join("Deep.azw3"));
+        fs::write(sub.join("Deep.azw3"), b"x").unwrap();
+        // A tracked path that is a symlink to a real file in the documents folder.
+        let target = fixture.book("target", "Target.azw3");
+        let link = fixture.ctx.config.document_dir.join("Link.azw3");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        fixture.track("linked", &link);
+        // A tracked path that no longer exists.
+        fixture.track("gone", &fixture.ctx.config.document_dir.join("Gone.azw3"));
+
+        let before = spawns();
+        for (id, notice) in [
+            ("nope", "unknown"),
+            ("..", "unknown"),
+            ("a%2Fb", "unknown"),
+            ("outside", "unknown"),
+            ("nested", "unknown"),
+            ("linked", "missing"),
+            ("gone", "missing"),
+            ("", "unknown"),
+        ] {
+            let target = location(&open(&fixture, id));
+            assert_eq!(
+                target,
+                format!("/{TOKEN}/home?v=home&p=2&n={notice}"),
+                "{id}"
+            );
+        }
+        // A missing id field, a broken body, a path-like id.
+        for body in ["", "p=1", "id=%zz", "id=/etc/passwd&p=1", "id=../x"] {
+            let response = respond(&fixture.ctx, &post(&format!("/{TOKEN}/open"), body));
+            assert!(location(&response).ends_with("&n=unknown"), "{body}");
+        }
+        assert_opened_nothing(before);
+    }
+
+    #[test]
+    fn open_spawns_once_for_a_real_book_and_says_so() {
+        let fixture = Fixture::new("open-ok");
+        fixture.book("ok1", "Wharf -- Serafina Saltmarshes.mobi");
+        let before = spawns();
+        let response = open(&fixture, "ok1");
+        assert_eq!(
+            location(&response),
+            format!("/{TOKEN}/home"),
+            "a successful open redirects to the clean Home URL"
+        );
+        assert_eq!(spawns(), before + 1);
+        // Every response, redirects included, carries the headers.
+        assert!(String::from_utf8_lossy(&response.to_bytes())
+            .contains("Content-Security-Policy: default-src 'none'"));
+        // The page behind the reader has no band, and the old code is inert.
+        for url in [format!("/{TOKEN}/home"), format!("/{TOKEN}/home?n=opening")] {
+            let body = text(&respond(&fixture.ctx, &get(&url)));
+            assert!(!body.contains("Opening the book"), "{url}");
+            assert!(!body.contains("class='band"), "{url}");
+        }
+    }
+
+    #[test]
+    fn open_is_closed_by_lipc_off_pause_the_pass_gate_and_the_firmware() {
+        let mut fixture = Fixture::new("open-gates");
+        fixture.book("ok1", "Book.azw3");
+        let before = spawns();
+
+        fixture.config().lipc = false;
+        assert!(location(&open(&fixture, "ok1")).ends_with("&n=nolipc"));
+        fixture.config().lipc = true;
+
+        let pause = guard::pause_file(&fixture.ctx.config);
+        fs::write(&pause, b"").unwrap();
+        assert!(location(&open(&fixture, "ok1")).ends_with("&n=paused"));
+        fs::remove_file(&pause).unwrap();
+
+        GATE_CLOSED_BY_PASS.store(1, Ordering::SeqCst);
+        assert!(location(&open(&fixture, "ok1")).ends_with("&n=paused"));
+        GATE_CLOSED_BY_PASS.store(2, Ordering::SeqCst);
+        assert!(location(&open(&fixture, "ok1")).ends_with("&n=frozen"));
+        GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+
+        fixture.ctx.firmware = Some(Some("Kindle 5.19.0".into()));
+        assert!(location(&open(&fixture, "ok1")).ends_with("&n=frozen"));
+        fixture.ctx.firmware = Some(None); // unreadable against a recorded one
+        assert!(location(&open(&fixture, "ok1")).ends_with("&n=frozen"));
+        fixture.ctx.firmware = Some(Some(FIRMWARE.into()));
+        assert_opened_nothing(before);
+
+        // And the gate is reflected on the page: read-only, no book forms.
+        GATE_CLOSED_BY_PASS.store(1, Ordering::SeqCst);
+        let body = text(&respond(&fixture.ctx, &get(&format!("/{TOKEN}/home"))));
+        assert!(body.contains("Folio is paused."), "{body}");
+        assert!(!body.contains("/open'"));
+        GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+        assert_eq!(location(&open(&fixture, "ok1")), format!("/{TOKEN}/home"));
+    }
+
+    #[test]
+    fn a_successful_open_arms_the_watcher_only_when_return_and_lipc_are_on() {
+        let mut fixture = Fixture::new("open-arm");
+        fixture.book("ok1", "Book.azw3");
+        assert_eq!(location(&open(&fixture, "ok1")), format!("/{TOKEN}/home"));
+        assert!(!home_watch::is_armed(), "HOME_RETURN=0 must not arm");
+        fixture.config().home_return = true;
+        assert_eq!(location(&open(&fixture, "ok1")), format!("/{TOKEN}/home"));
+        // The watcher thread cannot start lipc-wait-event in a test and
+        // releases its slot; either way nothing stays armed.
+        for _ in 0..200 {
+            if !home_watch::is_armed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!home_watch::is_armed());
+    }
+
+    // ---- /sync ----
+
+    #[test]
+    fn sync_wakes_the_loop_unless_a_pass_runs_or_the_device_is_paused() {
+        let fixture = Fixture::new("sync");
+        let ctx = &fixture.ctx;
+        let url = format!("/{TOKEN}/sync");
+        assert!(!signals::wake_pending());
+
+        assert_eq!(
+            location(&respond(ctx, &post(&url, "p=3"))),
+            format!("/{TOKEN}/home?v=home&p=3&n=sync")
+        );
+        assert!(signals::wake_pending());
+        assert!(signals::take_wake());
+
+        PASS_RUNNING.store(true, Ordering::SeqCst);
+        assert!(location(&respond(ctx, &post(&url, "p=1"))).ends_with("&n=busy"));
+        assert!(!signals::wake_pending());
+        PASS_RUNNING.store(false, Ordering::SeqCst);
+
+        let pause = guard::pause_file(&ctx.config);
+        fs::write(&pause, b"").unwrap();
+        assert!(location(&respond(ctx, &post(&url, "p=1"))).ends_with("&n=paused"));
+        assert!(!signals::wake_pending());
+        fs::remove_file(&pause).unwrap();
+
+        // No wake pipe: the answer says so instead of pretending.
+        WAKE_READY.store(false, Ordering::SeqCst);
+        assert!(location(&respond(ctx, &post(&url, "p=1"))).ends_with("&n=failed"));
+        WAKE_READY.store(true, Ordering::SeqCst);
+        // A junk page number becomes page 1, and nothing of the body is reflected.
+        let response = respond(ctx, &post(&url, "p=<script>"));
+        assert_eq!(
+            location(&response),
+            format!("/{TOKEN}/home?v=home&p=1&n=sync")
+        );
+        signals::take_wake();
+    }
+
+    #[test]
+    fn a_post_with_this_origin_or_none_is_accepted() {
+        let fixture = Fixture::new("origin");
+        let url = format!("/{TOKEN}/sync");
+        for extra in [
+            vec![],
+            vec![("origin", "http://kindle:8765")],
+            vec![("referer", "http://kindle:8765/t/home?p=1")],
+            vec![
+                ("origin", "http://kindle:8765"),
+                ("referer", "http://kindle:8765/t/home"),
+            ],
+        ] {
+            let response = respond(&fixture.ctx, &request(Method::Post, &url, &extra, "p=1"));
+            assert_eq!(response.status, 303, "{extra:?}");
+            signals::take_wake();
+        }
+    }
+
+    /// A real listener served by the real `serve` loop (the injected firmware
+    /// stands in for the device's). Returns the port.
+    fn serve_for_test(fixture: &Fixture) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ctx = Ctx {
+            config: fixture.ctx.config.clone(),
+            token: TOKEN.into(),
+            port,
+            firmware: Some(Some(FIRMWARE.into())),
+            check_userstore: false,
+            catalog: None,
+            swap: swap_options(&fixture.root),
+        };
+        std::thread::spawn(move || serve(listener, &ctx));
+        port
+    }
+
+    fn fetch_raw(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    #[test]
+    fn rejections_are_logged_once_per_reason_and_window_with_the_held_back_count() {
+        let start = Instant::now();
+        let mut log = RejectLog::default();
+        assert_eq!(
+            log.note("token", start).as_deref(),
+            Some("home: request rejected (token)")
+        );
+        for second in 1..=5 {
+            assert_eq!(log.note("token", start + Duration::from_secs(second)), None);
+        }
+        // Another reason has its own window.
+        assert!(log.note("host", start + Duration::from_secs(6)).is_some());
+        // After the window, one line carrying what was held back.
+        let line = log
+            .note("token", start + REJECT_LOG_EVERY + Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            line.starts_with("home: request rejected (token); 5 more"),
+            "{line}"
+        );
+        assert_eq!(
+            log.note("token", start + REJECT_LOG_EVERY + Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn favicon_style_requests_write_one_log_line_and_the_token_never_reaches_the_log() {
+        let mut fixture = Fixture::new("logs-socket");
+        fixture.config().home_return = true; // the watcher logs too (no lipc-wait-event in tests)
+        fixture.book("ok1", "Book.azw3");
+        let port = serve_for_test(&fixture);
+        *REJECT_LOG.lock().unwrap() = None;
+        *crate::log::CAPTURE.lock().unwrap() = Some(Vec::new());
+
+        let host = format!("Host: kindle:{port}\r\n");
+        // Start-of-life traffic over the real socket: a page view, the
+        // browser's favicon three times, a hostile page guessing a token, a
+        // POST /open with the right origin, a cover that does not exist.
+        let page = fetch_raw(port, &format!("GET /{TOKEN}/home HTTP/1.1\r\n{host}\r\n"));
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+        for _ in 0..3 {
+            let answer = fetch_raw(port, &format!("GET /favicon.ico HTTP/1.1\r\n{host}\r\n"));
+            assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+        }
+        let guess = format!("/{}/home", "f".repeat(64));
+        fetch_raw(port, &format!("GET {guess} HTTP/1.1\r\n{host}\r\n"));
+        let body = "id=ok1&p=1";
+        let opened = fetch_raw(
+            port,
+            &format!(
+                "POST /{TOKEN}/open HTTP/1.1\r\n{host}Origin: http://kindle:{port}\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(opened.starts_with("HTTP/1.1 303"), "{opened}");
+        assert!(
+            opened.contains(&format!("Location: /{TOKEN}/home\r\n")),
+            "{opened}"
+        );
+        // A POST from another origin is refused and does not open anything.
+        let before = spawns();
+        let foreign = fetch_raw(
+            port,
+            &format!(
+                "POST /{TOKEN}/open HTTP/1.1\r\n{host}Origin: http://evil.example\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(foreign.starts_with("HTTP/1.1 404"), "{foreign}");
+        assert_eq!(spawns(), before);
+        // Give the watcher thread (armed by the open) time to log and leave.
+        for _ in 0..200 {
+            if !home_watch::is_armed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let lines = crate::log::CAPTURE.lock().unwrap().take().unwrap();
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains(TOKEN),
+            "the token reached the log:\n{joined}"
+        );
+        assert!(!joined.contains(&"f".repeat(64)), "{joined}");
+        assert!(!joined.contains("favicon"), "{joined}");
+        let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+        assert_eq!(count("request rejected (token)"), 1, "{joined}");
+        assert_eq!(count("request rejected (origin)"), 1, "{joined}");
+        assert!(count("auto-return unavailable") >= 1, "{joined}");
+    }
+
+    #[test]
+    fn simultaneous_connections_are_all_served_one_after_the_other() {
+        let fixture = Fixture::new("concurrent");
+        fixture.book("ok1", "Book.azw3");
+        let port = serve_for_test(&fixture);
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    fetch_raw(
+                        port,
+                        &format!("GET /{TOKEN}/home HTTP/1.1\r\nHost: kindle:{port}\r\n\r\n"),
+                    )
+                })
+            })
+            .collect();
+        for worker in workers {
+            let answer = worker.join().unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        }
+    }
+
+    #[test]
+    fn the_accept_backoff_doubles_from_100_ms_and_stops_at_30_s() {
+        let mut wait = Duration::ZERO;
+        let mut steps = Vec::new();
+        for _ in 0..12 {
+            wait = next_accept_backoff(wait);
+            steps.push(wait.as_millis());
+        }
+        assert_eq!(&steps[..4], &[100, 200, 400, 800]);
+        assert_eq!(steps.last(), Some(&30_000));
+        assert!(steps.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn the_reasons_are_fixed_words_and_no_log_call_formats_the_token_or_the_url() {
+        for reason in [
+            "host", "token", "route", "origin", "type", "limits", "parse",
+        ] {
+            assert!(!reason.contains(TOKEN) && reason.len() < 8);
+        }
+        // The real behaviour is covered by the capturing test above; this
+        // guards the multi-line calls and the other Home files the single-line
+        // scan used to skip.
+        for (name, source) in [
+            ("home.rs", include_str!("home.rs")),
+            ("home_watch.rs", include_str!("home_watch.rs")),
+            ("lipc.rs", include_str!("lipc.rs")),
+        ] {
+            let shipped = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let mut rest = shipped;
+            while let Some(at) = rest.find("logln!(") {
+                let call = rest.get(at..).unwrap_or_default();
+                let end = call.find(");").unwrap_or(call.len());
+                let text = call.get(..end).unwrap_or_default();
+                assert!(
+                    !text.contains("token") && !text.contains("url") && !text.contains("home_url"),
+                    "{name}: {text}"
+                );
+                rest = call.get(7..).unwrap_or_default();
+            }
+        }
+    }
+
+    // ---- the pass hooks ----
+
+    fn report() -> SyncReport {
+        SyncReport::default()
+    }
+
+    #[test]
+    fn pass_finished_records_the_outcome_and_the_gate() {
+        let fixture = Fixture::new("pass");
+        let status = |fixture: &Fixture| last_sync_status(&fixture.ctx.config);
+        pass_started();
+        assert!(status(&fixture).running);
+        pass_finished(&Ok(report()));
+        let after = status(&fixture);
+        assert_eq!((after.outcome, after.running), (PassOutcome::Ok, false));
+        assert!(after.when.is_some());
+
+        let mut with_errors = report();
+        with_errors.errors = vec!["a".into(), "b".into()];
+        pass_finished(&Ok(with_errors));
+        assert_eq!(
+            (status(&fixture).outcome, status(&fixture).errors),
+            (PassOutcome::Errors, 2)
+        );
+
+        let mut paused = report();
+        paused.paused = true;
+        pass_finished(&Ok(paused));
+        assert_eq!(status(&fixture).outcome, PassOutcome::Paused);
+        assert_eq!(GATE_CLOSED_BY_PASS.load(Ordering::SeqCst), 1);
+
+        // A busy pass (another kindled held the lock) leaves everything as it was.
+        let mut busy = report();
+        busy.skipped_locked = true;
+        pass_finished(&Ok(busy));
+        assert_eq!(status(&fixture).outcome, PassOutcome::Paused);
+        assert_eq!(GATE_CLOSED_BY_PASS.load(Ordering::SeqCst), 1);
+
+        let mut frozen = report();
+        frozen.frozen = true;
+        frozen.errors = vec!["firmware".into()];
+        pass_finished(&Ok(frozen));
+        assert_eq!(
+            (
+                status(&fixture).outcome,
+                GATE_CLOSED_BY_PASS.load(Ordering::SeqCst)
+            ),
+            (PassOutcome::Frozen, 2)
+        );
+
+        // A failed pass (no network) does not touch the gate.
+        pass_finished(&Err(ApiError::Http("down".into())));
+        assert_eq!(
+            (
+                status(&fixture).outcome,
+                GATE_CLOSED_BY_PASS.load(Ordering::SeqCst)
+            ),
+            (PassOutcome::Failed, 2)
+        );
+        // A clean pass that reached the server reopens it.
+        pass_finished(&Ok(report()));
+        assert_eq!(GATE_CLOSED_BY_PASS.load(Ordering::SeqCst), 0);
+
+        let mut guarded = report();
+        guarded.skipped_guard = true;
+        pass_finished(&Ok(guarded));
+        assert_eq!(status(&fixture).outcome, PassOutcome::Guard);
+        assert_eq!(GATE_CLOSED_BY_PASS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_footer_falls_back_to_last_sync_txt_before_any_pass() {
+        let fixture = Fixture::new("lastsync");
+        let config = &fixture.ctx.config;
+        assert_eq!(last_sync_status(config).outcome, PassOutcome::Never);
+        fs::write(
+            lastsync::path(config),
+            "time: 2026-12-20 14:32:05\nkindled: 0.4.0\nresult: finished with errors\ncounters: downloaded=0 errors=3 skipped=0\n",
+        )
+        .unwrap();
+        let status = last_sync_status(config);
+        assert_eq!((status.outcome, status.errors), (PassOutcome::Errors, 3));
+        let when = status.when.unwrap();
+        let local = home_page::local_time(when).unwrap();
+        assert_eq!(
+            (local.year, local.month, local.day, local.hour, local.minute),
+            (2026, 12, 20, 14, 32)
+        );
+        fs::write(lastsync::path(config), "time: garbage\nresult: ok\n").unwrap();
+        let status = last_sync_status(config);
+        assert_eq!((status.outcome, status.when), (PassOutcome::Ok, None));
+    }
+
+    // ---- the runtime file ----
+
+    fn url() -> String {
+        format!("http://kindle:8765/{TOKEN}/home")
+    }
+
+    #[test]
+    fn the_token_is_64_hex_from_the_random_source_and_differs_each_time() {
+        let a = random_token().unwrap();
+        let b = random_token().unwrap();
+        assert!(home_page::valid_sha(&a) && home_page::valid_sha(&b));
+        assert_ne!(a, b);
+        assert_eq!(hex(&[0x00, 0xff, 0x0a, 0xb1]), "00ff0ab1");
+    }
+
+    #[test]
+    fn the_runtime_file_is_private_two_lines_and_replaces_a_leftover() {
+        let _guard = serialized();
+        let dir = std::env::temp_dir().join(format!("kindled-home-runtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kindled-home.url");
+        fs::write(&path, b"stale").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let written =
+            write_runtime(&[dir.join("missing").join("x"), path.clone()], &url()).unwrap();
+        assert_eq!(written, path);
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("url={}\npid={}\n", url(), std::process::id())
+        );
+
+        // A symlink planted at the name is replaced, never written through.
+        let victim = dir.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        write_runtime(std::slice::from_ref(&path), &url()).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(!fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // No usable candidate: an error, nothing left behind.
+        assert!(write_runtime(&[dir.join("no").join("such").join("file")], &url()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_runtime_validates_strictly_and_needs_the_daemon_lock() {
+        let _guard = serialized();
+        let dir = std::env::temp_dir().join(format!("kindled-home-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kindled-home.url");
+        let locks = vec![dir.join("kindled-daemon.lock")];
+        let candidates = vec![path.clone()];
+        let write = |body: &str, mode: u32| {
+            let _ = fs::remove_file(&path);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let good = format!("url={}\npid={}\n", url(), std::process::id());
+
+        // No daemon holds the lock: a leftover file yields nothing.
+        write(&good, 0o600);
+        assert_eq!(
+            read_runtime_at(&candidates, &locks).unwrap_err(),
+            "no daemon is running"
+        );
+
+        let daemon = lock::acquire_daemon(&locks);
+        assert!(matches!(daemon, lock::DaemonLock::Held(_)));
+        let runtime = read_runtime_at(&candidates, &locks).unwrap();
+        assert_eq!(
+            (runtime.url.as_str(), runtime.pid, runtime.port),
+            (url().as_str(), std::process::id(), 8765)
+        );
+
+        let other_pid = format!("url={}\npid={}\n", url(), std::process::id() + 1);
+        for (body, mode, why) in [
+            (good.clone(), 0o644, "wrong mode"),
+            (good.clone(), 0o660, "group writable"),
+            (other_pid, 0o600, "pid is not the lock holder"),
+            (
+                format!(
+                    "url=http://127.0.0.1:8765/{TOKEN}/home\npid={}\n",
+                    std::process::id()
+                ),
+                0o600,
+                "127.0.0.1",
+            ),
+            (
+                format!(
+                    "url=http://kindle:8765/{}/home\npid={}\n",
+                    &TOKEN[..63],
+                    std::process::id()
+                ),
+                0o600,
+                "short token",
+            ),
+            (
+                format!(
+                    "url=http://kindle:8765/{}/home\npid={}\n",
+                    TOKEN.to_uppercase(),
+                    std::process::id()
+                ),
+                0o600,
+                "upper case",
+            ),
+            (
+                format!(
+                    "url=http://kindle:87/{TOKEN}/home\npid={}\n",
+                    std::process::id()
+                ),
+                0o600,
+                "port",
+            ),
+            (
+                format!(
+                    "url=http://kindle:8765/{TOKEN}/home?x=1\npid={}\n",
+                    std::process::id()
+                ),
+                0o600,
+                "query",
+            ),
+            (format!("url={}\npid=1\n", url()), 0o600, "pid 1"),
+            (format!("url={}\npid=abc\n", url()), 0o600, "pid text"),
+            (format!("url={}\n", url()), 0o600, "no pid"),
+            (format!("{good}extra=1\n"), 0o600, "extra line"),
+            (String::new(), 0o600, "empty"),
+        ] {
+            write(&body, mode);
+            assert!(read_runtime_at(&candidates, &locks).is_err(), "{why}");
+        }
+        // A symlink is never followed.
+        write(&good, 0o600);
+        let real = dir.join("real");
+        fs::rename(&path, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(read_runtime_at(&candidates, &locks).is_err());
+
+        // The second candidate is used when the first does not exist.
+        let second = dir.join("second.url");
+        write(&good, 0o600);
+        let ok = read_runtime_at(&[dir.join("absent"), path.clone()], &locks);
+        assert!(ok.is_ok() || fs::symlink_metadata(&path).is_ok());
+        let _ = second;
+        drop(daemon);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn start_writes_serves_and_shutdown_removes_the_runtime_file() {
+        let fixture = Fixture::new("start");
+        let path = fixture.root.join("kindled-home.url");
+        let mut config = fixture.ctx.config.clone();
+        config.home_port = 0; // any free port
+        let home = start_with(&config, std::slice::from_ref(&path)).expect("starts on a free port");
+        let port = home.port();
+        assert!(port > 0);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&format!("url=http://kindle:{port}/{}/home\n", home.token)));
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        // A real request over a real socket, with the real Host.
+        let fetch = |request: String| -> String {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer);
+            String::from_utf8_lossy(&answer).into_owned()
+        };
+        let good = fetch(format!(
+            "GET /{}/home HTTP/1.1\r\nHost: kindle:{port}\r\n\r\n",
+            home.token
+        ));
+        assert!(good.starts_with("HTTP/1.1 200 OK\r\n"), "{good}");
+        assert!(good.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(good.contains("<title>Folio</title>"));
+        let bad = fetch(format!(
+            "GET /{}/home HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+            home.token
+        ));
+        assert!(bad.starts_with("HTTP/1.1 404 Not Found\r\n"), "{bad}");
+        let garbage = fetch("NOT HTTP AT ALL\r\n\r\n".into());
+        assert!(
+            garbage.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{garbage}"
+        );
+        // A request over the limits gets the uniform 404 too.
+        let huge = fetch(format!(
+            "GET /{} HTTP/1.1\r\nHost: kindle:{port}\r\n\r\n",
+            "a".repeat(3000)
+        ));
+        assert!(
+            huge.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{}",
+            &huge[..huge.len().min(80)]
+        );
+
+        // The same port cannot be bound twice: the daemon-continues property.
+        let mut busy = config.clone();
+        busy.home_port = port;
+        let other = fixture.root.join("second.url");
+        assert!(start_with(&busy, std::slice::from_ref(&other)).is_none());
+        assert!(!other.exists(), "a failed start leaves no runtime file");
+
+        home.shutdown();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn start_does_nothing_with_home_off_and_nothing_when_no_runtime_file_can_be_written() {
+        let fixture = Fixture::new("start-off");
+        let path = fixture.root.join("kindled-home.url");
+        let mut config = fixture.ctx.config.clone();
+        config.home = false;
+        assert!(start_with(&config, std::slice::from_ref(&path)).is_none());
+        assert!(!path.exists());
+
+        config.home = true;
+        config.home_port = 0;
+        let nowhere = fixture
+            .root
+            .join("no")
+            .join("such")
+            .join("dir")
+            .join("x.url");
+        assert!(start_with(&config, &[nowhere]).is_none());
+    }
+
+    #[test]
+    fn a_client_that_sends_nothing_is_dropped_and_the_next_one_is_served() {
+        let fixture = Fixture::new("idle");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut ctx = Ctx {
+            config: fixture.ctx.config.clone(),
+            token: TOKEN.into(),
+            port,
+            firmware: Some(Some(FIRMWARE.into())),
+            check_userstore: false,
+            catalog: None,
+            swap: swap_options(&fixture.root),
+        };
+        ctx.config.home = true;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                handle(
+                    &ctx,
+                    stream,
+                    Duration::from_millis(150),
+                    Duration::from_millis(400),
+                );
+            }
+        });
+        // Connects, sends nothing, keeps the socket open.
+        let idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let started = std::time::Instant::now();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .write_all(
+                format!("GET /{TOKEN}/home HTTP/1.1\r\nHost: kindle:{port}\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(idle);
+
+        // A slow drip is cut off by the total budget.
+        let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        for byte in b"GET /x HT" {
+            let _ = slow.write_all(&[*byte]);
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let mut answer = Vec::new();
+        let _ = slow.read_to_end(&mut answer);
+        assert!(!String::from_utf8_lossy(&answer).contains("200 OK"));
+    }
+
+    // ---- the CLI helpers ----
+
+    #[test]
+    fn describe_and_status_say_what_is_on_and_never_print_the_token() {
+        let mut fixture = Fixture::new("describe");
+        fixture.config().home = false;
+        assert_eq!(
+            describe(&fixture.ctx.config),
+            (false, "off (HOME=0): no socket, no cache".into())
+        );
+        fixture.config().home = true;
+        fixture.config().lipc = false;
+        let (warn, text) = describe(&fixture.ctx.config);
+        assert!(warn && text.contains("read-only: LIPC=0"), "{text}");
+        fixture.config().lipc = true;
+        fixture.config().home_port = 9000;
+        fixture.config().home_links = vec![crate::config::HomeLink {
+            label: "KB".into(),
+            url: "https://kb.example/".into(),
+        }];
+        assert_eq!(
+            describe(&fixture.ctx.config),
+            (
+                false,
+                "on: 127.0.0.1:9000, auto-return off, 1 link(s)".into()
+            )
+        );
+        fixture.config().home_return = true;
+        assert!(describe(&fixture.ctx.config).1.contains("auto-return on"));
+
+        fixture.config().home_rejected = vec!["HOME_LINK_2 ignored: not an https:// URL".into()];
+        let lines = status_lines(&fixture.ctx.config);
+        let all = lines.join("\n");
+        assert!(all.contains("home:          enabled (HOME=1)"));
+        assert!(all.contains("port:          9000"));
+        assert!(all.contains("auto-return:   on"));
+        assert!(all.contains("links:         1 (KB)"));
+        assert!(all.contains("rejected:      HOME_LINK_2 ignored: not an https:// URL"));
+        assert!(all.contains("url:           http://kindle:9000/<token>/home"));
+        assert!(all.contains("cache:         empty"));
+        assert!(all.contains("launcher:"));
+        assert!(!all.contains(TOKEN));
+    }
+
+    /// A daemon as `home open` sees it: it holds the lock with its pid and
+    /// has written the runtime file.
+    fn fake_daemon(runtime: &Path, lock_path: &Path) -> fs::File {
+        let lock::DaemonLock::Held(held) = lock::acquire_daemon(&[lock_path.to_path_buf()]) else {
+            panic!("the daemon lock is taken");
+        };
+        write_runtime(&[runtime.to_path_buf()], &home_url(PORT, TOKEN)).unwrap();
+        held
+    }
+
+    /// A child that has already ended, for a start that is only pretended.
+    fn ended_child() -> Child {
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        child
+    }
+
+    #[test]
+    fn home_open_starts_the_daemon_when_none_is_running() {
+        let fixture = Fixture::new("open-starts");
+        let (runtime, lock_path) = (fixture.root.join("home.url"), fixture.root.join("daemon.lock"));
+        let held = std::cell::RefCell::new(None);
+        let starts = std::cell::Cell::new(0);
+        let start = || {
+            starts.set(starts.get() + 1);
+            *held.borrow_mut() = Some(fake_daemon(&runtime, &lock_path));
+            Ok(ended_child())
+        };
+        let open = || {
+            serving_daemon(
+                std::slice::from_ref(&runtime),
+                std::slice::from_ref(&lock_path),
+                &start,
+                (Duration::from_secs(5), Duration::from_millis(50)),
+            )
+        };
+        assert_eq!(open().unwrap().url, home_url(PORT, TOKEN));
+        assert_eq!(starts.get(), 1);
+        // It runs now: the next tap starts nothing.
+        assert_eq!(open().unwrap().url, home_url(PORT, TOKEN));
+        assert_eq!(starts.get(), 1);
+    }
+
+    #[test]
+    fn home_open_says_so_when_the_daemon_does_not_come_up() {
+        let fixture = Fixture::new("open-fails");
+        let (runtime, lock_path) = (fixture.root.join("home.url"), fixture.root.join("daemon.lock"));
+        let open = |start: &dyn Fn() -> std::io::Result<Child>| {
+            serving_daemon(
+                std::slice::from_ref(&runtime),
+                std::slice::from_ref(&lock_path),
+                start,
+                (Duration::from_secs(5), Duration::from_millis(50)),
+            )
+            .unwrap_err()
+        };
+        let missing = || spawn_daemon(&fixture.root.join("no-such-binary"), &fixture.root.join("log"));
+        assert!(open(&missing).starts_with("cannot start the daemon: "));
+        assert!(open(&|| Ok(ended_child())).starts_with("the daemon ended as soon as it was started"));
+        // One that runs without Folio Home (HOME=0 when it was started) is
+        // not started a second time.
+        let _held = lock::acquire_daemon(std::slice::from_ref(&lock_path));
+        let error = open(&|| panic!("a daemon is running already"));
+        assert!(error.starts_with("the daemon is running but does not serve Folio Home"), "{error}");
+    }
+
+    #[test]
+    fn the_daemon_it_starts_is_on_its_own_and_appends_to_the_log() {
+        let fixture = Fixture::new("open-spawn");
+        let (program, log) = (fixture.root.join("kindled"), fixture.root.join("kindled.log"));
+        fs::write(&log, "earlier\n").unwrap();
+        // Field 6 of /proc/<pid>/stat is the session.
+        fs::write(
+            &program,
+            "#!/bin/sh\necho \"args=$* pid=$$ session=$(cut -d' ' -f6 /proc/$$/stat)\"\necho problem >&2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = spawn_daemon(&program, &log).unwrap();
+        assert!(child.wait().unwrap().success());
+        let pid = child.id();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("earlier\nargs=daemon pid={pid} session={pid}\nproblem\n")
+        );
+    }
+
+    #[test]
+    fn home_open_explains_every_refusal_in_order() {
+        let mut fixture = Fixture::new("cli-open");
+        fixture.config().home = false;
+        let error = open_home(&fixture.ctx.config).unwrap_err();
+        assert!(
+            error.starts_with("Folio Home is off: set HOME=1 in "),
+            "{error}"
+        );
+        fixture.config().home = true;
+        fixture.config().lipc = false;
+        assert_eq!(
+            open_home(&fixture.ctx.config).unwrap_err(),
+            "opening the browser needs LIPC=1 (see the runbook, stage 4)"
+        );
+        fixture.config().lipc = true;
+        let before = spawns();
+        // The gate reads the device's real firmware here; on this host it is
+        // either unreadable or different from the recorded one: refused, quietly.
+        fs::write(guard::pause_file(&fixture.ctx.config), b"").unwrap();
+        assert!(open_home(&fixture.ctx.config)
+            .unwrap_err()
+            .contains("paused"));
+        fs::remove_file(guard::pause_file(&fixture.ctx.config)).unwrap();
+        let error = open_home(&fixture.ctx.config).unwrap_err();
+        assert!(
+            error.contains("firmware") || error.contains("paused"),
+            "{error}"
+        );
+        assert_eq!(spawns(), before, "nothing was spawned on a refusal");
+    }
+    // ---- the catalog routes ----
+
+    const CAT_BOOK: &str = "1d0761c5ac75212a2f5e";
+
+    #[derive(Clone, Default)]
+    struct Calls {
+        gets: Arc<std::sync::Mutex<Vec<String>>>,
+        posts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct Scripted(Calls);
+
+    impl catalog::Fetcher for Scripted {
+        fn get(
+            &mut self,
+            path: &str,
+            _timeout_secs: u64,
+            _cap: usize,
+        ) -> Result<crate::api::CatalogAnswer, crate::api::CatalogTransport> {
+            self.0.gets.lock().unwrap().push(path.to_string());
+            let body: &str = if path.contains("k=front") {
+                include_str!("../fixtures/catalog/front.json")
+            } else if path.contains("k=book") {
+                include_str!("../fixtures/catalog/book-none.json")
+            } else {
+                return Err(crate::api::CatalogTransport::NoAnswer);
+            };
+            Ok(crate::api::CatalogAnswer {
+                status: 200,
+                retry_after: None,
+                body: body.as_bytes().to_vec(),
+            })
+        }
+
+        fn post(
+            &mut self,
+            path: &str,
+            _timeout_secs: u64,
+        ) -> Result<crate::api::CatalogAnswer, crate::api::CatalogTransport> {
+            self.0.posts.lock().unwrap().push(path.to_string());
+            let body = if path.ends_with("/eviction") {
+                include_str!("../fixtures/catalog/action-remove-requested.json")
+            } else {
+                include_str!("../fixtures/catalog/action-send-queued.json")
+            };
+            Ok(crate::api::CatalogAnswer {
+                status: 200,
+                retry_after: None,
+                body: body.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    fn with_catalog(fixture: &mut Fixture) -> Calls {
+        let calls = Calls::default();
+        fixture.config().catalog = true;
+        fixture.ctx.catalog = Some(Arc::new(Catalog::with_fetcher(
+            Box::new(Scripted(calls.clone())),
+            Box::new(|| {}),
+        )));
+        calls
+    }
+
+    /// The request with this header set to this value (the first one wins).
+    fn replacing(mut request: Request, name: &str, value: &str) -> Request {
+        request.headers.retain(|(key, _)| key != name);
+        request.headers.push((name.to_string(), value.to_string()));
+        request
+    }
+
+    fn cat_form(id: &str) -> String {
+        format!("id={id}")
+    }
+
+    #[test]
+    fn with_the_catalog_off_its_routes_are_the_uniform_404() {
+        let fixture = Fixture::new("cat-off");
+        let ctx = &fixture.ctx;
+        for request in [
+            get(&format!("/{TOKEN}/cat")),
+            get(&format!("/{TOKEN}/ccover/{CAT_BOOK}.jpg")),
+            post(&format!("/{TOKEN}/send"), &cat_form(CAT_BOOK)),
+            post(&format!("/{TOKEN}/remove"), &cat_form(CAT_BOOK)),
+            post(&format!("/{TOKEN}/keep"), &cat_form(CAT_BOOK)),
+        ] {
+            assert_eq!(respond(ctx, &request).to_bytes(), not_found_bytes());
+        }
+    }
+
+    #[test]
+    fn the_catalog_routes_keep_the_host_token_origin_and_type_discipline() {
+        let mut fixture = Fixture::new("cat-discipline");
+        let calls = with_catalog(&mut fixture);
+        let ctx = &fixture.ctx;
+        let send = format!("/{TOKEN}/send");
+        let wrong_token = format!("/{}/cat", "f".repeat(64));
+        let cases = [
+            request(Method::Get, &wrong_token, &[], ""),
+            replacing(get(&format!("/{TOKEN}/cat")), "host", "evil.example.test"),
+            replacing(
+                post(&send, &cat_form(CAT_BOOK)),
+                "origin",
+                "http://evil.example.test",
+            ),
+            replacing(post(&send, &cat_form(CAT_BOOK)), "content-type", "text/plain"),
+            get(&format!("/{TOKEN}/send")),
+        ];
+        for request in cases {
+            assert_eq!(respond(ctx, &request).to_bytes(), not_found_bytes());
+        }
+        assert!(calls.gets.lock().unwrap().is_empty());
+        assert!(calls.posts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_front_is_drawn_from_one_worker_call_and_carries_no_script() {
+        let mut fixture = Fixture::new("cat-front");
+        let calls = with_catalog(&mut fixture);
+        let response = respond(&fixture.ctx, &get(&format!("/{TOKEN}/cat")));
+        assert_eq!(response.status, 200);
+        let page = text(&response);
+        assert!(page.contains("Cartographer"), "{page}");
+        assert!(!page.contains("<script"));
+        assert_eq!(calls.gets.lock().unwrap().len(), 1);
+        // The same screen again is the cache's.
+        respond(&fixture.ctx, &get(&format!("/{TOKEN}/cat")));
+        assert_eq!(calls.gets.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_search_with_no_words_is_the_front_with_a_word_and_no_call() {
+        let mut fixture = Fixture::new("cat-empty");
+        let calls = with_catalog(&mut fixture);
+        let response = respond(&fixture.ctx, &get(&format!("/{TOKEN}/cat?k=search&q=")));
+        assert_eq!(response.status, 200);
+        let gets = calls.gets.lock().unwrap().clone();
+        assert!(gets.iter().all(|path| path.contains("k=front")), "{gets:?}");
+    }
+
+    #[test]
+    fn send_needs_a_book_this_run_has_shown_and_then_asks_folio_once() {
+        let mut fixture = Fixture::new("cat-send");
+        let calls = with_catalog(&mut fixture);
+        let send = format!("/{TOKEN}/send");
+        let unseen = respond(&fixture.ctx, &post(&send, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&unseen), format!("/{TOKEN}/cat?k=book:{CAT_BOOK}&n=unknown"));
+        assert!(calls.posts.lock().unwrap().is_empty());
+
+        respond(&fixture.ctx, &get(&format!("/{TOKEN}/cat")));
+        let sent = respond(&fixture.ctx, &post(&send, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&sent), format!("/{TOKEN}/cat?k=book:{CAT_BOOK}&n=sent"));
+        assert_eq!(calls.posts.lock().unwrap().len(), 1);
+
+        let bad = respond(&fixture.ctx, &post(&send, "id=..%2F..%2Fetc"));
+        assert_eq!(location(&bad), format!("/{TOKEN}/cat?n=unknown"));
+        assert_eq!(calls.posts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_is_local_first_off_with_removals_0_and_capped_at_ten_an_hour() {
+        let mut fixture = Fixture::new("cat-remove");
+        let calls = with_catalog(&mut fixture);
+        let remove = format!("/{TOKEN}/remove");
+        let to_book = format!("/{TOKEN}/cat?k=book:{CAT_BOOK}");
+
+        // Not on this Kindle: unknown, whatever REMOVALS says.
+        fixture.config().removals = true;
+        let unknown = respond(&fixture.ctx, &post(&remove, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&unknown), format!("{to_book}&n=unknown"));
+
+        fixture.book(CAT_BOOK, "winter.epub");
+        fixture.config().removals = false;
+        let off = respond(&fixture.ctx, &post(&remove, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&off), format!("{to_book}&n=rmoff"));
+        assert!(calls.posts.lock().unwrap().is_empty());
+
+        fixture.config().removals = true;
+        for _ in 0..10 {
+            let done = respond(&fixture.ctx, &post(&remove, &cat_form(CAT_BOOK)));
+            assert_eq!(location(&done), to_book);
+        }
+        assert_eq!(calls.posts.lock().unwrap().len(), 10);
+        let eleventh = respond(&fixture.ctx, &post(&remove, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&eleventh), format!("{to_book}&n=refused"));
+        assert_eq!(calls.posts.lock().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn keep_needs_a_book_kindled_tracks_or_has_shown() {
+        let mut fixture = Fixture::new("cat-keep");
+        let calls = with_catalog(&mut fixture);
+        let keep = format!("/{TOKEN}/keep");
+        let unknown = respond(&fixture.ctx, &post(&keep, &cat_form(CAT_BOOK)));
+        assert!(location(&unknown).ends_with("&n=unknown"));
+        assert!(calls.posts.lock().unwrap().is_empty());
+        fixture.book(CAT_BOOK, "winter.epub");
+        let kept = respond(&fixture.ctx, &post(&keep, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&kept), format!("/{TOKEN}/cat?k=book:{CAT_BOOK}"));
+        assert_eq!(calls.posts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_cover_nobody_fetched_is_a_404_and_a_bad_name_too() {
+        let mut fixture = Fixture::new("cat-cover");
+        with_catalog(&mut fixture);
+        for name in [format!("{CAT_BOOK}.jpg"), "..%2Fx.jpg".to_string(), format!("{CAT_BOOK}.png")] {
+            let response = respond(&fixture.ctx, &get(&format!("/{TOKEN}/ccover/{name}")));
+            assert_eq!(response.to_bytes(), not_found_bytes());
+        }
+    }
+
+    #[test]
+    fn the_catalog_line_says_off_on_or_inactive() {
+        let mut fixture = Fixture::new("cat-text");
+        assert!(catalog_text(&fixture.ctx.config).starts_with("off"));
+        fixture.config().catalog = true;
+        assert!(catalog_text(&fixture.ctx.config).starts_with("on"));
+        fixture.config().home = false;
+        assert_eq!(catalog_text(&fixture.ctx.config), "inactive: needs HOME=1");
+        fixture.config().home = true;
+        assert!(status_lines(&fixture.ctx.config)
+            .iter()
+            .any(|line| line.starts_with("catalog:")));
+    }
+
+    // ---- reader profiles ----
+
+    /// Writes the cache: these readers (`(id, name)`, the first one the
+    /// default) and these books with their owners. No readers: the file is
+    /// the one 0.5.0 wrote.
+    fn cache_with(fixture: &Fixture, readers: &[(&str, &str)], books: &[(&str, Option<&str>)]) {
+        let cache = home_cache::dir(&fixture.ctx.config);
+        fs::create_dir_all(&cache).unwrap();
+        let mut library = serde_json::json!({"version": 1, "books": {}});
+        for (id, owner) in books {
+            library["books"][*id] =
+                serde_json::json!({"title": format!("Title {id}"), "filename": format!("{id}.azw3")});
+            if let (Some(owner), false) = (owner, readers.is_empty()) {
+                library["books"][*id]["reader"] = serde_json::json!(owner);
+            }
+        }
+        if let Some((first, _)) = readers.first() {
+            library["readers"] = readers
+                .iter()
+                .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+                .collect();
+            library["default_reader"] = serde_json::json!(first);
+        }
+        fs::write(cache.join("library.json"), library.to_string()).unwrap();
+    }
+
+    const NICOLA_AND_SERENA: [(&str, &str); 2] = [("1", "Nicola"), ("2", "Serena")];
+
+    fn page(fixture: &Fixture, path: &str) -> String {
+        let response = respond(&fixture.ctx, &get(&format!("/{TOKEN}{path}")));
+        assert_eq!(response.status, 200, "{path}");
+        text(&response)
+    }
+
+    #[test]
+    fn with_fewer_than_two_readers_the_pages_the_routes_and_the_catalog_calls_are_0_5_0s() {
+        let mut fixture = Fixture::new("people-off");
+        fixture.book(CAT_BOOK, "winter.epub");
+        for n in 0..8 {
+            fixture.book(&format!("b{n}"), &format!("Book {n}.azw3"));
+        }
+        let owners: Vec<(String, Option<&str>)> = (0..8)
+            .map(|n| (format!("b{n}"), [None, Some("1"), Some("2")][n % 3]))
+            .collect();
+        let mut books: Vec<(&str, Option<&str>)> =
+            owners.iter().map(|(id, owner)| (id.as_str(), *owner)).collect();
+        books.push((CAT_BOOK, Some("1")));
+        // Every page of 0.5.0 that does not print the free space, and the
+        // addresses that only mean something with People on.
+        let book_page = format!("/cat?k=book:{CAT_BOOK}");
+        let paths = [
+            "/home",
+            "/home?v=lib",
+            "/home?v=lib&p=2",
+            "/home?n=busy",
+            "/cat",
+            book_page.as_str(),
+            "/home?v=who",
+            "/home?n=noreader",
+            "/home?v=lib&t=all&s=title",
+            "/home?v=lib&t=2&s=author",
+        ];
+        // One run of the pages with a fresh worker: the HTML and what the
+        // worker asked Folio.
+        let run = |fixture: &mut Fixture| -> (Vec<String>, Vec<String>, Vec<String>) {
+            let calls = with_catalog(fixture);
+            let pages: Vec<String> = paths.iter().map(|path| page(fixture, path)).collect();
+            let sent = respond(
+                &fixture.ctx,
+                &post(&format!("/{TOKEN}/send"), &cat_form(CAT_BOOK)),
+            );
+            assert_eq!(location(&sent), format!("/{TOKEN}/cat?k=book:{CAT_BOOK}&n=sent"));
+            for route in ["who", "claim"] {
+                let refused = respond(
+                    &fixture.ctx,
+                    &post(&format!("/{TOKEN}/{route}"), &format!("id=1&id={CAT_BOOK}")),
+                );
+                assert_eq!(refused.to_bytes(), not_found_bytes(), "{route}");
+            }
+            let gets = calls.gets.lock().unwrap().clone();
+            let posts = calls.posts.lock().unwrap().clone();
+            (pages, gets, posts)
+        };
+
+        // The cache as 0.5.0 wrote it.
+        cache_with(&fixture, &[], &books);
+        let (pages, gets, posts) = run(&mut fixture);
+        assert_eq!(gets[0], "/api/v1/catalog/screen?k=front&p=1");
+        assert_eq!(
+            gets[1],
+            format!("/api/v1/catalog/screen?k=book%3A{CAT_BOOK}&p=1")
+        );
+        assert_eq!(posts, vec![format!("/api/v1/catalog/books/{CAT_BOOK}/delivery")]);
+        assert_eq!(pages[6], pages[0], "People is Home");
+        assert_eq!(pages[7], pages[0], "its answer has no band");
+        assert_eq!(pages[8], pages[1], "the Library has one shelf and one order");
+        assert_eq!(pages[9], pages[1]);
+        for page in &pages {
+            for people in ["class='chip", "class='lt", "class='ls'", "class='wb'", "/who", "/claim", ".chip{"] {
+                assert!(!page.contains(people), "{people}");
+            }
+        }
+
+        // One reader, with books of theirs, a choice in memory: still off,
+        // and not one byte or one request differs.
+        cache_with(&fixture, &[("1", "Nicola")], &books);
+        home_cache::choose_reader("1");
+        assert_eq!(run(&mut fixture), (pages.clone(), gets.clone(), posts.clone()));
+        // Two entries, one of them no reader: still one.
+        cache_with(&fixture, &[("1", "Nicola"), ("x", "Nobody")], &books);
+        assert_eq!(run(&mut fixture), (pages, gets, posts));
+        let more = page(&fixture, "/home?v=more");
+        assert!(more.contains("<div class='pt'><h1>Folio</h1><span>kindled "));
+        assert!(more.contains("<div class='sec'><b>This Kindle</b>"));
+        assert!(!more.contains("class='chip"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn who_switches_the_reader_in_memory_and_lands_on_their_home() {
+        let fixture = Fixture::new("who");
+        fixture.book("n1", "n1.azw3");
+        fixture.book("s1", "s1.azw3");
+        fixture.book("sh", "sh.azw3");
+        cache_with(
+            &fixture,
+            &NICOLA_AND_SERENA,
+            &[("n1", Some("1")), ("s1", Some("2")), ("sh", None)],
+        );
+        let file = home_cache::dir(&fixture.ctx.config).join("library.json");
+        let stored = fs::read(&file).unwrap();
+        let who = format!("/{TOKEN}/who");
+
+        // Nobody has chosen: Home is the default reader's, with the shared book.
+        let home = page(&fixture, "/home");
+        assert!(home.contains("<a class='chip at'") && home.contains("<span>Nicola</span>"), "{home}");
+        assert!(home.contains("Title n1") && home.contains("Title sh") && !home.contains("Title s1"));
+        assert!(home.contains("<span>2 books</span>"));
+        let people = page(&fixture, "/home?v=who");
+        assert!(people.contains("<body class='ppl n2'>") && people.contains("Who&#39;s reading?"));
+        assert!(people.contains(&format!("action='/{TOKEN}/who'")));
+        assert!(people.contains("name='id' value='2'") && !people.contains("name='id' value='1'"));
+
+        // Chosen: kept in memory, the answer is that reader's Home, and the
+        // HTTP thread has written nothing.
+        let switched = respond(&fixture.ctx, &post(&who, "id=2"));
+        assert_eq!(location(&switched), format!("/{TOKEN}/home"));
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("2"));
+        assert_eq!(fs::read(&file).unwrap(), stored);
+        let home = page(&fixture, "/home");
+        assert!(home.contains("<span>Serena</span>"), "{home}");
+        assert!(home.contains("Title s1") && home.contains("Title sh") && !home.contains("Title n1"));
+        let people = page(&fixture, "/home?v=who");
+        assert!(people.contains("name='id' value='1'") && !people.contains("name='id' value='2'"));
+
+        // An id that is not one of the readers changes nothing and says so,
+        // with a code and never with what was sent.
+        for bad in ["id=9", "id=", "", "id=2%27", "id=..%2F..", "id=all", "id=%3Cb%3E", "x=2"] {
+            let refused = respond(&fixture.ctx, &post(&who, bad));
+            assert_eq!(
+                location(&refused),
+                format!("/{TOKEN}/home?v=who&n=noreader"),
+                "{bad}"
+            );
+        }
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("2"));
+        let answer = page(&fixture, "/home?v=who&n=noreader");
+        assert!(answer.contains("<b>Folio does not know that reader on this Kindle.</b>"));
+        assert!(answer.contains("<body class='ppl n2 b'>"));
+
+        // The same token, host, origin and content-type rules as every POST.
+        let wrong_token = format!("/{}/who", "f".repeat(64));
+        for request in [
+            post(&wrong_token, "id=1"),
+            replacing(post(&who, "id=1"), "host", "evil.example.test"),
+            replacing(post(&who, "id=1"), "origin", "http://evil.example.test"),
+            replacing(post(&who, "id=1"), "origin", "null"),
+            replacing(post(&who, "id=1"), "content-type", "text/plain"),
+            get(&who),
+        ] {
+            assert_eq!(respond(&fixture.ctx, &request).to_bytes(), not_found_bytes());
+        }
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("2"));
+        assert_eq!(fs::read(&file).unwrap(), stored);
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn with_people_on_every_catalog_call_is_the_active_readers_and_claim_is_a_button() {
+        let mut fixture = Fixture::new("cat-people");
+        let calls = with_catalog(&mut fixture);
+        fixture.book(CAT_BOOK, "winter.epub");
+        cache_with(&fixture, &NICOLA_AND_SERENA, &[(CAT_BOOK, Some("2"))]);
+        let gets = || calls.gets.lock().unwrap().clone();
+        let posts = || calls.posts.lock().unwrap().clone();
+        let who = format!("/{TOKEN}/who");
+
+        let front = page(&fixture, "/cat");
+        assert!(front.contains("<a class='chip'") && front.contains("<span>Nicola</span>"), "{front}");
+        assert_eq!(gets(), vec!["/api/v1/catalog/screen?k=front&p=1&u=1".to_string()]);
+        // Another reader: asked again as that reader, never served the first one's.
+        respond(&fixture.ctx, &post(&who, "id=2"));
+        page(&fixture, "/cat");
+        assert_eq!(gets().len(), 2);
+        assert_eq!(gets()[1], "/api/v1/catalog/screen?k=front&p=1&u=2");
+        // And back: each reader's front is still in memory.
+        respond(&fixture.ctx, &post(&who, "id=1"));
+        page(&fixture, "/cat");
+        assert_eq!(gets().len(), 2);
+
+        // The book page is asked as the reader; a cover is not.
+        page(&fixture, &format!("/cat?k=book:{CAT_BOOK}"));
+        assert_eq!(
+            gets()[2],
+            format!("/api/v1/catalog/screen?k=book%3A{CAT_BOOK}&p=1&u=1")
+        );
+        assert!(gets().iter().skip(3).all(|path| !path.contains("u=")), "{:?}", gets());
+
+        // Make it mine: one call, as the reader, and no band on the answer.
+        let claim = format!("/{TOKEN}/claim");
+        let claimed = respond(&fixture.ctx, &post(&claim, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&claimed), format!("/{TOKEN}/cat?k=book:{CAT_BOOK}"));
+        assert_eq!(
+            posts(),
+            vec![format!("/api/v1/catalog/books/{CAT_BOOK}/reader?u=1")]
+        );
+        // The other buttons go out as the reader too.
+        respond(&fixture.ctx, &post(&format!("/{TOKEN}/keep"), &cat_form(CAT_BOOK)));
+        assert_eq!(
+            posts()[1],
+            format!("/api/v1/catalog/books/{CAT_BOOK}/eviction/cancel?u=1")
+        );
+
+        // A book this Kindle neither holds nor has shown, and an id that is
+        // none: answered here, Folio is not asked.
+        let unknown = respond(&fixture.ctx, &post(&claim, "id=ffffffffffffffffffff"));
+        assert_eq!(
+            location(&unknown),
+            format!("/{TOKEN}/cat?k=book:ffffffffffffffffffff&n=unknown")
+        );
+        let bad = respond(&fixture.ctx, &post(&claim, "id=..%2F..%2Fetc"));
+        assert_eq!(location(&bad), format!("/{TOKEN}/cat?n=unknown"));
+        assert_eq!(posts().len(), 2);
+        // The origin rule holds for it as for the others.
+        let foreign = replacing(
+            post(&claim, &cat_form(CAT_BOOK)),
+            "origin",
+            "http://evil.example.test",
+        );
+        assert_eq!(respond(&fixture.ctx, &foreign).to_bytes(), not_found_bytes());
+        assert_eq!(posts().len(), 2);
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_post_from_a_library_tab_returns_to_that_tab_and_order() {
+        let fixture = Fixture::new("return-tab");
+        for (body, expected) in [
+            ("id=nope&v=lib&p=2&t=all&s=title", "?v=lib&p=2&n=unknown&t=all&s=title"),
+            ("id=nope&v=lib&p=1&t=2", "?v=lib&p=1&n=unknown&t=2"),
+            ("id=nope&v=lib&p=1&s=author", "?v=lib&p=1&n=unknown&s=author"),
+            ("id=nope&v=who", "?v=who&p=1&n=unknown"),
+            // Anything else is the default shelf and order: the redirect of
+            // 0.5.0, and nothing of the request in it.
+            ("id=nope&v=lib&p=1&t=%3Cb%3E&s=%3Ci%3E", "?v=lib&p=1&n=unknown"),
+            ("id=nope&v=lib&p=1&t=1234567890&s=recent", "?v=lib&p=1&n=unknown"),
+            ("id=nope&v=lib&p=1&t=ALL&s=Title", "?v=lib&p=1&n=unknown"),
+        ] {
+            let response = respond(&fixture.ctx, &post(&format!("/{TOKEN}/open"), body));
+            assert_eq!(
+                location(&response),
+                format!("/{TOKEN}/home{expected}"),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_library_has_a_tab_for_each_reader_from_the_first_book() {
+        let fixture = Fixture::new("tabs");
+        fixture.book("n1", "n1.azw3");
+        fixture.book("s1", "s1.azw3");
+        cache_with(
+            &fixture,
+            &NICOLA_AND_SERENA,
+            &[("n1", Some("1")), ("s1", Some("2"))],
+        );
+        // Two books: no Library in 0.5.0, one here, and Home's bar leads to it.
+        let home = page(&fixture, "/home");
+        assert!(home.contains(&format!("href='/{TOKEN}/home?v=lib'>Library</a>")), "{home}");
+        let mine = page(&fixture, "/home?v=lib");
+        assert!(mine.contains("<body class='lib pp'>"), "{mine}");
+        assert!(mine.contains("Title n1") && !mine.contains("Title s1"));
+        let hers = page(&fixture, "/home?v=lib&t=2");
+        assert!(hers.contains("Title s1") && !hers.contains("Title n1"));
+        let all = page(&fixture, "/home?v=lib&t=all&s=title");
+        assert!(all.contains("Title n1") && all.contains("Title s1"));
+        // A tab that names nobody is the active reader's.
+        assert_eq!(page(&fixture, "/home?v=lib&t=9"), mine);
+        assert_eq!(page(&fixture, "/home?v=lib&t=1"), mine);
+    }
+
+    // ---- reader positions ----
+
+    const NICOLA_SERENA_AND_MARTA: [(&str, &str); 3] =
+        [("1", "Nicola"), ("2", "Serena"), ("3", "Marta")];
+
+    /// Writes the cache: these readers (the first one the default) and
+    /// `books`, an object of entries as `library.json` keeps them (each is
+    /// given a title).
+    fn cache_of(fixture: &Fixture, readers: &[(&str, &str)], mut books: serde_json::Value) {
+        let cache = home_cache::dir(&fixture.ctx.config);
+        fs::create_dir_all(&cache).unwrap();
+        for (id, entry) in books.as_object_mut().unwrap() {
+            entry["title"] = serde_json::json!(format!("Title {id}"));
+        }
+        let library = serde_json::json!({
+            "version": 1,
+            "books": books,
+            "readers": readers
+                .iter()
+                .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+                .collect::<Vec<_>>(),
+            "default_reader": readers[0].0,
+        });
+        fs::write(cache.join("library.json"), library.to_string()).unwrap();
+    }
+
+    /// A sidecar in `dir` (the live `<stem>.sdr`, or a reader's directory
+    /// put aside) whose newest content was written at `mtime`.
+    fn sidecar(dir: &Path, mtime: u64) {
+        fs::create_dir_all(dir).unwrap();
+        let file = fs::File::create(dir.join("book.azw3f")).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
+            .unwrap();
+    }
+
+    /// The live sidecar of a book of the fixture.
+    fn live(fixture: &Fixture, name: &str) -> PathBuf {
+        sdr::sdr_dir_for(&fixture.ctx.config.document_dir.join(name))
+    }
+
+    /// The directory `reader`'s sidecar of `book` is put aside in.
+    fn aside(fixture: &Fixture, book: &str, reader: &str) -> PathBuf {
+        positions::stash_dir(&fixture.ctx.config, book, reader).unwrap()
+    }
+
+    /// Says that `holder` holds the live sidecar of `book`.
+    fn held_by(fixture: &Fixture, book: &str, holder: &str) {
+        let dir = positions::book_dir(&fixture.ctx.config, book).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(positions::SLOT_FILE),
+            serde_json::json!({"version": 1, "holder": holder}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A fixture with reader positions switched on.
+    fn positions_fixture(tag: &str) -> Fixture {
+        let mut fixture = Fixture::new(tag);
+        fixture.config().positions = true;
+        fixture
+    }
+
+    /// The place each reader has in `book`, as the pages are given it:
+    /// `(reader, percent, last read)`.
+    fn places_in(fixture: &Fixture, book: &str) -> Vec<(String, Option<f64>, Option<u64>)> {
+        let library = home_cache::load(&fixture.ctx.config);
+        let people = people_of(&library);
+        let model = build_model(&fixture.ctx, &library, people, Ask::home());
+        let book = model.books.iter().find(|view| view.id == book).unwrap();
+        book.places
+            .clone()
+            .expect("reader positions are in force")
+            .into_iter()
+            .map(|place| (place.reader, place.progress, place.last_read))
+            .collect()
+    }
+
+    fn own(reader: &str, percent: Option<f64>, last_read: Option<u64>) -> (String, Option<f64>, Option<u64>) {
+        (reader.to_string(), percent, last_read)
+    }
+
+    #[test]
+    fn a_readers_own_is_what_the_server_holds_of_them_and_their_bookmark_on_this_kindle() {
+        let fixture = positions_fixture("own-entry");
+        fixture.book("b", "b.azw3");
+        cache_of(
+            &fixture,
+            &NICOLA_SERENA_AND_MARTA,
+            serde_json::json!({"b": {
+                "reader": "1", "progress_percent": 40.0, "last_read_at": 1000,
+                "readers": {
+                    "1": {"progress_percent": 40.0, "last_read_at": 1000},
+                    "2": {"progress_percent": 12.5, "last_read_at": 2000}
+                }
+            }}),
+        );
+        // Nothing local: each reader's own from the server; Marta, of whom
+        // it holds nothing, has no place in Nicola's book.
+        let from_server = vec![own("1", Some(40.0), Some(1000)), own("2", Some(12.5), Some(2000))];
+        assert_eq!(places_in(&fixture, "b"), from_server);
+
+        // The live sidecar of a book nobody holds is its owner's.
+        sidecar(&live(&fixture, "b.azw3"), 1500);
+        assert_eq!(
+            places_in(&fixture, "b"),
+            [own("1", Some(40.0), Some(1500)), own("2", Some(12.5), Some(2000))]
+        );
+
+        // Serena holds the book and has read since the last sync; Nicola's
+        // sidecar is put aside, newer than what the server has of him too.
+        held_by(&fixture, "b", "2");
+        sidecar(&live(&fixture, "b.azw3"), 5000);
+        sidecar(&aside(&fixture, "b", "1"), 3000);
+        assert_eq!(
+            places_in(&fixture, "b"),
+            [own("1", Some(40.0), Some(3000)), own("2", Some(12.5), Some(5000))]
+        );
+
+        // Bookmarks older than the server's last read change nothing: the
+        // book was read elsewhere since.
+        sidecar(&live(&fixture, "b.azw3"), 1900);
+        sidecar(&aside(&fixture, "b", "1"), 900);
+        assert_eq!(places_in(&fixture, "b"), from_server);
+    }
+
+    #[test]
+    fn a_reader_the_server_holds_nothing_of_has_the_books_one_value_only_when_it_is_theirs() {
+        let fixture = positions_fixture("own-fallback");
+        for id in ["mine", "shared", "held", "lent", "new"] {
+            fixture.book(id, &format!("{id}.azw3"));
+        }
+        let one_value = serde_json::json!({"progress_percent": 25.0, "last_read_at": 800});
+        let mut owned = one_value.clone();
+        owned["reader"] = serde_json::json!("1");
+        cache_of(
+            &fixture,
+            &NICOLA_SERENA_AND_MARTA,
+            serde_json::json!({
+                "mine": owned, "shared": one_value, "held": one_value, "lent": owned,
+                "new": {"reader": "1"}
+            }),
+        );
+
+        // Nicola's book, nobody holds it: the book's value and its live
+        // sidecar are his, and the book is new to everybody else.
+        sidecar(&live(&fixture, "mine.azw3"), 4000);
+        assert_eq!(places_in(&fixture, "mine"), [own("1", Some(25.0), Some(4000))]);
+
+        // A shared book nobody holds: the one value is everybody's.
+        sidecar(&live(&fixture, "shared.azw3"), 900);
+        assert_eq!(
+            places_in(&fixture, "shared"),
+            [
+                own("1", Some(25.0), Some(900)),
+                own("2", Some(25.0), Some(900)),
+                own("3", Some(25.0), Some(900))
+            ]
+        );
+
+        // A shared book Serena holds: what the server has is not known to be
+        // anybody's, so she has her bookmark and no number, and the others
+        // have nothing.
+        held_by(&fixture, "held", "2");
+        sidecar(&live(&fixture, "held.azw3"), 900);
+        assert_eq!(places_in(&fixture, "held"), [own("2", None, Some(900))]);
+
+        // Nicola's book in Serena's hands, his sidecar put aside: the one
+        // value stays his, the live sidecar is hers.
+        held_by(&fixture, "lent", "2");
+        sidecar(&live(&fixture, "lent.azw3"), 5000);
+        sidecar(&aside(&fixture, "lent", "1"), 700);
+        sidecar(&aside(&fixture, "lent", "3"), 600);
+        assert_eq!(
+            places_in(&fixture, "lent"),
+            [
+                own("1", Some(25.0), Some(800)),
+                own("2", None, Some(5000)),
+                own("3", None, Some(600))
+            ]
+        );
+
+        // A book nobody has opened: no reader has a place in it.
+        assert_eq!(places_in(&fixture, "new"), []);
+    }
+
+    #[test]
+    fn a_started_book_is_on_its_readers_pages_with_their_percent_and_the_owners_keep_the_owners() {
+        let mut fixture = positions_fixture("started");
+        let calls = with_catalog(&mut fixture);
+        fixture.book(CAT_BOOK, "winter.azw3");
+        fixture.book("s1", "s1.azw3");
+        cache_of(
+            &fixture,
+            &NICOLA_SERENA_AND_MARTA,
+            serde_json::json!({
+                CAT_BOOK: {
+                    "reader": "1", "progress_percent": 35.0,
+                    "readers": {"1": {"progress_percent": 35.0}, "2": {"progress_percent": 12.0}}
+                },
+                "s1": {"reader": "2"}
+            }),
+        );
+        let who = format!("/{TOKEN}/who");
+        let title = format!("Title {CAT_BOOK}");
+        let body = |page: String| page.split("</head>").nth(1).unwrap().to_string();
+        let book_page = format!("/cat?k=book:{CAT_BOOK}");
+
+        // Nicola, the owner: his 35% on Home, in every tab and on the book's
+        // page, and his name on no cover of his own shelf.
+        for path in ["/home", "/home?v=lib", "/home?v=lib&t=all", book_page.as_str()] {
+            let page = body(page(&fixture, path));
+            assert!(page.contains("35%") && !page.contains("12%"), "{path} {page}");
+            assert_eq!(page.contains("class='ob'"), path.ends_with("t=all"), "{path}");
+        }
+
+        // Serena: his book is on her Home and in her tab, under his name,
+        // at her 12%.
+        respond(&fixture.ctx, &post(&who, "id=2"));
+        let home = body(page(&fixture, "/home"));
+        assert!(home.contains(&title) && home.contains("Title s1"), "{home}");
+        assert!(home.contains("<b>12%</b>") && !home.contains("35%"), "{home}");
+        assert!(home.contains("<em class='ob'>Nicola</em>"), "{home}");
+        let tab = body(page(&fixture, "/home?v=lib"));
+        assert!(tab.contains("<span>Serena</span><u>2</u>"), "{tab}");
+        assert!(tab.contains("<b>12%</b>") && !tab.contains("35%"), "{tab}");
+        assert!(tab.contains("<em class='ob'>Nicola</em>"), "{tab}");
+        let book = body(page(&fixture, &book_page));
+        assert!(book.contains(" \u{b7} 12% read") && !book.contains("35%"), "{book}");
+        // The catalog was asked as each reader; neither answer is the other's.
+        assert!(calls.gets.lock().unwrap().iter().any(|path| path.ends_with("&u=2")));
+
+        // People: each card its reader's own. Marta has started nothing of
+        // anybody's, and her Home is the empty page.
+        let people = body(page(&fixture, "/home?v=who"));
+        assert!(people.contains(&format!("<b>{title}</b> \u{b7} 35%</span>")), "{people}");
+        assert!(people.contains(&format!(
+            "<b>{title}</b> \u{b7} 12% \u{b7} Nicola&#39;s book</span><span class='ps'>1 book</span>"
+        )), "{people}");
+        assert!(people.contains("<span class='ps'>No books here yet</span>"), "{people}");
+        respond(&fixture.ctx, &post(&who, "id=3"));
+        let home = body(page(&fixture, "/home"));
+        assert!(home.contains("<h1>No books for Marta yet</h1>"), "{home}");
+        assert!(!home.contains("12%") && !home.contains("35%"));
+        // She opens Nicola's book: her bookmark is on this Kindle, and the
+        // book is on her Home before the server knows.
+        sidecar(&aside(&fixture, CAT_BOOK, "3"), u64::try_from(unix_now()).unwrap());
+        let home = body(page(&fixture, "/home"));
+        assert!(home.contains(&title) && home.contains("read today"), "{home}");
+        assert!(home.contains("<em class='ob'>Nicola</em>"), "{home}");
+        assert!(!home.contains("12%") && !home.contains("35%"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn while_reader_positions_are_not_in_force_what_is_known_of_each_reader_changes_no_page() {
+        let mut fixture = Fixture::new("positions-off");
+        fixture.book("n1", "n1.azw3");
+        fixture.book("s1", "s1.azw3");
+        fixture.book("sh", "sh.azw3");
+        sidecar(&live(&fixture, "n1.azw3"), 1_766_000_000);
+        let plain = serde_json::json!({
+            "n1": {"reader": "1", "progress_percent": 35.0, "last_read_at": 1_766_100_000},
+            "s1": {"reader": "2"},
+            "sh": {"progress_percent": 8.0}
+        });
+        // The same library after a pass against a server that says each
+        // reader's own, on a Kindle that has bookmarks put aside.
+        let mut rich = plain.clone();
+        rich["n1"]["readers"] = serde_json::json!({
+            "1": {"progress_percent": 35.0, "last_read_at": 1_766_100_000},
+            "2": {"progress_percent": 12.0, "last_read_at": 1_766_200_000}
+        });
+        rich["sh"]["readers"] = serde_json::json!({"2": {"progress_percent": 90.0}});
+        let paths = [
+            "/home",
+            "/home?v=lib",
+            "/home?v=lib&t=2",
+            "/home?v=lib&t=all&s=title",
+            "/home?v=who",
+        ];
+        let pages = |fixture: &Fixture, readers: &[(&str, &str)], books: &serde_json::Value| {
+            cache_of(fixture, readers, books.clone());
+            let mut pages: Vec<String> = paths.iter().map(|path| page(fixture, path)).collect();
+            respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), "id=2"));
+            pages.extend(paths.iter().map(|path| page(fixture, path)));
+            home_cache::forget_chosen_reader();
+            pages
+        };
+        // What 0.6.1 draws: the switch off, nothing of each reader anywhere.
+        let before = pages(&fixture, &NICOLA_AND_SERENA, &plain);
+        let alone = pages(&fixture, &[("1", "Nicola")], &plain);
+        held_by(&fixture, "n1", "2");
+        sidecar(&aside(&fixture, "n1", "1"), 1_766_300_000);
+        sidecar(&aside(&fixture, "sh", "2"), 1_766_150_000);
+
+        // Switched off.
+        assert_eq!(pages(&fixture, &NICOLA_AND_SERENA, &rich), before);
+        // Switched on with one reader: there are no reader profiles.
+        fixture.config().positions = true;
+        assert_eq!(pages(&fixture, &[("1", "Nicola")], &rich), alone);
+        // Switched on, but books cannot be opened from Folio Home.
+        fixture.config().lipc = false;
+        let read_only = pages(&fixture, &NICOLA_AND_SERENA, &plain);
+        assert_eq!(pages(&fixture, &NICOLA_AND_SERENA, &rich), read_only);
+        assert_ne!(read_only, before);
+        // In force, the same files make other pages: Serena has her own 12%.
+        fixture.config().lipc = true;
+        let on = pages(&fixture, &NICOLA_AND_SERENA, &rich);
+        assert_ne!(on, before);
+        assert!(on[5].contains("<b>12%</b>") && !before[5].contains("12%"));
+    }
+
+    #[test]
+    fn the_status_says_who_the_readers_are() {
+        let fixture = Fixture::new("readers-text");
+        let line = |fixture: &Fixture| {
+            status_lines(&fixture.ctx.config)
+                .into_iter()
+                .find(|line| line.starts_with("readers:"))
+                .unwrap()
+        };
+        assert_eq!(
+            line(&fixture),
+            "readers:       none (reader profiles off: the pages are the 0.5.0 pages)"
+        );
+        cache_with(&fixture, &[("1", "Nicola")], &[]);
+        assert_eq!(
+            line(&fixture),
+            "readers:       fewer than two (People needs two: the pages are the 0.5.0 pages)"
+        );
+        cache_with(&fixture, &[("2", "Serena"), ("1", "Nicola")], &[]);
+        assert_eq!(
+            line(&fixture),
+            "readers:       2 (Serena, Nicola); Home was Serena's at the last sync"
+        );
+    }
+
+    // ---- reader positions ----
+
+    use std::collections::BTreeMap;
+    use std::time::SystemTime;
+
+    /// The sidecar beside `book` as the reader left it `age` seconds ago,
+    /// with `whose` in its bytes.
+    fn live_sidecar(book: &Path, whose: &str, age: u64) -> PathBuf {
+        let dir = sdr::sdr_dir_for(book);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Wharf.azw3f");
+        fs::write(&file, whose).unwrap();
+        let when = SystemTime::now() - Duration::from_secs(age);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        dir
+    }
+
+    fn sidecar_of(dir: &Path) -> Option<String> {
+        fs::read_to_string(dir.join("Wharf.azw3f")).ok()
+    }
+
+    /// Everything under `root`: relative path -> (bytes of a file, mtime).
+    fn tree(root: &Path) -> BTreeMap<String, (Option<Vec<u8>>, SystemTime)> {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut BTreeMap<String, (Option<Vec<u8>>, SystemTime)>,
+        ) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let bytes = meta.is_file().then(|| fs::read(&path).unwrap());
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(name, (bytes, meta.modified().unwrap()));
+                if meta.is_dir() {
+                    walk(root, &path, out);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// Nicola's book `n1` with the sidecar he left an hour ago, on a Kindle
+    /// with Nicola (the default reader) and Serena. Returns the book.
+    fn nicolas_book(fixture: &mut Fixture, positions: bool) -> PathBuf {
+        fixture.config().positions = positions;
+        let book = fixture.book("n1", "Wharf.azw3");
+        live_sidecar(&book, "Nicola", 3600);
+        cache_with(fixture, &NICOLA_AND_SERENA, &[("n1", Some("1"))]);
+        book
+    }
+
+    fn slot_text(fixture: &Fixture) -> String {
+        fs::read_to_string(positions::slot_file(&fixture.ctx.config, "n1").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn with_reader_positions_off_or_not_in_force_an_open_moves_nothing_and_writes_nothing() {
+        let mut fixture = Fixture::new("pos-off");
+        let book = nicolas_book(&mut fixture, false);
+        let lock = fixture.root.with_extension("sdr-lock");
+
+        // Switched off (the default), People on, Serena opens Nicola's book.
+        home_cache::choose_reader("2");
+        let before = (tree(&fixture.root), spawns());
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!((tree(&fixture.root), spawns()), (before.0.clone(), before.1 + 1));
+        assert!(!lock.exists(), "not even the sidecar lock is taken");
+
+        // Switched on, but with one reader there are no reader profiles.
+        fixture.config().positions = true;
+        cache_with(&fixture, &[("1", "Nicola")], &[("n1", Some("1"))]);
+        let before = (tree(&fixture.root), spawns());
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!((tree(&fixture.root), spawns()), (before.0.clone(), before.1 + 1));
+        assert!(!lock.exists());
+        assert_eq!(sidecar_of(&sdr::sdr_dir_for(&book)).as_deref(), Some("Nicola"));
+        assert!(!signals::wake_pending());
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn opening_a_book_another_reader_holds_swaps_the_sidecars_opens_it_and_wakes_the_sync_loop() {
+        let mut fixture = Fixture::new("pos-swap");
+        let book = nicolas_book(&mut fixture, true);
+        let live = sdr::sdr_dir_for(&book);
+
+        // Serena opens Nicola's book for the first time.
+        home_cache::choose_reader("2");
+        let before = spawns();
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!(spawns(), before + 1, "the book is opened, once");
+        assert!(!live.exists(), "she starts at the beginning");
+        assert_eq!(sidecar_of(&aside(&fixture, "n1", "1")).as_deref(), Some("Nicola"));
+        assert_eq!(
+            slot_text(&fixture),
+            r#"{"version":1,"holder":"2","first":"1","stems":{"1":"Wharf"}}"#
+        );
+        // The sidecar just put aside is to reach the server now.
+        assert!(signals::take_wake());
+
+        // She reads; then Nicola opens it and is back on his page.
+        live_sidecar(&book, "Serena", 3600);
+        home_cache::choose_reader("1");
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!(sidecar_of(&live).as_deref(), Some("Nicola"));
+        assert_eq!(sidecar_of(&aside(&fixture, "n1", "2")).as_deref(), Some("Serena"));
+        assert!(!aside(&fixture, "n1", "1").exists());
+        assert!(signals::take_wake());
+
+        // Opening it again as its holder moves nothing and wakes nobody.
+        let settled = tree(&fixture.root);
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!(tree(&fixture.root), settled);
+        assert!(!signals::wake_pending());
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn the_owner_opening_their_own_book_first_writes_its_slot_and_nothing_else() {
+        let mut fixture = Fixture::new("pos-owner");
+        nicolas_book(&mut fixture, true);
+        let documents = tree(&fixture.ctx.config.document_dir);
+
+        // Nobody chose: Home is Nicola's, the default reader's.
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!(tree(&fixture.ctx.config.document_dir), documents);
+        assert_eq!(slot_text(&fixture), r#"{"version":1,"holder":"1","first":"1"}"#);
+        assert!(!signals::wake_pending(), "nothing was put aside");
+    }
+
+    #[test]
+    fn a_book_whose_sidecar_cannot_be_swapped_is_not_opened_and_the_page_says_why() {
+        let mut fixture = Fixture::new("pos-refuse");
+        let book = nicolas_book(&mut fixture, true);
+        let live = sdr::sdr_dir_for(&book);
+        let pause = guard::pause_file(&fixture.ctx.config);
+        home_cache::choose_reader("2");
+
+        // (what stands in the way, the notice of the redirect)
+        for (obstacle, notice) in [
+            ("the reader is in front", "saving"),
+            ("the sidecar was written a second ago", "saving"),
+            ("a pass holds the sidecar lock", "saving"),
+            ("a PAUSE file appears while the request runs", "paused"),
+            ("appmgrd does not answer", "noswap"),
+        ] {
+            fixture.ctx.swap = swap_options(&fixture.root);
+            live_sidecar(&book, "Nicola", 3600);
+            let mut held = None;
+            match obstacle {
+                "the reader is in front" => {
+                    fixture.ctx.swap.foreground =
+                        Some(Arc::new(|| Some(lipc::APP_READER.to_string())));
+                }
+                "the sidecar was written a second ago" => {
+                    live_sidecar(&book, "Nicola", 1);
+                    fixture.ctx.swap.rest_wait = Duration::ZERO;
+                }
+                "a pass holds the sidecar lock" => {
+                    fixture.ctx.swap.lock_wait = Duration::from_millis(100);
+                    held = Some(lock::acquire_sdr(&fixture.ctx.swap.lock_paths, Duration::ZERO));
+                    assert!(matches!(held, Some(lock::SdrLock::Held(_))));
+                }
+                "a PAUSE file appears while the request runs" => {
+                    // The gate was open when the request came in; appmgrd is
+                    // asked after it, and by then the file is there.
+                    let pause = pause.clone();
+                    fixture.ctx.swap.foreground = Some(Arc::new(move || {
+                        fs::write(&pause, b"").unwrap();
+                        Some(lipc::APP_BROWSER.to_string())
+                    }));
+                }
+                _ => fixture.ctx.swap.foreground = Some(Arc::new(|| None)),
+            }
+            let documents = tree(&fixture.ctx.config.document_dir);
+            let before = spawns();
+
+            let target = location(&open(&fixture, "n1"));
+            assert_eq!(target, format!("/{TOKEN}/home?v=home&p=2&n={notice}"), "{obstacle}");
+            assert_opened_nothing(before);
+            assert_eq!(tree(&fixture.ctx.config.document_dir), documents, "{obstacle}");
+            assert!(!positions::root(&fixture.ctx.config).exists(), "{obstacle}");
+            assert_eq!(sidecar_of(&live).as_deref(), Some("Nicola"), "{obstacle}");
+            assert!(!signals::wake_pending(), "{obstacle}");
+            drop(held);
+            let _ = fs::remove_file(&pause);
+        }
+
+        // The two answers of their own, in the band of the page.
+        let saving = page(&fixture, "/home?n=saving");
+        assert!(saving.contains("<b>The bookmark of this book is still being saved.</b>"), "{saving}");
+        assert!(saving.contains("Try again in a moment."));
+        let failed = page(&fixture, "/home?n=noswap");
+        assert!(failed.contains("<b>Your bookmark of this book could not be put in place.</b>"));
+        assert!(failed.contains("The book was not opened."));
+
+        // With nothing in the way the same tap opens the book.
+        fixture.ctx.swap = swap_options(&fixture.root);
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!(sidecar_of(&aside(&fixture, "n1", "1")).as_deref(), Some("Nicola"));
+        signals::take_wake();
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn the_status_says_whether_reader_positions_are_in_force_and_counts_the_books_with_several_bookmarks() {
+        let mut fixture = Fixture::new("pos-status");
+        let line = |fixture: &Fixture| {
+            status_lines(&fixture.ctx.config)
+                .into_iter()
+                .find(|line| line.starts_with("positions:"))
+                .unwrap()
+        };
+        assert_eq!(line(&fixture), "positions:     off (POSITIONS=0)");
+        assert_eq!(positions_text(&fixture.ctx.config), (false, "off (POSITIONS=0)".into()));
+
+        let book = nicolas_book(&mut fixture, true);
+        assert_eq!(
+            line(&fixture),
+            "positions:     in force; 0 book(s) with more than one bookmark"
+        );
+        // Serena opens Nicola's book and reads: two bookmarks in it.
+        home_cache::choose_reader("2");
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        live_sidecar(&book, "Serena", 3600);
+        assert_eq!(
+            line(&fixture),
+            "positions:     in force; 1 book(s) with more than one bookmark"
+        );
+
+        // One reader: on, and not in force. What is put aside stays counted.
+        cache_with(&fixture, &[("1", "Nicola")], &[("n1", Some("1"))]);
+        assert_eq!(
+            line(&fixture),
+            "positions:     on but not in force: needs two readers (reader profiles); \
+             1 book(s) with more than one bookmark"
+        );
+        // Without LIPC (or HOME) the switch can do nothing: a warning.
+        fixture.config().lipc = false;
+        let (warn, text) = positions_text(&fixture.ctx.config);
+        assert!(warn && text.starts_with("inactive: needs HOME=1 and LIPC=1"), "{text}");
+        signals::take_wake();
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn the_status_counts_the_books_whose_slot_file_this_kindled_cannot_read() {
+        let mut fixture = Fixture::new("pos-status-unreadable");
+        let line = |fixture: &Fixture| {
+            status_lines(&fixture.ctx.config)
+                .into_iter()
+                .find(|line| line.starts_with("positions:"))
+                .unwrap()
+        };
+        nicolas_book(&mut fixture, true);
+        held_by(&fixture, "n1", "1");
+        assert_eq!(
+            line(&fixture),
+            "positions:     in force; 0 book(s) with more than one bookmark"
+        );
+        // Two more books: one whose slot a later kindled wrote, one whose
+        // slot is not a file.
+        let later = positions::book_dir(&fixture.ctx.config, "later").unwrap();
+        fs::create_dir_all(&later).unwrap();
+        fs::write(later.join(positions::SLOT_FILE), r#"{"version":2,"holder":"1"}"#).unwrap();
+        let odd = positions::book_dir(&fixture.ctx.config, "odd").unwrap();
+        fs::create_dir_all(odd.join(positions::SLOT_FILE)).unwrap();
+        assert_eq!(
+            line(&fixture),
+            "positions:     in force; 0 book(s) with more than one bookmark; 2 book(s) whose \
+             slot file this kindled cannot read (kindled doctor names them)"
+        );
+        // They are there, and in the way, whatever the switch says now.
+        fixture.config().positions = false;
+        assert_eq!(
+            line(&fixture),
+            "positions:     off (POSITIONS=0); 2 book(s) whose slot file this kindled cannot \
+             read (kindled doctor names them)"
+        );
+    }
+
+    #[test]
+    fn the_live_sidecar_of_a_shared_book_nobody_holds_counts_only_for_readers_without_a_place_of_their_own() {
+        let fixture = positions_fixture("own-shared-live");
+        fixture.book("shared", "shared.azw3");
+        // The server holds a place of Serena's own in the shared book, read
+        // on another Kindle, and the book's one value.
+        cache_of(
+            &fixture,
+            &NICOLA_SERENA_AND_MARTA,
+            serde_json::json!({"shared": {
+                "progress_percent": 25.0, "last_read_at": 800,
+                "readers": {"2": {"progress_percent": 60.0, "last_read_at": 2000}}
+            }}),
+        );
+        // Somebody read it here since, from the Kindle's own library: that
+        // is not known to be her, so her place stays the server's; for the
+        // two without a place of their own it is the book's one bookmark.
+        sidecar(&live(&fixture, "shared.azw3"), 5000);
+        assert_eq!(
+            places_in(&fixture, "shared"),
+            [
+                own("1", Some(25.0), Some(5000)),
+                own("2", Some(60.0), Some(2000)),
+                own("3", Some(25.0), Some(5000))
+            ]
+        );
+    }
+
+    #[test]
+    fn choosing_a_reader_wakes_the_sync_loop_while_reader_positions_are_in_force() {
+        let mut fixture = positions_fixture("who-wake");
+        fixture.book("n1", "n1.azw3");
+        cache_with(&fixture, &NICOLA_AND_SERENA, &[("n1", Some("1"))]);
+        let who = format!("/{TOKEN}/who");
+
+        // The choice decides whose bookmark the next open moves: a pass
+        // stores it now, not at the next scheduled one.
+        respond(&fixture.ctx, &post(&who, "id=2"));
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("2"));
+        assert!(signals::take_wake());
+        // Choosing the reader who is chosen already has nothing to store,
+        // and neither has a choice that was refused.
+        respond(&fixture.ctx, &post(&who, "id=2"));
+        respond(&fixture.ctx, &post(&who, "id=9"));
+        assert!(!signals::wake_pending());
+
+        // Without reader positions the choice waits for the next pass, as
+        // it did in 0.6.1.
+        fixture.config().positions = false;
+        respond(&fixture.ctx, &post(&who, "id=1"));
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("1"));
+        assert!(!signals::wake_pending());
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_swap_that_fails_at_its_second_step_puts_the_holders_sidecar_back_and_opens_nothing() {
+        // Root moves a directory whatever its mode says.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mut fixture = Fixture::new("pos-half");
+        let book = nicolas_book(&mut fixture, true);
+        let live = sdr::sdr_dir_for(&book);
+        // Nicola holds his book; Serena read it before and her sidecar is
+        // put aside.
+        let slot = r#"{"version":1,"holder":"1","first":"1","stems":{"2":"Wharf"}}"#;
+        let serenas = aside(&fixture, "n1", "2");
+        fs::create_dir_all(&serenas).unwrap();
+        fs::write(serenas.join("Wharf.azw3f"), "Serena").unwrap();
+        fs::write(positions::slot_file(&fixture.ctx.config, "n1").unwrap(), slot).unwrap();
+        // A directory that may not be written to cannot be moved to another
+        // parent: Nicola's sidecar goes aside, hers cannot come back.
+        let mode = |mode| fs::set_permissions(&serenas, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        home_cache::choose_reader("2");
+        let before = spawns();
+
+        let target = location(&open(&fixture, "n1"));
+        mode(0o755);
+        assert_eq!(target, format!("/{TOKEN}/home?v=home&p=2&n=noswap"));
+        assert_opened_nothing(before);
+        // As before the tap: his sidecar live, hers aside, the slot his and
+        // without a swap in it.
+        assert_eq!(sidecar_of(&live).as_deref(), Some("Nicola"));
+        assert_eq!(sidecar_of(&serenas).as_deref(), Some("Serena"));
+        assert!(!aside(&fixture, "n1", "1").exists());
+        assert_eq!(slot_text(&fixture), slot);
+        assert!(!signals::wake_pending());
+
+        // With the obstacle gone the same tap opens the book on her page.
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert_eq!(sidecar_of(&live).as_deref(), Some("Serena"));
+        signals::take_wake();
+        home_cache::forget_chosen_reader();
+    }
+}

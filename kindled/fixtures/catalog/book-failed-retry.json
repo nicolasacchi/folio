@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:bf161c72aa5eaf938185",
+  "title": "An Atlas of Unfinished Bridges",
+  "meta": "2015",
+  "up": null,
+  "id": "bf161c72aa5eaf938185",
+  "by": "Mirela Stanescu",
+  "size_bytes": null,
+  "blurb": "Sixty-two bridges that stop in mid-air, photographed and explained by the engineer who signed off eleven of them.",
+  "cover": null,
+  "delivery": {
+    "state": "failed",
+    "reason": null,
+    "since": 1797807600,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": true,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "author:0706eb97bda8c4b7",
+      "label": "More by this author"
+    }
+  ]
+}

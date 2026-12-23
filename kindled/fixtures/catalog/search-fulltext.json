@@ -1,0 +1,81 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "list",
+  "key": "fulltext",
+  "title": "3 results for \"lamplighter\" in text",
+  "meta": null,
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "page": 1,
+  "pages": 1,
+  "total": 3,
+  "empty": null,
+  "rows": [
+    {
+      "t": "book",
+      "id": "e7b5786676cad3a14fd9",
+      "title": "A Lantern for the Drowned",
+      "sub": "Ilse Varga · The Tidewater Quartet #2",
+      "state": "on_device",
+      "snippet": [
+        [
+          "…the oldest ",
+          false
+        ],
+        [
+          "lamplighter",
+          true
+        ],
+        [
+          " on Cooper's Quay had kept a second ledger, and in it the names were spelled the way the drowned had spelled them…",
+          false
+        ]
+      ]
+    },
+    {
+      "t": "book",
+      "id": "d980a6bd12e65ec65a6b",
+      "title": "The Salt Meridian",
+      "sub": "Ilse Varga · The Tidewater Quartet #1",
+      "state": "on_device",
+      "snippet": [
+        [
+          "…she paid the ",
+          false
+        ],
+        [
+          "lamplighter",
+          true
+        ],
+        [
+          " two pence to leave the survey office dark, and worked by the light of the salt pans instead…",
+          false
+        ]
+      ]
+    },
+    {
+      "t": "book",
+      "id": "f1ca523718476ad790bc",
+      "title": "Nine Rooms of Quiet",
+      "sub": "Dario Venturi · 2024",
+      "state": "none",
+      "snippet": [
+        [
+          "…a ",
+          false
+        ],
+        [
+          "lamplighter",
+          true
+        ],
+        [
+          "'s pole stood in the corner of the ninth room, though the street had been electric since 1926…",
+          false
+        ]
+      ]
+    }
+  ]
+}

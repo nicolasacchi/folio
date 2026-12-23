@@ -1,0 +1,34 @@
+<% content_for :title, "Upload — Folio" %>
+
+<p class="kicker">Acquisitions</p>
+<h1 class="page-title">Add books</h1>
+<p class="muted small">
+  EPUB, AZW3, MOBI, PDF, KFX, TXT, CBZ, DOCX and friends. Files import in
+  the background — each book appears on the shelf as it's processed, with
+  metadata and cover read automatically; anything without a Kindle-ready
+  format is then converted to a joint MOBI (KF8 + MOBI6) that the Kindle
+  opens. DRM-protected files are kept and labelled, but never converted,
+  read or sent to a Kindle.
+</p>
+
+<p class="muted small">
+  Own a book in a store's reader that you cannot download as a usable file?
+  <%= link_to "Add it as an external book", new_external_book_path %> or
+  <%= link_to "import a list from CSV", new_import_external_books_path %>.
+</p>
+
+<%= form_with url: uploads_path, multipart: true do %>
+  <label class="dropzone" data-controller="file-picker">
+    <i class="dz-icon">❧</i>
+    <span data-file-picker-target="prompt">
+      Tap to choose files<span class="muted"> — or drop them here</span>
+    </span>
+    <div class="dz-files"><ul data-file-picker-target="list"></ul></div>
+    <%= file_field_tag "files[]", multiple: true, data: { file_picker_target: "input", action: "change->file-picker#update" },
+          accept: BookFile::FORMATS.map { |f| ".#{f}" }.join(",") %>
+  </label>
+
+  <div class="actions">
+    <button class="btn btn--primary" type="submit">Add to library</button>
+  </div>
+<% end %>

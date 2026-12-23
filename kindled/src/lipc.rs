@@ -1,0 +1,346 @@
+//! Stock-firmware integration through `lipc-set-prop`, the same calls the
+//! capture research proved trigger local library ingestion:
+//!   com.lab126.scanner reScanFile <path>
+//!   com.lab126.ccat    triggerUpdate 1     (pre-5.19 firmware)
+//!   com.lab126.scanner triggerUpdate 1     (5.19+: moved to the scanner)
+//! On 5.19 the documents folder is also inotify-watched, so most changes
+//! index with no trigger at all; the calls stay as best-effort accelerators
+//! and are muted when a property doesn't exist on the running firmware.
+//! Off-device (tests, dev host) the binary is absent and calls are no-ops.
+//!
+//! `LIPC=0` (the default when the key is absent) turns the whole module
+//! off: this file is the ONLY place `lipc-set-prop` / `lipc-get-prop` are
+//! spawned, and every entry point returns before spawning when
+//! `config.lipc` is false. In unit tests nothing is spawned at all; the
+//! attempts are counted per thread so tests can prove the gate holds.
+//!
+//! Folio Home (HOME=1 + LIPC=1) adds three calls to the app manager, all
+//! through this file:
+//!   com.lab126.appmgrd start app://com.lab126.booklet.reader<path>  (open a book)
+//!   com.lab126.appmgrd start app://com.lab126.browser?url=<url>     (back to Home)
+//!   com.lab126.appmgrd activeApp                                    (lipc-get-prop)
+//! and one long-lived reader of its events, `lipc-wait-event -m`, which runs
+//! only while a book opened from Folio Home is being read (HOME_RETURN=1).
+//! Reader positions (POSITIONS=1) ask `activeApp` once more, before the
+//! sidecar of a book is swapped: not while the reader application is in front.
+//! Verified on a Paperwhite 12 (firmware 5.18.5.0.1) by hand on 2026-12-20,
+//! NOT yet from kindled: the staged rollout in the runbook confirms them.
+//!
+//! Caveat verified live on 5.19.2: `reScanFile` on an EXISTING catalog row
+//! does NOT re-read the file's metadata — replacing a book in place keeps
+//! stale catalog identity. The sync layer therefore deletes + rescans
+//! before writing the new bytes.
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::config::Config;
+
+#[cfg(test)]
+thread_local! {
+    /// How many lipc processes this thread WOULD have spawned (tests).
+    pub static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(not(test))]
+thread_local! {
+    static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn refresh_file(config: &Config, path: &Path) {
+    if !config.lipc {
+        return;
+    }
+    set_prop(&["com.lab126.scanner", "reScanFile", &path.to_string_lossy()]);
+    trigger_catalog_update(config);
+}
+
+pub fn trigger_catalog_update(config: &Config) {
+    if !config.lipc {
+        return;
+    }
+    set_prop(&["com.lab126.scanner", "triggerUpdate", "1"]);
+    set_prop(&["com.lab126.ccat", "triggerUpdate", "1"]);
+}
+
+/// `lipc-get-prop <service> <property>`: trimmed stdout on success, `None`
+/// when LIPC is off, the binary is missing or it fails.
+pub fn get_prop(config: &Config, service: &str, property: &str) -> Option<String> {
+    if !config.lipc {
+        return None;
+    }
+    if cfg!(test) {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return None;
+    }
+    let output = Command::new("lipc-get-prop")
+        .args([service, property])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok().map(|text| text.trim().to_string())
+}
+
+fn set_prop(args: &[&str]) {
+    if cfg!(test) {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return;
+    }
+    let _ = Command::new("lipc-set-prop")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| ()); // not on a Kindle — fine
+}
+
+/// The apps appmgrd names (`activeApp`, the event stream).
+pub const APP_READER: &str = "com.lab126.booklet.reader";
+pub const APP_KPP: &str = "com.lab126.KPPMainApp";
+pub const APP_BROWSER: &str = "com.lab126.browser";
+
+/// `lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.reader<path>`.
+/// `encoded_path` comes from `home_page::percent_encode_path` only (a raw
+/// space gives the reader's "Application Error"). True = exit status 0.
+pub fn open_book(config: &Config, encoded_path: &str) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    set_prop_checked(&[
+        "com.lab126.appmgrd",
+        "start",
+        &format!("app://{APP_READER}{encoded_path}"),
+    ])
+}
+
+/// `lipc-set-prop com.lab126.appmgrd start app://com.lab126.browser?url=<url>`:
+/// starts (or brings to the foreground) the Kindle browser on `url`.
+pub fn open_browser(config: &Config, url: &str) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    set_prop_checked(&[
+        "com.lab126.appmgrd",
+        "start",
+        &format!("app://{APP_BROWSER}?url={url}"),
+    ])
+}
+
+/// `lipc-get-prop com.lab126.appmgrd activeApp`.
+/// Bounded like `set_prop_checked` (5 s): a hung `lipc-get-prop` must not
+/// park the watcher thread and its `lipc-wait-event` child for good.
+pub fn active_app(config: &Config) -> Option<String> {
+    active_app_within(config, BOUND)
+}
+
+/// [`active_app`] with the caller's own bound, for the swap of reader
+/// positions: the Home thread asks it before a book is opened and has less
+/// than the usual 5 s to spend on the answer.
+pub fn active_app_within(config: &Config, bound: Duration) -> Option<String> {
+    if !config.lipc {
+        return None;
+    }
+    if cfg!(test) {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return None;
+    }
+    run_bounded(
+        "lipc-get-prop",
+        &["com.lab126.appmgrd", "activeApp"],
+        bound.min(BOUND),
+        true,
+    )
+    .1
+    .map(|text| text.trim().to_string())
+}
+
+/// `lipc-wait-event -m -s <max_secs> com.lab126.appmgrd appActivating,appStateChange`
+/// with its stdout piped. `None` when LIPC is off, in tests, or when the
+/// spawn fails. The child gets SIGTERM when the thread that started it ends
+/// (`PR_SET_PDEATHSIG`), so even a `kill -9` of the daemon cannot leave it
+/// behind; `-s` is the second backstop.
+pub fn wait_app_events(config: &Config, max_secs: u64) -> Option<Child> {
+    if !config.lipc {
+        return None;
+    }
+    if cfg!(test) {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return None;
+    }
+    spawn_wait_event("lipc-wait-event", max_secs)
+}
+
+/// The spawn itself, with the program injectable so tests can run a script
+/// that stands in for `lipc-wait-event`.
+pub fn spawn_wait_event(program: &str, max_secs: u64) -> Option<Child> {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(program);
+    command
+        .args([
+            "-m",
+            "-s",
+            &max_secs.to_string(),
+            "com.lab126.appmgrd",
+            "appActivating,appStateChange",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // Safety: prctl is async-signal-safe and touches nothing but this
+    // (forked, not yet exec'd) process.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
+            Ok(())
+        });
+    }
+    command.spawn().ok()
+}
+
+/// The bound on every call the Home thread waits for.
+const BOUND: Duration = Duration::from_secs(5);
+
+/// `lipc-set-prop` with an exit status and a hard bound of 5 s (spawn, poll
+/// `try_wait` every 50 ms, kill): the Home thread must never hang on it.
+/// In tests: counted, and "it worked".
+fn set_prop_checked(args: &[&str]) -> bool {
+    if cfg!(test) {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return true;
+    }
+    run_bounded("lipc-set-prop", args, BOUND, false).0
+}
+
+/// Runs `program args` for at most `bound`: (exit status 0, stdout when
+/// `capture`). A child that outlives the bound is killed and reaped. Stdout is
+/// read on a helper thread so a chatty child cannot fill the pipe and stall.
+fn run_bounded(
+    program: &str,
+    args: &[&str],
+    bound: Duration,
+    capture: bool,
+) -> (bool, Option<String>) {
+    use std::io::Read;
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return (false, None); // not on a Kindle
+    };
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = out.by_ref().take(64 * 1024).read_to_string(&mut text);
+            text
+        })
+    });
+    let deadline = Instant::now() + bound;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let text = reader.and_then(|handle| handle.join().ok());
+    (ok, if ok { text } else { None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn config(lipc: bool) -> Config {
+        let mut config = Config::defaults("http://h:1", Path::new("/x"), Path::new("/x/d"));
+        config.lipc = lipc;
+        config
+    }
+
+    fn spawns() -> usize {
+        SPAWNS.with(|n| n.get())
+    }
+
+    #[test]
+    fn nothing_is_spawned_when_lipc_is_off() {
+        let off = config(false);
+        let before = spawns();
+        refresh_file(&off, &PathBuf::from("/x/d/Book.azw3"));
+        trigger_catalog_update(&off);
+        assert_eq!(get_prop(&off, "com.lab126.powerd", "state"), None);
+        assert_eq!(spawns(), before);
+    }
+
+    #[test]
+    fn calls_are_made_when_lipc_is_on() {
+        let on = config(true);
+        let before = spawns();
+        refresh_file(&on, &PathBuf::from("/x/d/Book.azw3"));
+        assert_eq!(spawns(), before + 3); // reScanFile + 2x triggerUpdate
+        get_prop(&on, "com.lab126.powerd", "state");
+        assert_eq!(spawns(), before + 4);
+    }
+
+    #[test]
+    fn the_appmgrd_calls_spawn_nothing_when_lipc_is_off() {
+        let off = config(false);
+        let before = spawns();
+        assert!(!open_book(&off, "/mnt/us/documents/PrivateCloud/A.mobi"));
+        assert!(!open_browser(&off, "http://kindle:8765/x/home"));
+        assert_eq!(active_app(&off), None);
+        assert!(wait_app_events(&off, 60).is_none());
+        assert_eq!(spawns(), before);
+    }
+
+    #[test]
+    fn each_appmgrd_call_counts_one_spawn_when_lipc_is_on() {
+        let on = config(true);
+        let before = spawns();
+        assert!(open_book(&on, "/mnt/us/documents/PrivateCloud/A.mobi"));
+        assert_eq!(spawns(), before + 1);
+        assert!(open_browser(&on, "http://kindle:8765/x/home"));
+        assert_eq!(spawns(), before + 2);
+        assert_eq!(active_app(&on), None);
+        assert_eq!(spawns(), before + 3);
+        assert!(wait_app_events(&on, 60).is_none());
+        assert_eq!(spawns(), before + 4);
+    }
+
+    #[test]
+    fn a_hung_call_is_killed_at_the_bound_and_a_quick_one_returns_its_output() {
+        let started = Instant::now();
+        let (ok, text) = run_bounded("sleep", &["30"], Duration::from_millis(200), true);
+        assert!(!ok);
+        assert_eq!(text, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let (ok, text) = run_bounded("sh", &["-c", "echo com.lab126.KPPMainApp"], BOUND, true);
+        assert!(ok);
+        assert_eq!(text.as_deref(), Some("com.lab126.KPPMainApp\n"));
+        // Output is not captured unless asked for; failure carries none.
+        assert_eq!(run_bounded("true", &[], BOUND, false), (true, None));
+        assert_eq!(run_bounded("false", &[], BOUND, true), (false, None));
+        assert_eq!(
+            run_bounded("/nonexistent-program", &[], BOUND, true),
+            (false, None)
+        );
+    }
+}

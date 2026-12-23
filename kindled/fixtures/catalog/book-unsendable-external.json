@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:ad886cb76d96aa435cfa",
+  "title": "Morning Arithmetic",
+  "meta": "2019",
+  "up": null,
+  "id": "ad886cb76d96aa435cfa",
+  "by": "Yusuf Demirci",
+  "size_bytes": null,
+  "blurb": "Forty short essays on counting: sheep, debts, syllables and the days left in a school term.",
+  "cover": null,
+  "delivery": {
+    "state": "unsendable",
+    "reason": "external",
+    "since": null,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "author:4e17d55816b47b4d",
+      "label": "More by this author"
+    }
+  ]
+}

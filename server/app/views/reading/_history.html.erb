@@ -1,0 +1,89 @@
+<%# Derived reading statistics; every duration is an estimate (see ReadingHistory). %>
+<p class="section-label">Reading history</p>
+<% if history.empty? %>
+  <div class="empty-state">
+    <span class="fleuron">❧</span>
+    No reading history recorded yet.<br>
+    <span class="small">History builds up from here on: each time a Kindle syncs a changed
+    position, or you turn pages in the web reader, one point is recorded.</span>
+  </div>
+<% else %>
+  <p class="chips">
+    <span class="stamp"><%= pluralize(history.current_streak, "day") %> current streak</span>
+    <span class="stamp"><%= pluralize(history.longest_streak, "day") %> longest streak</span>
+    <span class="stamp"><%= pluralize(started_count, "book") %> started</span>
+    <span class="stamp"><%= pluralize(finished_count, "book") %> finished</span>
+    <% if (rate = history.reading_rate) %>
+      <span class="stamp" title="Rough estimate over <%= pluralize(rate[:sessions], "session") %> of 5 minutes or more that moved forward, averaged across books of different lengths">~<%= number_with_precision(rate[:percent_per_hour], precision: 1) %>% of a book per hour</span>
+    <% end %>
+  </p>
+
+  <div class="heatmap-wrap"><%= reading_heatmap(history.days) %></div>
+  <p class="muted small">
+    One square per day (days change at midnight <%= ReadingSample.zone.tzinfo.name %>), darker meaning more recorded position updates.
+    In the last year: <%= history.known_seconds.positive? ? "#{reading_duration(history.known_seconds)} across sessions with a known length" : "no session of known length" %>;
+    <%= pluralize(history.unknown_duration_sessions, "session") %> had a single update, so their length is unknown and not counted.
+    Durations are estimates: a session lasts from its first to its last recorded update.
+  </p>
+
+  <p class="section-label">Recent sessions <span class="muted small">· times in <%= ReadingSample.zone.tzinfo.name %></span></p>
+  <% recent_sessions.each do |session| %>
+    <% book = history_books[session.book_id] %>
+    <% next unless book %>
+    <div class="file-row">
+      <%= link_to book_path(book), class: "duplicate-cover" do %>
+        <%= render "books/cover", book: book %>
+      <% end %>
+      <span class="grow small">
+        <%= link_to book.title, book_path(book) %>
+        <span class="book-author"> — <%= book.display_author %></span><br>
+        <span class="muted mono small">
+          <%= l session.started_at.in_time_zone(ReadingSample.zone), format: :short %> ·
+          <%= reading_duration(session.duration) %> ·
+          <%= pluralize(session.sample_count, "update") %>
+          <% if session.percent_gain&.positive? %> · +<%= number_with_precision(session.percent_gain, precision: 1) %>%<% end %>
+          · <%= history_devices[session.device_id]&.name || "device" %>
+        </span>
+      </span>
+    </div>
+  <% end %>
+
+  <% if finished_books.any? %>
+    <p class="section-label">Finished books</p>
+    <% finished_books.each do |finished| %>
+      <% book = history_books[finished.book_id] %>
+      <% next unless book %>
+      <div class="file-row">
+        <%= link_to book_path(book), class: "duplicate-cover" do %>
+          <%= render "books/cover", book: book %>
+        <% end %>
+        <span class="grow small">
+          <%= link_to book.title, book_path(book) %>
+          <span class="book-author"> — <%= book.display_author %></span><br>
+          <span class="muted mono small">
+            <% if finished.on_or_before? %>
+              finished on or before <%= l finished.finished_at.to_date, format: :long %> · already complete at the first record, start unknown
+            <% else %>
+              started <%= l finished.started_at.to_date, format: :long %> ·
+              finished <%= l finished.finished_at.to_date, format: :long %> ·
+              <%= finished.days_to_finish.zero? ? "same day" : pluralize(finished.days_to_finish, "day") %> from first record
+            <% end %>
+          </span>
+        </span>
+      </div>
+    <% end %>
+  <% end %>
+
+  <p class="section-label">By device</p>
+  <% device_splits.each do |split| %>
+    <div class="file-row">
+      <span class="stamp"><%= history_devices[split.device_id]&.name || "device" %></span>
+      <span class="grow small muted">
+        <%= pluralize(split.samples, "update") %> · <%= pluralize(split.books, "book") %> ·
+        <%= pluralize(split.sessions, "session") %> ·
+        <%= split.known_seconds.positive? ? "#{reading_duration(split.known_seconds)} with known length" : "no session of known length" %> (last year) ·
+        last <%= time_ago_in_words(split.last_at) %> ago
+      </span>
+    </div>
+  <% end %>
+<% end %>

@@ -1,0 +1,26 @@
+<%# Shared book-tile grid — used by the main library shelf
+    (books/index.html.erb) and any other page that renders a page of
+    Book records the same way (see smart_shelves/show.html.erb). Callers
+    are expected to have eager-loaded :book_files and :conversions on
+    `books`, so #conversion_failed_without_deliverable? below never N+1s. %>
+<div class="shelf">
+  <% books.each do |book| %>
+    <% external = book.external_entry? %>
+    <%= link_to book_path(book), class: "shelf-item #{"shelf-item--external" if external}", title: book.title do %>
+      <%= render "books/cover", book: book, flagged: book.conversion_failed_without_deliverable? %>
+      <span class="shelf-caption">
+        <span class="t"><%= book.title %></span>
+        <span class="a"><%= book.display_author %></span>
+        <%# File-less catalog entry: owned elsewhere, nothing to read here. %>
+        <% if external %>
+          <span class="a">
+            <span class="stamp stamp--pending" title="Owned in <%= book.store.presence || "another store" %>: Folio holds no file for it">external<%= " · #{book.store}" if book.store.present? %></span>
+            <% if book.drm_free_available? %>
+              <span class="stamp stamp--ready" title="The store offers a DRM-free download you can fetch and upload">DRM-free</span>
+            <% end %>
+          </span>
+        <% end %>
+      </span>
+    <% end %>
+  <% end %>
+</div>

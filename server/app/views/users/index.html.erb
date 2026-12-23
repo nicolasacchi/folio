@@ -1,0 +1,79 @@
+<% content_for :title, "Users — Folio" %>
+
+<p class="kicker">Access</p>
+<h1 class="page-title">Users</h1>
+<p class="muted small">
+  Everyone here can sign in to the library, and is a reader: once signed in,
+  anyone can switch to any other reader from the menu in the header, with no
+  password in between. The name is what a reader is called here and on the
+  Kindle; the email is only for signing in. Admins manage users and see
+  this page. Leave the password blank when adding someone to get a
+  generated one (shown once). Because a session can be any reader, removing
+  a user or changing a password signs out everyone but you.
+</p>
+
+<% if @generated_password.present? %>
+  <p class="section-label">Generated password</p>
+  <div class="device-row" role="status">
+    <span class="grow">
+      <b><%= @created_email %></b>
+      <span class="stamp stamp--pending">shown once</span>
+      <br>
+      <span class="small muted">Password:</span>
+      <span class="token-box" data-controller="clipboard" data-clipboard-text-value="<%= @generated_password %>">
+        <%= @generated_password %>
+        <button type="button" class="top-link" data-action="clipboard#copy" title="Copy password">copy</button>
+      </span>
+      <br>
+      <span class="small muted">Copy it now — it will not be shown again.</span>
+    </span>
+  </div>
+<% end %>
+
+<% @users.each do |user| %>
+  <div class="device-row">
+    <span class="grow">
+      <b><%= user.name %></b>
+      <% if user.admin? %><span class="stamp stamp--ready">admin</span><% end %>
+      <% if user == Current.user %><span class="stamp">you</span><% end %>
+      <br>
+      <span class="small muted">
+        <%= user.email_address %>
+        · added <%= l user.created_at.to_date, format: :long %>
+        <% if (last = user.sessions.maximum(:updated_at)) %> · last seen <%= time_ago_in_words(last) %> ago<% end %>
+      </span>
+    </span>
+
+    <%= form_with model: user, url: user_path(user), method: :patch, class: "settings-grid inline-user-form" do |form| %>
+      <%= form.text_field :name, required: true, maxlength: User::NAME_MAX, autocomplete: "off",
+            id: dom_id(user, :name), "aria-label": "Name of #{user.email_address}" %>
+      <%= form.password_field :password, placeholder: "new password",
+            autocomplete: "new-password", id: dom_id(user, :password), "aria-label": "New password for #{user.name}" %>
+      <% unless user == Current.user %>
+        <label class="small muted">
+          <%= form.check_box :admin, id: dom_id(user, :admin) %> admin
+        </label>
+      <% end %>
+      <%= form.submit "Save", class: "btn btn--quiet" %>
+    <% end %>
+
+    <% unless user == Current.user %>
+      <%= button_to "Remove", user_path(user), method: :delete, class: "btn btn--danger",
+            form: { data: { turbo_confirm: "Remove #{user.name} (#{user.email_address})? Everyone but you will be signed out and has to sign in again, and their books on the Kindles become everyone's." } } %>
+    <% end %>
+  </div>
+<% end %>
+
+<p class="section-label">Add user</p>
+<%= form_with model: @user, url: users_path do |form| %>
+  <%= form.label :name, "Name (blank = from the email)" %>
+  <%= form.text_field :name, maxlength: User::NAME_MAX, placeholder: "Serena", autocomplete: "off" %>
+  <%= form.label :email_address, "Email" %>
+  <%= form.email_field :email_address, placeholder: "reader@example.com", autocomplete: "off" %>
+  <%= form.label :password, "Password (blank = generate)" %>
+  <%= form.password_field :password, autocomplete: "new-password" %>
+  <label class="small muted"><%= form.check_box :admin %> admin</label>
+  <div class="actions">
+    <%= form.submit "Add user", class: "btn btn--primary" %>
+  </div>
+<% end %>

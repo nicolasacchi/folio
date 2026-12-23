@@ -1,0 +1,47 @@
+<%# A file-less catalog entry (Book#external_entry?): owned in a store's own
+    reader. Nothing to read, convert or send here; the page offers the store
+    link and a way to upload the real file. %>
+<div class="action-deck external-card">
+  <div class="action-row">
+    <span class="stamp stamp--pending" title="Folio holds no file for this book">external<%= " · #{book.store}" if book.store.present? %></span>
+    <% if book.drm_free_available? %>
+      <span class="stamp stamp--ready" title="The store offers a DRM-free download you can fetch and upload">DRM-free download available</span>
+    <% end %>
+  </div>
+
+  <div class="action-row">
+    <% if book.external_url.present? %>
+      <%= link_to book.external_url, class: "btn btn--primary", target: "_blank", rel: "noopener noreferrer" do %>
+        <%= render "shared/icon", name: "book-open" %><%= book.open_in_label %>
+      <% end %>
+    <% else %>
+      <span class="small muted">No store link saved. <%= link_to "Add one", edit_book_path(book) %>.</span>
+    <% end %>
+  </div>
+
+  <p class="small muted">
+    <% if book.purchased_on %>Purchased <%= l book.purchased_on, format: :long %>. <% end %>
+    Folio holds no file for this book, so it cannot be read here, converted or sent to a Kindle.
+  </p>
+  <% if book.drm_free_available? && book.drm_free_hint.present? %>
+    <p class="small"><b>How to get the DRM-free file:</b> <%= book.drm_free_hint %></p>
+  <% end %>
+
+  <%= form_with url: uploads_path, multipart: true, class: "external-upload" do %>
+    <%= hidden_field_tag :book_id, book.id %>
+    <%= label_tag :files, "Have the file? Upload it and this becomes a normal book", class: "small muted" %>
+    <%= file_field_tag "files[]", id: "files", accept: BookFile::FORMATS.map { |f| ".#{f}" }.join(",") %>
+    <button class="btn btn--quiet" type="submit">Upload file</button>
+  <% end %>
+
+  <div class="action-row">
+    <%= link_to edit_book_path(book), class: "btn btn--quiet" do %>
+      <%= render "shared/icon", name: "pencil" %>Edit
+    <% end %>
+    <span class="action-row__spacer"></span>
+    <%= button_to book_path(book), method: :delete, class: "btn btn--danger",
+          form: { data: { turbo_confirm: "Delete “#{book.title}” from the catalog?" } } do %>
+      <%= render "shared/icon", name: "trash" %>Delete
+    <% end %>
+  </div>
+</div>

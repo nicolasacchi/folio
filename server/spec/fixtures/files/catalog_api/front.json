@@ -1,0 +1,93 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "front",
+  "key": "front",
+  "title": "Catalog",
+  "meta": "3,412 books",
+  "up": null,
+  "fulltext": true,
+  "sections": [
+    {
+      "title": "Next in your series",
+      "more": null,
+      "rows": [
+        {
+          "t": "book",
+          "id": "1d0761c5ac75212a2f5e",
+          "title": "The Cartographer's Winter",
+          "sub": "The Tidewater Quartet #3",
+          "state": "none",
+          "snippet": null
+        },
+        {
+          "t": "book",
+          "id": "bcffe94379b7fcece5e7",
+          "title": "Ember Tithe",
+          "sub": "Ashfall Chronicles #2",
+          "state": "queued",
+          "snippet": null
+        }
+      ]
+    },
+    {
+      "title": "New in Folio",
+      "more": {
+        "k": "new",
+        "label": "All new"
+      },
+      "rows": [
+        {
+          "t": "book",
+          "id": "73512c3156f68f9dddb1",
+          "title": "Saltwater Catechism",
+          "sub": "Bram Okafor-Lind",
+          "state": "none",
+          "snippet": null
+        },
+        {
+          "t": "book",
+          "id": "f1ca523718476ad790bc",
+          "title": "Nine Rooms of Quiet",
+          "sub": "Dario Venturi",
+          "state": "on_device",
+          "snippet": null
+        },
+        {
+          "t": "book",
+          "id": "ab897eae9047ba910641",
+          "title": "Thirteen Tides",
+          "sub": "Ilse Varga",
+          "state": "none",
+          "snippet": null
+        }
+      ]
+    }
+  ],
+  "nav": [
+    {
+      "k": "authors",
+      "label": "Authors"
+    },
+    {
+      "k": "series",
+      "label": "Series"
+    },
+    {
+      "k": "shelves",
+      "label": "Shelves"
+    },
+    {
+      "k": "all",
+      "label": "All books"
+    },
+    {
+      "k": "notes",
+      "label": "Notes"
+    },
+    {
+      "k": "device",
+      "label": "This Kindle"
+    }
+  ]
+}

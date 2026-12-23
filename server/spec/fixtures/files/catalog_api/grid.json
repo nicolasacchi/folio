@@ -1,0 +1,149 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "grid",
+  "key": "authors",
+  "title": "Authors",
+  "meta": "1,204 authors",
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "cells": [
+    {
+      "k": "authors:a",
+      "label": "A",
+      "count": 61
+    },
+    {
+      "k": "authors:b",
+      "label": "B",
+      "count": 88
+    },
+    {
+      "k": "authors:c",
+      "label": "C",
+      "count": 47
+    },
+    {
+      "k": "authors:d",
+      "label": "D",
+      "count": 74
+    },
+    {
+      "k": "authors:e",
+      "label": "E",
+      "count": 39
+    },
+    {
+      "k": "authors:f",
+      "label": "F",
+      "count": 52
+    },
+    {
+      "k": "authors:g",
+      "label": "G",
+      "count": 68
+    },
+    {
+      "k": "authors:h",
+      "label": "H",
+      "count": 71
+    },
+    {
+      "k": "authors:i",
+      "label": "I",
+      "count": 19
+    },
+    {
+      "k": "authors:j",
+      "label": "J",
+      "count": 33
+    },
+    {
+      "k": "authors:k",
+      "label": "K",
+      "count": 58
+    },
+    {
+      "k": "authors:l",
+      "label": "L",
+      "count": 77
+    },
+    {
+      "k": "authors:m",
+      "label": "M",
+      "count": 104
+    },
+    {
+      "k": "authors:n",
+      "label": "N",
+      "count": 28
+    },
+    {
+      "k": "authors:o",
+      "label": "O",
+      "count": 21
+    },
+    {
+      "k": "authors:p",
+      "label": "P",
+      "count": 66
+    },
+    {
+      "k": "authors:q",
+      "label": "Q",
+      "count": 4
+    },
+    {
+      "k": "authors:r",
+      "label": "R",
+      "count": 59
+    },
+    {
+      "k": "authors:s",
+      "label": "S",
+      "count": 71
+    },
+    {
+      "k": "authors:t",
+      "label": "T",
+      "count": 47
+    },
+    {
+      "k": "authors:u",
+      "label": "U",
+      "count": 6
+    },
+    {
+      "k": "authors:v",
+      "label": "V",
+      "count": 31
+    },
+    {
+      "k": "authors:w",
+      "label": "W",
+      "count": 44
+    },
+    {
+      "k": null,
+      "label": "X",
+      "count": 0
+    },
+    {
+      "k": "authors:y",
+      "label": "Y",
+      "count": 9
+    },
+    {
+      "k": "authors:z",
+      "label": "Z",
+      "count": 12
+    },
+    {
+      "k": "authors:0",
+      "label": "#",
+      "count": 15
+    }
+  ]
+}

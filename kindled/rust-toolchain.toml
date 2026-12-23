@@ -1,0 +1,8 @@
+# Pinned so the binary that goes onto the device is reproducible: the same
+# commit builds with the same compiler on the host, in CI and inside the
+# build-kindle.sh docker image (rustup fetches it there on first use).
+# Bump deliberately, together with a full test + clippy run.
+[toolchain]
+channel = "1.93.1"
+components = ["clippy"]
+targets = ["armv7-unknown-linux-musleabihf"]

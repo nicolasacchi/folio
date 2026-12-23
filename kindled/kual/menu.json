@@ -1,0 +1,82 @@
+{
+    "items": [
+        {
+            "name": "Folio",
+            "priority": -900,
+            "items": [
+                {
+                    "name": "Sync now",
+                    "priority": 1,
+                    "action": "bin/kindled.sh",
+                    "params": "sync",
+                    "exitmenu": false,
+                    "refresh": true,
+                    "internal": "status Folio: syncing"
+                },
+                {
+                    "name": "Start background sync",
+                    "priority": 2,
+                    "action": "bin/kindled.sh",
+                    "params": "start",
+                    "exitmenu": false,
+                    "refresh": false,
+                    "internal": "status Folio: starting daemon"
+                },
+                {
+                    "name": "Stop background sync",
+                    "priority": 3,
+                    "action": "bin/kindled.sh",
+                    "params": "stop",
+                    "exitmenu": false,
+                    "refresh": false,
+                    "internal": "status Folio: stopping daemon"
+                },
+                {
+                    "name": "Refresh Kindle library",
+                    "priority": 4,
+                    "action": "bin/kindled.sh",
+                    "params": "refresh",
+                    "exitmenu": false,
+                    "refresh": true,
+                    "internal": "status Folio: refreshing library"
+                },
+                {
+                    "name": "Status (written to the log)",
+                    "priority": 5,
+                    "action": "bin/kindled.sh",
+                    "params": "status",
+                    "exitmenu": false,
+                    "refresh": false,
+                    "internal": "status Folio: status appended to kindled.log"
+                },
+                {
+                    "name": "Open Folio Home",
+                    "priority": 6,
+                    "action": "bin/kindled.sh",
+                    "params": "home-open",
+                    "exitmenu": true,
+                    "refresh": false,
+                    "internal": "status Folio: opening Folio Home"
+                },
+                {
+                    "name": "Install Folio Home launcher",
+                    "priority": 7,
+                    "action": "bin/kindled.sh",
+                    "params": "home-install",
+                    "exitmenu": false,
+                    "refresh": false,
+                    "internal": "status Folio: launcher written (see kindled.log)"
+                },
+                {
+                    "name": "Remove Folio Home launcher",
+                    "priority": 8,
+                    "action": "bin/kindled.sh",
+                    "params": "home-remove",
+                    "exitmenu": false,
+                    "refresh": false,
+                    "internal": "status Folio: launcher removed (see kindled.log)"
+                }
+            ]
+        }
+    ]
+}

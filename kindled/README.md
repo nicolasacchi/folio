@@ -1,0 +1,782 @@
+# kindled
+
+kindled is the Kindle's side of Folio: a small daemon for a jailbroken
+Kindle. It
+
+- fetches the books that were sent to this Kindle in Folio, checks every byte
+  and puts them in the Kindle's library;
+- sends Folio where each book was left, its highlights and its notes, and can
+  bring in newer ones from another device;
+- serves **Folio Home**, a page in the stock Kindle browser: the book being
+  read, the shelves of this Kindle, and the whole Folio library to browse and
+  send from;
+- on a Kindle several people share, gives every reader their own Home and, in
+  the same book, their own bookmark, highlights and notes.
+
+Books open in the stock reader. kindled is one static ARMv7 binary of less
+than 2 MB with no runtime; it speaks HTTPS through rustls with Mozilla's root
+certificates built in, so the Kindle's own certificate store never matters.
+
+Three rules shape everything below:
+
+1. **It stays in the userstore.** kindled works inside `/mnt/us`. Outside it
+   there are a few lock files on tmpfs and some read-only looks at the system,
+   all of them [listed](#touched-outside-the-userstore). Nothing on the root
+   filesystem is written.
+2. **What can lose something is off until you switch it on.** Deleting books,
+   writing reading state, touching the firmware's cover cache and running
+   `lipc` each have a switch, and each switch starts at `0`.
+3. **In doubt it does nothing.** An unmounted userstore, a lock that cannot be
+   taken, a manifest it does not know or a changed firmware stop a pass before
+   it touches a book.
+
+## Contents
+
+- [Which Kindles](#which-kindles)
+- [Install](#install): [build](#build), [first run](#first-run),
+  [start it](#start-it), [KUAL](#kual)
+- [Commands](#commands)
+- [Config](#config): [when a pass runs](#when-a-pass-runs)
+- [What a pass does](#what-a-pass-does)
+- [Folio Home](#folio-home)
+- [The catalog](#the-catalog)
+- [Readers](#readers)
+- [Reader positions](#reader-positions)
+- [Pausing](#pausing)
+- [Firmware fingerprint](#firmware-fingerprint)
+- [Orphans](#orphans)
+- [Touched outside the userstore](#touched-outside-the-userstore)
+- [Hardening](#hardening)
+- [Security](#security)
+- [Tests](#tests)
+- [Verified](#verified)
+- [Uninstall](#uninstall)
+
+Installing step by step, upgrading, rolling back and troubleshooting are in
+the runbook, `docs/kindled-operations-runbook.html`.
+
+## Which Kindles
+
+kindled has run on a Paperwhite 12 (firmware 5.18.5) and a Paperwhite 11
+(firmware 5.19.2); [Verified](#verified) says what was seen on them. Any other
+model or firmware is unknown, including whether the binary runs at all. Before
+anything else, on the device:
+
+```sh
+uname -m                              # expect armv7l, a 32-bit ARM userland
+/mnt/us/privatecloud/kindled.new help # must print the version and the usage
+```
+
+`kindled help` touches nothing: no config, no network, no file. If either
+command answers anything else, stop there.
+
+## Install
+
+### Build
+
+```sh
+./build-kindle.sh   # docker (rust-musl-cross image), or a local rustup toolchain
+scp target/armv7-unknown-linux-musleabihf/release/kindled \
+    root@KINDLE:/mnt/us/privatecloud/kindled.new
+```
+
+The build is `--locked`, uses the compiler pinned in `rust-toolchain.toml`,
+bakes the git commit into the version and prints the binary's SHA-256. Compare
+it with `sha256sum` on the device after copying. Commit first: a `-dirty`
+build cannot be traced to a commit. The docker image is there because rustls'
+`ring` backend has C and assembly parts that need an ARM musl compiler. CI
+builds the same binary on every push and keeps it, with its checksum, as the
+artifact `kindled-armv7`.
+
+Always copy to `kindled.new` and swap, as the runbook's deploy section
+describes; never write over the running binary.
+
+### First run
+
+The device token comes from the Devices page of Folio. The commands run from
+`/mnt/us/privatecloud`:
+
+```sh
+kindled init https://folio.example.org <device-token>  # writes the config, checks the server
+kindled doctor                                         # read-only checks of the device
+kindled doctor --online                                # the same, plus one manifest request
+kindled sync --dry-run                                 # prints what a pass would do
+kindled sync                                           # one real pass
+```
+
+`init` writes every switch into the config with its safe value. A config that
+lacks a key gets the same value, so an incomplete file never does more than a
+complete one. Bringing books in (`AUTO_DOWNLOAD`) and sending reading state and
+clippings to Folio (`SDR_PUSH`, `CLIPPINGS`) are on; everything else is off.
+Turn the others on one at a time, in the order of the runbook's staged install.
+
+### Start it
+
+`kindled daemon` runs a pass every few minutes and serves Folio Home. **Nothing
+starts it by itself**: after a restart of the Kindle somebody has to start it
+again, from KUAL or from a shell:
+
+```sh
+cd /mnt/us/privatecloud && setsid nohup ./kindled daemon >> kindled.log 2>&1 < /dev/null &
+```
+
+The optional boot job in `upstart/kindled.conf` does it at every boot and
+restarts a daemon that died. Installing it is the one step that writes to the
+root filesystem (`/etc/upstart/kindled.conf`, by hand, after `mntroot rw`), and
+a firmware update removes it. It has only been used on the Paperwhite 11.
+
+### KUAL
+
+`kual/` is a KUAL extension:
+
+```sh
+scp -r kual root@KINDLE:/mnt/us/extensions/folio
+```
+
+| Entry | Does |
+| --- | --- |
+| Sync now | one pass |
+| Start / Stop background sync | the daemon, through upstart when the boot job is installed |
+| Refresh Kindle library | asks the firmware to scan its library; only with `LIPC=1` |
+| Status | appends `kindled status` to the log |
+| Open Folio Home | `kindled home open` |
+| Install / Remove Folio Home launcher | `kindled home install-launcher`, `remove-launcher` |
+
+Everything it prints goes to `/mnt/us/privatecloud/kindled.log`. The script
+keeps the daemon's pid in a file on tmpfs and trusts it only while that process
+really is `kindled daemon`.
+
+## Commands
+
+```sh
+kindled init <server-url> <device-token>
+kindled sync                    # one pass
+kindled sync --dry-run          # fetch the manifest, print what a pass would do
+kindled daemon                  # keep passing, serve Folio Home
+kindled stop                    # stop the daemon (exit 0 stopped, 3 none running, 2 failed)
+kindled list                    # print the manifest
+kindled status                  # config, switches, pause, books, the last pass
+kindled doctor [--online]       # read-only checks; exit 1 on any BLOCK line
+kindled accept-firmware         # trust the current firmware string
+kindled home [status]           # Folio Home: switches, port, links, readers, positions, cache, launcher
+kindled home open               # show Folio Home in the browser
+kindled home install-launcher   # write /mnt/us/documents/Folio.sh
+kindled home remove-launcher    # delete it again
+kindled version                 # e.g. kindled 0.7.3+abc1234
+kindled help                    # version and usage; touches nothing
+```
+
+- `init` is the only command that creates the base directory and writes the
+  config. It writes the whole file anew: run it once, edit by hand afterwards.
+- `sync --dry-run` makes one `GET` and nothing else: no lock, no file, no
+  `lipc`, no process. It prints a line per book, with the reason for each one
+  it would skip.
+- `doctor` only reads, and never runs the programs it looks for. Every line
+  ends in `OK`, `WARN` or `BLOCK`.
+- `home open` needs `HOME=1` and `LIPC=1`, and refuses while kindled is paused
+  or the firmware is not accepted. When no daemon is running it starts one,
+  detached and logging to `kindled.log`, and waits up to 20 seconds for the
+  page. It never prints the address: that holds the page's secret.
+- `home install-launcher` never overwrites a file at that name that kindled did
+  not write, and `remove-launcher` never deletes one.
+- `status`, `list`, `doctor` and `--dry-run` never change file permissions;
+  `init`, `sync`, `daemon` and `accept-firmware` put the config back to `0600`.
+
+The version carries the commit it was built from (`-dirty` when `kindled/` had
+uncommitted changes; a plain `cargo build` has none). Folio shows it on the
+Devices page.
+
+## Config
+
+`/mnt/us/privatecloud/config` is a plain `KEY=VALUE` file: `#` starts a
+comment, quotes around a value are ignored, the last assignment of a key wins.
+The daemon reads it when it starts, so restart it after a change.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `SERVER_URL` | required | `https://…`, or `http://IP:3000` on a trusted network |
+| `API_TOKEN` | empty | the device token from Folio's Devices page |
+| `DOCUMENT_DIR` | `/mnt/us/documents/PrivateCloud` | where books land: a folder of its own below `/mnt/us/documents` |
+| `AUTO_DOWNLOAD` | `1` | download new books |
+| `SDR_PUSH` | `1` | send reading state (page, highlights, notes) to Folio |
+| `CLIPPINGS` | `1` | send `My Clippings.txt` when it changed |
+| `SDR_APPLY` | `0` | write newer reading state from Folio beside the book. Keep `0` with `POSITIONS=1`, see [Reader positions](#reader-positions) |
+| `REMOVALS` | `0` | delete books Folio asks to remove |
+| `THUMBNAILS` | `0` | put Folio's covers into the firmware's cover cache |
+| `LIPC` | `0` | talk to the firmware through `lipc`: library rescan, awake test, battery, opening books and the browser |
+| `HOME` | `0` | Folio Home |
+| `HOME_PORT` | `8765` | its port on `127.0.0.1`, 1024 to 65535. A port that is taken means no Folio Home, not no daemon |
+| `HOME_RETURN` | `1` | go back to Folio Home when a book opened from it is closed (needs `HOME=1` and `LIPC=1`) |
+| `HOME_LINK_1` … `HOME_LINK_6` | none | `Label\|https://host/path`, a button on the More page. The label has 1 to 24 characters; the address is `https://`, plain ASCII, at most 300 bytes. A bad value is ignored and named by `doctor` |
+| `CATALOG` | `0` | the Folio library inside Folio Home (needs `HOME=1`) |
+| `POSITIONS` | `0` | each reader their own bookmark, highlights and notes (needs `HOME=1`, `LIPC=1` and two or more readers) |
+| `POLL_INTERVAL` | `300` | seconds between passes |
+| `FAST_POLL` | `30` | while awake: seconds between looks at the local reading state, and the first gap between questions to the server. `0` switches the fast path off. Needs `LIPC=1` |
+| `PROBE_MAX` | `300` | the longest gap between questions to the server. `0` keeps it at `FAST_POLL` |
+| `FULL_PASS_INTERVAL` | `1800` | a full pass at least this often while nothing changes. `0` means every `POLL_INTERVAL` |
+| `MIN_FREE_MB` | `200` | free space that must remain after any write |
+| `BOOK_IN_USE_SECS` | `300` | a book whose reading state changed this recently counts as open. `0` never waits |
+| `THUMBNAIL_DIR` | `/mnt/us/system/thumbnails` | the firmware's cover cache |
+| `CLIPPINGS_PATH` | `/mnt/us/documents/My Clippings.txt` | only ever read |
+| `HARDENING` | `0` | system changes; only in a build that has them, see [Hardening](#hardening) |
+
+A switch that is on by default is turned off only by `0`, `false`, `no` or
+`off`; one that is off by default is turned on only by `1`, `true`, `yes` or
+`on`. `PRIVATECLOUD_DIR` in the environment replaces the base directory, for
+tests and development.
+
+### When a pass runs
+
+A pass runs every `POLL_INTERVAL`. With `LIPC=1` kindled can ask whether the
+Kindle is awake, and while it is, it looks every `FAST_POLL` seconds:
+
+- **for local changes**, without any network: a book whose sidecar has moved on
+  since it was last sent starts a pass at once;
+- **for news on the server**, with one small request (about 1 KB). The gap
+  between requests starts at `FAST_POLL` after any activity, doubles while
+  nothing happens up to `PROBE_MAX`, and starts over when the Kindle wakes up.
+
+While that answers "nothing changed", full passes are only a safety net, every
+`FULL_PASS_INTERVAL`. When it cannot answer (asleep, no network, `LIPC=0`), the
+full pass stays at `POLL_INTERVAL`. After a pass that could not reach the
+server the wait grows to two and then four times `POLL_INTERVAL`, and ends
+early as soon as the server answers. Each change triggers one early pass, not
+one per look.
+
+A pass that a pause, a frozen firmware or a busy lock stopped is quiet: one
+plain wait, no requests in between.
+
+## What a pass does
+
+**Checks first.** The userstore is mounted, there is no `PAUSE` file, and the
+pass lock is free. If one fails nothing happens at all: no request, no write.
+
+**The manifest.** kindled asks Folio for `/api/v1/manifest` with the device
+token. It lists the books queued for this Kindle, never the whole library.
+kindled reads manifest versions 3 and 4 and refuses anything else, follows no
+redirect, and sends only the status report when Folio says the device is
+paused.
+
+**Light work, then heavy work.** Reading state, covers and `My Clippings.txt`
+go first, so these small requests never wait behind a download. Downloads and
+replacements follow, removals come last.
+
+### Downloads
+
+- A book comes in 4 MiB pieces into a hidden partial file, is checked against
+  the SHA-256 of the manifest and only then renamed into place. A lost
+  connection or a stop leaves the partial for the next pass to continue.
+- `MIN_FREE_MB` must remain free afterwards. The new file is complete before
+  the old one goes, so the old one's size does not count as free. Without room
+  the book is skipped as `low_space`.
+- More bytes than the manifest announced are cut off and the partial is
+  dropped.
+- A file that is already there with the right size and hash is adopted:
+  recorded, not downloaded.
+- Two books that would share a file name are never mixed: the second is skipped
+  as `filename_collision`, and no download deletes a file another book holds.
+- A book that is open is left alone (`book_in_use`): its replacement, restore
+  and removal wait. "Open" means that its reading state was written within
+  `BOOK_IN_USE_SECS`, or that Folio Home opened it for a reader within that
+  time. A book left on one page for longer looks closed.
+
+When Folio replaces a book's file under the same name, the sidecar stays where
+it is and the reader keeps the page. With `LIPC=1` kindled removes the old file
+first and gives the firmware a moment to notice; with `LIPC=0` it is one
+rename.
+
+**A new file name** is a deletion of the old file, so it needs `REMOVALS=1`;
+without it the book waits as `removals_off`. The old reading state is sent
+before the download starts, and the old file goes only once that has
+succeeded. The page follows to the new name with `SDR_APPLY=1`; without it the
+new file starts at the beginning and the old state is in Folio. A name that
+differs only in upper and lower case is the same file on this filesystem:
+kindled compares inodes, not spellings, and deletes nothing.
+
+### Reading state
+
+The Kindle keeps a *sidecar* directory beside each book, `<name>.sdr/`, with the
+page, the highlights and the notes.
+
+- **Sending** (`SDR_PUSH=1`): a sidecar that changed is packed and sent, and
+  counts as sent only when Folio answers with the hash of what it stored.
+  Sidecars over 20 MiB are reported as `too_large`.
+- **Receiving** (`SDR_APPLY=1`): the newest state wins across devices. A newer
+  one from Folio is checked and unpacked beside the book after the present
+  sidecar was put into a backup. It waits while the book is open, while the
+  clocks differ by more than two minutes, and while anything local has not
+  reached Folio: kindled never overwrites what only the Kindle has.
+
+### Removals
+
+With `REMOVALS=1`, a book Folio asks to remove first has its reading state
+sent. Then the book, its sidecar, its backup and the cover kindled itself
+installed are deleted, and Folio is told only once they are verifiably gone. A
+deletion that failed is neither reported nor forgotten. kindled only ever
+deletes a plain file directly inside `DOCUMENT_DIR`.
+
+### The status report
+
+Every pass ends by telling Folio: free space, battery, firmware, kindled's
+version and switches, the errors of the pass, what was skipped and why, the
+clock difference, and the books really on the Kindle. Folio closes deliveries
+against that list, so only a pass that ran to its end sends it; any other pass
+sends none, and Folio concludes nothing.
+
+### Files kindled keeps
+
+All below `/mnt/us/privatecloud`:
+
+| File | Holds |
+| --- | --- |
+| `config` | the switches and the device token, `0600` |
+| `state.json`, `state.json.bak` | which books are on the Kindle and what was synced. Written whole, synced and renamed into place: the Kindle loses power when it likes |
+| `last-sync.txt` | the outcome of the last pass in plain words, readable over USB |
+| `firmware.accepted` | the [firmware fingerprint](#firmware-fingerprint) |
+| `kindled.log`, `kindled.log.1` | the log, cut at 1 MiB when the daemon starts |
+| `home/` | Folio Home's titles and covers |
+| `positions/` | the [sidecars put aside](#reader-positions) for other readers |
+| `PAUSE` | yours: see [Pausing](#pausing) |
+
+They are rewritten only when something changed, so an idle daemon leaves the
+flash alone. Each book keeps one backup, `<name>.sdr.bak-<timestamp>`, the
+newest. Leftovers of an interrupted restore are swept after an hour, partial
+downloads nobody wants after a day.
+
+### One at a time, and stopping
+
+One pass runs at a time: a second finds the lock taken, says `another sync is
+running` and ends. A second daemon refuses to start. Without a usable lock file
+nothing runs at all.
+
+`kindled stop` or SIGTERM ends the daemon at the next safe point, normally
+within seconds, never in the middle of a deletion, a rename or an unpack. A
+`PAUSE` file or a userstore that vanishes is noticed at the same points, and
+about once per MiB of a download.
+
+## Folio Home
+
+The stock Home and Library of a Kindle that is not registered show an error or
+nothing. Folio Home takes their place without replacing them: it is a page in
+the Kindle's own browser, served by kindled on `127.0.0.1`. A tap on a book
+opens it in the stock reader. It has no script and nothing from outside, works
+offline, and is sized for the Paperwhite 12's browser (636 x 740 CSS pixels) so
+that nothing scrolls.
+
+`HOME=1` serves it. Opening books and the browser goes through `lipc`, so it
+also needs `LIPC=1`; without that the page can be read but its books cannot be
+opened, and it says why.
+
+**The bar** runs along the bottom of every screen: Home, Library, the Library's
+pages, the last sync with its button, and More. With the catalog on, a
+`Catalog` cell stands before More; without it the first `HOME_LINK` has a cell
+of its own on Home.
+
+- **Home**: the book read last as one large button (*Continue reading*, *Start
+  reading* or *Read again*) and the next books below it: as rows when there are
+  two to four, as a shelf of covers from five. A book without a cover gets a
+  typeset one. A book whose file is missing is a dashed tile and no button. A
+  book still coming from Folio is a tile marked *On the way*.
+- **Library**, from seven books: all of them in a grid of 15 a page. Up to
+  three pages have their own cells in the bar; with more, arrows take their
+  place.
+- **More**: your links, the books on their way, the last sync, how many books
+  there are and how much space is free.
+- **Sync**: the bar says when the last sync was and how it went. A tap asks for
+  one; the page refreshes itself once, 15 seconds later.
+
+Books being read come first, then new ones, then finished ones. A book is
+finished past 96%, the same mark as on the website.
+
+**Where it comes from.** An ordinary pass writes titles, authors, progress and
+small covers into `home/`, each cover checked against its hash. The page only
+reads local files and never talks to the server. The percent is Folio's, as of
+the last sync; the order also uses what this Kindle knows, so it is right
+offline.
+
+**Opening it.** `kindled home install-launcher` writes
+`/mnt/us/documents/Folio.sh`, which the Kindle's library lists like a book; a
+tap opens Folio Home, and starts the daemon first when none is running: after a
+reboot, without the boot job, that tap is what brings syncing back. A daemon
+stopped by hand is started again by a tap too; to keep Folio still, use
+[`PAUSE`](#pausing). The page's address holds a secret that changes every time
+the daemon starts, so a tab left open from before answers 404; open it from the
+launcher again.
+
+**Coming back.** With `HOME_RETURN=1`, closing a book that was opened from Home
+brings Home back instead of the stock library. One `lipc-wait-event` process
+watches while the book is open. Anything it does not expect (another
+application, a book left open for more than twelve hours) ends the watch
+instead of acting, and Home is then one tap on the launcher away.
+
+**When it only reads.** While kindled is [paused](#pausing) or the firmware is
+not accepted, Folio Home shows a banner, opens nothing and brings nothing back.
+
+## The catalog
+
+With `CATALOG=1`, Folio Home also shows the whole Folio library: browse it, see
+what is on this Kindle, and send a book here. The device's *Catalog on the
+Kindle* switch in Folio must be on too.
+
+- **Browse** by author, series, shelf or title, search titles, and search inside
+  books when Folio has indexed their text.
+- **A book's page** has its cover, its description, its state on this Kindle and
+  one button for what can be done: *Send to this Kindle*, *Try again*, *Keep
+  it*, *Remove from this Kindle* or *Open*. While a book is on its way the page
+  refreshes itself, for about three minutes. A book with DRM is never offered;
+  the page says why.
+- **Remove** asks first, needs `REMOVALS=1`, and works at most ten times an
+  hour.
+- **Notes** lists highlights and notes, four to a page, of the whole library or
+  of one book. When Folio knows two or more readers, the last line of each
+  starts with the name of who made it. The device's *Show notes and highlights
+  on the Kindle* switch in Folio turns this on.
+
+One thread talks to Folio for all of this: one request at a time, none
+repeated, at most 30 a minute, and it waits when Folio says so. When the answer
+takes more than two and a half seconds the page says *Asking Folio* and tries
+again by itself. A few screens and covers stay in memory, a screen for two
+minutes at most; nothing is written to the userstore. Offline it says so, and
+the books on the Kindle still open from Home.
+
+## Readers
+
+Several people can share one Kindle and one Folio, with no passwords between
+them. A book on the Kindle belongs to the reader who sent it; everybody can
+still see and open everybody's books. Folio decides whether there are readers
+(the device's *Reader profiles* switch); kindled has no key for it. With fewer
+than two readers none of this section applies and the pages are the ones
+described above.
+
+- **Who is reading.** Every Home belongs to one reader, the *active* one, whose
+  name stands in the top right corner. A tap on it opens **Who's reading?**: a
+  card per reader with their book and how far they are, their books on this
+  Kindle and a few numbers (streak, reading time this week, books finished).
+  Another card switches to that reader. Below stands the active reader's
+  highlight of the day. Up to six readers fit.
+- **Home** shows the active reader's books and the shared ones, those nobody
+  owns.
+- **Library** has a tab per reader and one for all, from the first book on, and
+  three orders: recent, title, author. Covers of other readers' books carry
+  their owner's name. With the catalog on, the caption under a cover leads to
+  the book's page.
+- **The catalog** is asked as the active reader: its front page has suggestions
+  for them, a book they send is theirs, and a book's page says whose it is.
+  *Make it mine* takes over a book of somebody else.
+
+The choice of reader is kept in memory and written down by the next pass of the
+daemon; after a restart the last one written is active. A pass started by hand
+beside the daemon does not know the choice and leaves the stored one alone.
+Ownership comes with the manifest, so *Make it mine* and a book just sent show
+on Home and in the Library after the next sync.
+
+## Reader positions
+
+The Kindle keeps one sidecar beside a book, so whoever reads it moves
+everybody's bookmark. With `POSITIONS=1` each reader has their own bookmark,
+highlights and notes in the same book, sees their own percent on every page,
+and their reading counts for them.
+
+It is in force while `POSITIONS=1`, `HOME=1`, `LIPC=1` and there are two or
+more readers.
+
+> **Two things to know.**
+>
+> - It works for books opened **from Folio Home**. A book opened from the
+>   Kindle's own library is read on whatever bookmark lies beside it; kindled
+>   does not see that open.
+> - **Keep `SDR_APPLY=0`.** kindled knows when Folio Home opened a book, not
+>   how long it stays open. A newer state from Folio could be written beside a
+>   book somebody is still reading, and the reader would write its own older
+>   one over it on closing. `kindled doctor` warns when both are on.
+
+**How it works.** The sidecar beside a book is the *live* one and belongs to one
+reader, the book's *holder*. Every other reader's is *put aside*, whole:
+
+```text
+/mnt/us/privatecloud/positions/<book id>/slot.json      who holds the live sidecar
+/mnt/us/privatecloud/positions/<book id>/<reader id>/   that reader's sidecar, put aside
+```
+
+When the active reader opens a book somebody else holds, kindled renames the
+live sidecar into its holder's directory, renames the active reader's back
+beside the book, writes the new holder into `slot.json`, and only then opens
+the book. A reader without a sidecar starts at the beginning. Nothing is copied
+and nothing is deleted. The sync loop is woken, so the sidecar put aside
+reaches Folio.
+
+**Whose the first bookmark is.** The owner's; a pass writes that down for every
+owned book, so a later *Make it mine* does not hand the old owner's bookmark to
+the new one. For a shared book it goes to the first reader who opens it from
+Folio Home.
+
+**When a swap is refused, the book is not opened**: better that than reading on
+somebody else's bookmark.
+
+| The page says | Because |
+| --- | --- |
+| *The bookmark of this book is still being saved. Try again in a moment.* | the reader application is in front, the sidecar was written less than two seconds ago, a pass is packing it, or the book's file is being replaced under a new name |
+| *Your bookmark of this book could not be put in place.* | anything else, with the reason in `kindled.log` |
+| the paused page | the `PAUSE` file, or the userstore check |
+
+**A swap cut short** (the daemon died between two renames) is finished or
+undone from what is on disk, at the next start, pass or open, once the book is
+at rest. Until then nothing of that book is synced or removed, and the log says
+`the unfinished swap of <id> waits`. A directory whose owner cannot be known is
+kept as `live.kept-<seconds>` and never sent.
+
+**Sync.** Every sidecar is sent under its own reader's name, the live one and
+the ones put aside. State from Folio is only ever written to the live one, and
+only the holder's own. When Folio no longer knows a reader, their sidecar
+cannot be saved any more: that is logged and holds nothing else up. For
+`BOOK_IN_USE_SECS` after Folio Home opened a book for a reader the book counts
+as open.
+
+**Removing or renaming a book** sends every reader's sidecar first; if one of
+them fails, nothing is deleted. The sidecars put aside survive a new file name,
+and a book adopted again under a new id takes them along.
+
+**What each reader sees.** Percent, last read and the order of the shelves are
+the active reader's own. The percent is Folio's for that reader; the last read
+is the newer of Folio's and the bookmark on this Kindle. A book of somebody
+else that a reader has started stands on their Home too, with the owner's name
+on its cover. After their first session in it the percent appears with the next
+sync.
+
+**A broken `slot.json`** (damaged, or written by a kindled that knows more)
+stops everything for its book: it is not opened from Folio Home, not synced and
+not removed. `kindled doctor` names the file. `kindled home status` says
+whether reader positions are in force and how many books have more than one
+bookmark.
+
+**Switching it off**: `POSITIONS=0` and a restart, or *Reader profiles* off in
+Folio. Nothing is swapped back and nothing is deleted: each book keeps its last
+holder's sidecar, which is still synced under that name, and the others wait
+under `positions/` until it is on again.
+
+**Before installing a kindled that does not know reader positions**, open every
+book once as its owner from Folio Home and let a pass finish. Such a kindled
+sends the sidecar beside a book without a name, and Folio files it under the
+owner. The runbook has the details.
+
+## Pausing
+
+Three independent ways, each leaving the books as they are:
+
+- **The `PAUSE` file.** Create an empty `/mnt/us/privatecloud/PAUSE`; over USB is
+  enough. No pass goes further, no request is made. Delete it to resume.
+- **The pause switch in Folio.** kindled sees it at its next question to the
+  server and from then on sends only the status report. A pass already running
+  finishes.
+- **`kindled stop`**, or *Stop background sync* in KUAL.
+
+Folio Home only reads while kindled is paused, and is gone when it is stopped.
+`HOME_RETURN=0` switches off only the way back from a book, `HOME=0` all of
+Folio Home.
+
+## Firmware fingerprint
+
+A system update can change everything kindled relies on, so kindled remembers
+the firmware it was accepted on. The first pass writes the firmware string to
+`firmware.accepted`. When a later pass reads another one, or none, it writes no
+book, sends only the status report, and says so in `last-sync.txt`, in `doctor`
+and in Folio, until you have looked at the device and run:
+
+```sh
+kindled accept-firmware
+```
+
+The same happens when the file is missing although kindled has already delivered
+books: a lost fingerprint is never silently recorded anew.
+
+## Orphans
+
+A book that kindled delivered and Folio no longer mentions, neither to keep nor
+to remove, is an *orphan*. kindled reports it, marks it in `kindled status` and
+**never** deletes it. When a new delivery wants its file name, the new one is
+skipped as `filename_collision` until you delete the orphan by hand, unless the
+two files are identical: then the orphan is adopted under the new id and
+nothing is downloaded.
+
+## Touched outside the userstore
+
+The complete list, with [hardening](#hardening) off. A test fails when the
+source gains an absolute path or a program that is not accounted for.
+
+| What | Access | When |
+| --- | --- | --- |
+| `/var/run/kindled.lock` | create, lock | every real pass |
+| `/var/run/kindled-daemon.lock` | create, lock, holds the daemon's pid | while the daemon runs; `kindled stop` |
+| `/var/run/kindled-sdr.lock` | create, lock | for the moment a sidecar is packed, unpacked, deleted or swapped |
+| `/var/run/kindled-home.url` | create `0600`, remove on stop | `HOME=1`: the page's address, for `kindled home open` |
+| `/var/run/kindled.pid` | written and removed by the KUAL script | KUAL start and stop |
+| `/proc/<pid>/cmdline`, `/proc/mounts`, `/proc/usid` | read | `kindled stop`; `doctor`; the serial number for the status report |
+| `/etc/prettyversion.txt`, `/etc/version.txt` | read | the firmware string |
+| `/etc/hosts` | read | `doctor`: does `kindle` mean this device? |
+| `/sys/class/power_supply/*/capacity` | read | battery |
+| `uname`, `statvfs` | system calls, read | `doctor`; free space |
+| `/dev/urandom` | read, 32 bytes | `HOME=1`: the page's secret, once per start |
+| `127.0.0.1:<HOME_PORT>` | listen | `HOME=1`, while the daemon runs |
+| `lipc-set-prop com.lab126.scanner` and `com.lab126.ccat` | run | `LIPC=1`: library rescan after a change |
+| `lipc-get-prop com.lab126.powerd` | run | `LIPC=1`: awake? battery? |
+| `lipc-set-prop com.lab126.appmgrd start …` | run | `HOME=1` and `LIPC=1`: open a book, or the browser at Folio Home |
+| `lipc-get-prop com.lab126.appmgrd activeApp` | run | while a book opened from Home is watched, and before a sidecar is swapped |
+| `lipc-wait-event com.lab126.appmgrd` | one process, while a book opened from Home is being read | `HOME_RETURN=1` |
+| SIGTERM to the daemon | signal | `kindled stop` |
+
+The files under `/var/run` are on tmpfs; where that cannot be written they are
+in `/tmp`. Programs are found through `PATH`. The only machine kindled talks to
+is the one in `SERVER_URL`.
+
+Inside `/mnt/us`, outside its own directory, kindled writes to `DOCUMENT_DIR`,
+to `THUMBNAIL_DIR` (only with `THUMBNAILS=1`) and to
+`/mnt/us/documents/Folio.sh` (only by the launcher commands), and reads
+`My Clippings.txt`.
+
+## Hardening
+
+Two system changes meant to keep a certain reader application and its settings
+in place. They need a binary built with `cargo build --features hardening`,
+which `build-kindle.sh` does not do, **and** `HARDENING=1`. Without both the
+code does nothing, and in the normal build it does not exist. Leave it off: it
+was only ever used on a Paperwhite 11 with firmware 5.19.2 and refuses any
+other firmware.
+
+When it is on, each pass applies what Folio's device page says:
+
+| Setting in Folio | On | Off |
+| --- | --- | --- |
+| modern reader | creates `/var/local/ENABLE_KPPREADER` and `DISABLE_KPPREADER_WEBLAB` and makes them immutable | deletes `ENABLE_KPPREADER` |
+| freeze experiments | makes `/var/local/kindleforeink_weblabs.json` immutable and adds an `iptables` rule against TCP packets containing `kwis-opf` | reverts both |
+
+It also reads `/var/log/messages` to see whether the modern reader is active. To
+back out, switch both settings off in Folio while `HARDENING=1` is still set,
+let one pass run, then set `HARDENING=0`; the other way round leaves everything
+in place. The runbook has the revert by hand.
+
+## Security
+
+**kindled runs as root.** A file name from the server is only ever used as one
+plain name inside `DOCUMENT_DIR` or the cover cache. A bundle of reading state
+is checked before anything is unpacked: no absolute path, no `..`, no link, a
+bounded size.
+
+**The connection.** Use an `https://` `SERVER_URL` when the server has a
+certificate. Plain `http://` works and is acceptable on a trusted network, but
+the device token then travels in the clear with every request, and whoever can
+change the traffic can change books and hashes alike. Across anything else, put
+a tunnel around it. Redirects are never followed.
+
+**The device token** is in the config, which kindled keeps at `0600`. The
+Kindle's userstore ignores file modes, so whoever holds the unlocked device or
+plugs it into a computer can read it. It is sent only to `SERVER_URL` and never
+logged.
+
+**Folio Home** listens on `127.0.0.1`. The threat is another web page in the
+same browser, or another process, that tries to read it or press its buttons:
+
+1. Every address starts with 64 random hex digits, new at every start of the
+   daemon and compared in constant time. Without them every request gets the
+   same 404.
+2. `Host` must be exactly `kindle:<port>`, which stops DNS rebinding.
+3. A button is a POST whose `Origin` and `Referer`, when present, must be the
+   page's own. `null` and foreign ones are refused.
+4. The page allows itself no script and nothing external
+   (`Content-Security-Policy: default-src 'none'`), and escapes everything it
+   shows.
+5. A book is named by its id and looked up in kindled's own state; a path is
+   never taken from a request. Requests are small, one at a time and limited in
+   time.
+
+The page's address, and with it the secret, can be seen in the browser's
+history and for a moment in the process list. It is never logged by kindled;
+whether the firmware's own log keeps it is not known.
+
+**The catalog and the readers** add buttons, not listeners. A button can only
+name a book the catalog has just shown or one that is on the Kindle, and a
+reader Folio has announced. What the server sends is cut to a length, cleaned
+and escaped before it is shown. Readers are a convenience between people who
+share a Kindle, not a boundary: whoever holds it can switch reader and open
+everything.
+
+## Tests
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+CI runs both, and builds the ARM binary. They need no Kindle: passes run end to
+end against a server on loopback, `lipc` is a stand-in, and the event stream of
+a book being opened and closed is a real capture.
+
+- `fixtures/catalog/` is the contract with the server: the JSON of every catalog
+  answer. The server's specs hold the same files, and both sides pin their
+  digest, so neither can change alone. Its README says how to change one.
+- `src/*.snapshot.html` are whole pages. When a page changes on purpose, the
+  failing test leaves the new one in the temporary directory; look at it, then
+  copy it over.
+- `CATALOG_PAGES_DIR=/tmp/pages cargo test --locked` writes the pages out, to be
+  looked at in a browser window of 636 x 740.
+
+## Verified
+
+Tests do not say what a Kindle does. This does.
+
+**Paperwhite 12, firmware 5.18.5, in daily use** with `LIPC`, `HOME`,
+`HOME_RETURN`, `CATALOG`, `POSITIONS` and `THUMBNAILS` on, `SDR_APPLY` and
+`REMOVALS` off:
+
+| Seen on the device | How |
+| --- | --- |
+| books delivered, reading state and clippings sent | the files and Folio's records |
+| Folio Home, the Library, *Who's reading?*, switching reader, the catalog's front, a book's page, the notes with their readers' names | screenshots |
+| the launcher, opening a book, and closing it bringing Folio Home back | by hand, and in the log |
+| two readers taking turns in one book, each on their own page | over ssh, checked in the files and in Folio |
+| each reader's highlights and notes staying their own | by hand, checked in what Folio received |
+
+| Not tried on it yet, or not recorded | Runbook |
+| --- | --- |
+| `SDR_APPLY=1` and `REMOVALS=1` | stages 6 and 7 |
+| a restart of the Kindle, and the boot job | stage 9 |
+| removing a book from the catalog; the catalog offline | stage 11, C7 and C10 |
+| a reader with no books | stage 12, P5 |
+| a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
+| battery use over weeks | R11, C12, P9, S10 |
+
+**What the design rests on**, measured by hand on the same device:
+
+- The userstore ignores file modes, `/tmp` and `/var/run` are tmpfs. A
+  modification time set alone becomes the present time; set together with the
+  access time it stays, so kindled always sets both.
+- The browser is Chromium 75 with a viewport of 636 x 740 CSS pixels and 16
+  grays. It reaches a server on the device only as `http://kindle:<port>/`.
+- A sidecar is `<name>.azw3f` (the page) and `<name>.azw3r` (highlights and
+  notes). The reader honours one that was swapped while the book was closed. It
+  writes the sidecar in the second the book is closed, and nothing in the
+  seconds after.
+- A rename between the documents and kindled's directory is a rename, not a
+  copy.
+
+**Paperwhite 11, firmware 5.19.2**: the sync, the boot job and hardening. Not
+Folio Home and nothing built on it.
+
+## Uninstall
+
+```sh
+/mnt/us/privatecloud/kindled stop
+/mnt/us/privatecloud/kindled home remove-launcher   # deletes /mnt/us/documents/Folio.sh
+# only if the boot job was installed:
+#   mntroot rw && rm /etc/upstart/kindled.conf; mntroot ro
+rm -r /mnt/us/extensions/folio                      # the KUAL menu
+rm -r /mnt/us/privatecloud                          # binary, config, state, log, Folio Home's cache,
+                                                    # and the bookmarks put aside for other readers
+```
+
+What stays is yours to keep or delete: the books in `DOCUMENT_DIR` with their
+sidecars and backups, and the covers in `/mnt/us/system/thumbnails` if
+`THUMBNAILS=1` was ever on. Their names are in `state.json`, so look before
+deleting it. If hardening was ever on, revert that first.
+
+To remove only Folio Home: `HOME=0`, restart the daemon, `kindled home
+remove-launcher`, and delete `/mnt/us/privatecloud/home`.

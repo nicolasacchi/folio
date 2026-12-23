@@ -1,0 +1,48 @@
+<% content_for :title, "Devices — Folio" %>
+<%= turbo_stream_from "devices" %>
+<%= turbo_stream_from "deliveries" %>
+
+<p class="kicker">Reading room</p>
+<h1 class="page-title">Devices</h1>
+<p class="muted small">
+  Each Kindle running <code>kindled</code> authenticates with its own token
+  (<code>X-Api-Token</code>). Open a device for storage, sync history and
+  its on-device library.
+</p>
+
+<% @devices.each do |device| %>
+  <div class="device-row">
+    <span class="grow">
+      <%= link_to device.name, device_path(device), class: "device-name" %><br>
+      <span class="small muted">
+        <%= device.last_seen_at ? "seen #{time_ago_in_words(device.last_seen_at)} ago" : "never seen" %>
+        · <%= pluralize(device.deliveries.on_device.count, "book") %> on device<%
+        %><% pending = device.deliveries.pending.count %><% if pending.positive? %>, <%= pending %> queued<% end %><%
+        %><% removing = device.deliveries.evict_requested.count %><% if removing.positive? %>, <%= removing %> removing<% end %>
+        <% if device.main_user %>· main user <%= device.main_user.name %><% end %>
+      </span>
+      <% if device.storage_known? %>
+        <span class="storage-bar <%= "storage-bar--low" if device.low_space? %>" role="img"
+              aria-label="<%= format_size(device.free_bytes) %> free of <%= format_size(device.total_bytes) %>">
+          <span class="storage-bar-fill" style="width: <%= (100 - device.free_percent).clamp(0, 100).round %>%"></span>
+        </span>
+        <span class="small muted"><%= format_size(device.free_bytes) %> free of <%= format_size(device.total_bytes) %><% if device.low_space? %> — <b>low space</b><% end %></span>
+      <% end %>
+    </span>
+    <% if device.id == @preferred_device_id %>
+      <span class="stamp stamp--ready">Preferred ✓</span>
+    <% else %>
+      <%= button_to "Set as my preferred", prefer_device_path(device), method: :post, class: "btn btn--quiet" %>
+    <% end %>
+    <%= link_to "Details", device_path(device), class: "btn btn--quiet" %>
+  </div>
+<% end %>
+
+<p class="section-label">New device</p>
+<%= form_with model: @device, url: devices_path do |form| %>
+  <%= form.label :name, "Device name" %>
+  <%= form.text_field :name, placeholder: "kindle-paperwhite" %>
+  <div class="actions">
+    <%= form.submit "Create token", class: "btn btn--primary" %>
+  </div>
+<% end %>

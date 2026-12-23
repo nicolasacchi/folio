@@ -1,0 +1,58 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "text",
+  "key": "notes",
+  "title": "Notes",
+  "meta": "312 notes",
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "page": 1,
+  "pages": 78,
+  "total": 312,
+  "empty": null,
+  "items": [
+    {
+      "kind": "highlight",
+      "quote": "A coast is an argument between two maps, and the sea has never once conceded.",
+      "note": null,
+      "source": "A Lantern for the Drowned",
+      "book": "e7b5786676cad3a14fd9",
+      "where": "loc. 1203",
+      "when": 1797110040,
+      "who": "Nicola"
+    },
+    {
+      "kind": "highlight",
+      "quote": "She had been taught that a ledger is a promise. Nobody had told her whose.",
+      "note": "Compare with the harbour court scene in book one.",
+      "source": "A Lantern for the Drowned",
+      "book": "e7b5786676cad3a14fd9",
+      "where": "loc. 1877–1879",
+      "when": 1796886000,
+      "who": "Serena"
+    },
+    {
+      "kind": "highlight",
+      "quote": "What a river remembers is not the water. It is the shape the water was allowed.",
+      "note": null,
+      "source": "How Rivers Remember",
+      "book": "0715b90958c2f7fa6b99",
+      "where": "page 48",
+      "when": 1796277600,
+      "who": "Nicola"
+    },
+    {
+      "kind": "highlight",
+      "quote": "High water at the bar, 04.52; the pilots add eleven minutes and say nothing.",
+      "note": null,
+      "source": "Pocket Tide Tables 1911 (clippings)",
+      "book": null,
+      "where": "loc. 88",
+      "when": null,
+      "who": null
+    }
+  ]
+}

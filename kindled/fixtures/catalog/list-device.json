@@ -1,0 +1,74 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "list",
+  "key": "device",
+  "title": "This Kindle",
+  "meta": "2 on the way · 1 being removed",
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "page": 1,
+  "pages": 1,
+  "total": 7,
+  "empty": null,
+  "rows": [
+    {
+      "t": "book",
+      "id": "bcffe94379b7fcece5e7",
+      "title": "Ember Tithe",
+      "sub": "Marguerite Oyelaran · Ashfall Chronicles #2",
+      "state": "queued",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "bf161c72aa5eaf938185",
+      "title": "An Atlas of Unfinished Bridges",
+      "sub": "Mirela Stanescu · 2015",
+      "state": "failed",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "609b85855d5cc9e33d4d",
+      "title": "Beneath the Lichen Gate",
+      "sub": "Rowan Achterberg · 2023",
+      "state": "removing",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "f1ca523718476ad790bc",
+      "title": "Nine Rooms of Quiet",
+      "sub": "Dario Venturi · 2024",
+      "state": "on_device",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "d980a6bd12e65ec65a6b",
+      "title": "The Salt Meridian",
+      "sub": "Ilse Varga · The Tidewater Quartet #1",
+      "state": "on_device",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "e7b5786676cad3a14fd9",
+      "title": "A Lantern for the Drowned",
+      "sub": "Ilse Varga · The Tidewater Quartet #2",
+      "state": "on_device",
+      "snippet": null
+    },
+    {
+      "t": "book",
+      "id": "e84178c83e4e799e025e",
+      "title": "The Hollow Regiment",
+      "sub": "Marguerite Oyelaran · Ashfall Chronicles #1",
+      "state": "on_device",
+      "snippet": null
+    }
+  ]
+}

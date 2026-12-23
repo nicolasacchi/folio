@@ -1,0 +1,39 @@
+<%# Compact history block for the book page (see ReadingHistory for what is estimated). %>
+<% unless history.empty? %>
+  <% points = history.progress_points(book.id) %>
+  <% sessions = history.sessions %>
+  <p class="section-label">Reading history <span class="muted small">· times in <%= ReadingSample.zone.tzinfo.name %></span></p>
+  <div class="file-row">
+    <span class="grow small">
+      <%= reading_sparkline(points) %>
+      <span class="muted">
+        <% finished = history.finished_books.first %>
+        <% started_at = history.started[book.id] %>
+        <% if finished&.on_or_before? %>
+          finished on or before <%= l finished.finished_at.to_date, format: :long %>
+          (already past the finish line at the first record; start unknown)
+        <% else %>
+          <% if started_at %>started <%= l started_at.to_date, format: :long %><% end %>
+          <% if finished %>
+            · finished <%= l finished.finished_at.to_date, format: :long %>
+            (<%= finished.days_to_finish.zero? ? "same day" : pluralize(finished.days_to_finish, "day") %> from first record)
+          <% else %>
+            · not finished
+          <% end %>
+        <% end %>
+        · <%= pluralize(sessions.size, "session") %>,
+        <%= history.known_seconds.positive? ? "#{reading_duration(history.known_seconds)} with known length" : "no session of known length" %>
+      </span>
+    </span>
+  </div>
+  <% sessions.reverse.first(5).each do |session| %>
+    <div class="file-row">
+      <span class="grow small muted mono">
+        <%= l session.started_at.in_time_zone(ReadingSample.zone), format: :short %> ·
+        <%= reading_duration(session.duration) %> ·
+        <%= pluralize(session.sample_count, "update") %>
+        <% if session.percent_gain&.positive? %> · +<%= number_with_precision(session.percent_gain, precision: 1) %>%<% end %>
+      </span>
+    </div>
+  <% end %>
+<% end %>

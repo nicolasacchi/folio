@@ -1,0 +1,941 @@
+/*
+ * Folio — private press aesthetic for a personal Kindle library.
+ * Warm paper, ink, one vermilion accent. Serif for reading matter,
+ * monospace small-caps for archival labels (card-catalog flavor).
+ * No webfonts: characterful system stacks keep the app fully offline.
+ */
+
+:root {
+  --paper: #f4efe3;
+  --paper-raised: #fcf9f1;
+  --paper-sunken: #ebe4d1;
+  --ink: #221c12;
+  --ink-soft: #6f664f;
+  --line: #d8cfba;
+  --accent: #b5442b;
+  --accent-soft: rgb(181 68 43 / .14);
+  --on-accent: #fcf9f1;
+  --danger: #8f1d1d;
+  --shadow: 0 1px 2px rgb(34 28 18 / .10), 0 6px 18px -6px rgb(34 28 18 / .18);
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, ui-serif, Georgia, "Times New Roman", serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #171310;
+    --paper-raised: #211c15;
+    --paper-sunken: #100d0a;
+    --ink: #eae2cf;
+    --ink-soft: #978c72;
+    --line: #382f22;
+    --accent: #d97250;
+    --accent-soft: rgb(217 114 80 / .16);
+    --on-accent: #1b1610;
+    /* #d75f5f: ~5:1 on dark --paper (#171310), and pure red (hue 0) rather
+       than --accent's orange-red (hue ~15) so a danger action doesn't read
+       as just a brighter accent. */
+    --danger: #d75f5f;
+    --shadow: 0 1px 2px rgb(0 0 0 / .5), 0 8px 22px -8px rgb(0 0 0 / .7);
+  }
+}
+
+* { box-sizing: border-box; }
+
+html { height: 100%; }
+
+body {
+  margin: 0;
+  min-height: 100%;
+  overflow-x: clip;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 1.05rem;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Faint paper grain over everything. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  opacity: .05;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+::selection { background: var(--accent); color: var(--on-accent); }
+
+a { color: inherit; text-decoration-color: color-mix(in srgb, var(--accent) 60%, transparent); text-underline-offset: 3px; }
+a:hover { color: var(--accent); }
+
+/* ---------- Chrome ---------- */
+
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: baseline;
+  gap: 1rem;
+  padding: .8rem 1rem .6rem;
+  background: color-mix(in srgb, var(--paper) 88%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--line);
+}
+
+.wordmark {
+  font-size: 1.35rem;
+  font-style: italic;
+  font-weight: 600;
+  letter-spacing: .01em;
+  text-decoration: none;
+}
+.wordmark:hover { color: var(--ink); }
+.wordmark .fleuron { color: var(--accent); font-style: normal; }
+
+.site-header .tagline {
+  font-family: var(--mono);
+  font-size: .62rem;
+  letter-spacing: .22em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+
+.site-header nav {
+  margin-left: auto;
+  display: flex;
+  gap: 1.1rem;
+  align-items: baseline;
+}
+
+.top-link {
+  font-family: var(--mono);
+  font-size: .68rem;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--ink-soft);
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+}
+.top-link:hover, .top-link[aria-current] { color: var(--accent); }
+
+/* Reader menu: who is reading, the other readers (one tap switches) and
+   sign out. A <details>, so it needs no script; the panel hangs from the
+   header's right edge on every width. */
+.reader-menu { position: relative; }
+.reader-menu > summary {
+  display: inline-flex;
+  align-items: baseline;
+  gap: .5rem;
+  list-style: none;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.reader-menu-name { max-width: 11rem; overflow: hidden; text-overflow: ellipsis; }
+.reader-menu > summary::-webkit-details-marker { display: none; }
+.reader-menu > summary::after { content: "▾"; font-size: .95rem; line-height: 1; letter-spacing: 0; color: var(--ink-soft); }
+.reader-menu > summary:hover, .reader-menu[open] > summary { color: var(--accent); }
+.reader-menu > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.reader-monogram {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 1.55rem;
+  height: 1.55rem;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-family: var(--serif);
+  font-size: .85rem;
+  font-style: italic;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1;
+  text-transform: uppercase;
+}
+.reader-menu-panel {
+  position: absolute;
+  top: calc(100% + .75rem);
+  right: 0;
+  min-width: 13rem;
+  padding: .4rem 0;
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.reader-menu-label {
+  margin: 0;
+  padding: .45rem .95rem .3rem;
+  font-family: var(--mono);
+  font-size: .6rem;
+  letter-spacing: .2em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+.reader-menu-item {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  width: 100%;
+  padding: .6rem .95rem;
+  border: 0;
+  background: none;
+  font-family: var(--serif);
+  font-size: 1.02rem;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.reader-menu-item:hover, .reader-menu-item:focus-visible { background: var(--accent-soft); color: var(--accent); outline: 0; }
+.reader-menu-item--quiet {
+  margin-top: .4rem;
+  padding-top: .7rem;
+  border-top: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: .68rem;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+.reader-menu-item--quiet:first-child { margin-top: 0; border-top: 0; padding-top: .6rem; }
+
+/* The reader's name takes the room the tagline had on a laptop-wide window,
+   so the nav stays on one line. */
+@media (max-width: 1400px) {
+  .site-header .tagline { display: none; }
+}
+/* On phones the bottom nav owns navigation; keep the header minimal. */
+@media (max-width: 720px) {
+  .top-link--nav { display: none; }
+}
+
+main {
+  position: relative;
+  z-index: 2;
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 1.4rem 1rem 6.5rem;
+}
+@media (min-width: 721px) { main { padding-bottom: 3rem; } }
+
+/* Bottom nav — thumb reach on phones only. */
+.bottom-nav {
+  position: fixed;
+  bottom: 0; left: 0; right: 0;
+  z-index: 6;
+  display: flex;
+  justify-content: space-around;
+  padding: .55rem .5rem calc(.55rem + env(safe-area-inset-bottom));
+  background: color-mix(in srgb, var(--paper-raised) 94%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-top: 1px solid var(--line);
+  /* More entries than a narrow phone can fit: swipe sideways. */
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.bottom-nav::-webkit-scrollbar { display: none; }
+.bottom-nav a {
+  font-family: var(--mono);
+  font-size: .66rem;
+  letter-spacing: .18em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--ink-soft);
+  padding: .5rem .8rem;
+  flex: none;
+  white-space: nowrap;
+}
+.bottom-nav a[aria-current] { color: var(--accent); border-top: 2px solid var(--accent); margin-top: -2px; }
+@media (min-width: 721px) { .bottom-nav { display: none; } }
+
+/* ---------- Flash ---------- */
+
+.flash {
+  position: sticky;
+  top: 3.4rem;
+  z-index: 4;
+  margin: .8rem 0 0;
+  padding: .55rem .9rem;
+  font-family: var(--mono);
+  font-size: .78rem;
+  letter-spacing: .04em;
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  box-shadow: var(--shadow);
+  animation: flash-out .5s ease 5s forwards;
+}
+.flash--alert { border-left-color: var(--danger); }
+@keyframes flash-out { to { opacity: 0; visibility: hidden; } }
+
+/* ---------- Type & structure ---------- */
+
+.page-title {
+  font-size: 1.9rem;
+  font-weight: 600;
+  line-height: 1.15;
+  margin: 0 0 .2rem;
+  text-wrap: balance;
+}
+
+.kicker {
+  font-family: var(--mono);
+  font-size: .64rem;
+  letter-spacing: .24em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 0 0 .5rem;
+}
+
+.rule { border: 0; border-top: 1px solid var(--line); margin: 1.6rem 0; }
+
+.section-label {
+  font-family: var(--mono);
+  font-size: .66rem;
+  letter-spacing: .22em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+  display: flex;
+  align-items: center;
+  gap: .8rem;
+  margin: 2rem 0 .9rem;
+}
+.section-label::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+
+.muted { color: var(--ink-soft); }
+.small { font-size: .85rem; }
+
+/* A button_to action (needs a real <form> POST/DELETE, unlike the plain
+   <a> "small muted" links elsewhere) that should still read as quiet
+   inline text rather than a button — e.g. the book page's "original"
+   variant links next to the Kindle send pills. Mirrors .top-link's reset;
+   font-family only (not the `font` shorthand) so it doesn't fight
+   .small's font-size when both classes land on the same element. */
+.link-quiet { border: 0; background: none; padding: 0; font-family: inherit; cursor: pointer; }
+
+/* ---------- Buttons, stamps, forms ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .45em;
+  font-family: var(--mono);
+  font-size: .7rem;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--ink);
+  background: var(--paper-raised);
+  border: 1px solid var(--ink);
+  padding: .62rem 1rem;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease, transform .1s ease;
+}
+.btn:hover { background: var(--ink); color: var(--paper-raised); }
+.btn:active { transform: translateY(1px); }
+.btn--primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn--primary:hover { background: var(--ink); border-color: var(--ink); }
+.btn--quiet { border-color: var(--line); color: var(--ink-soft); }
+.btn--danger { border-color: var(--danger); color: var(--danger); background: transparent; }
+.btn--danger:hover { background: var(--danger); color: var(--paper-raised); }
+/* Destructive hint for a pill whose default state isn't itself dangerous
+   (e.g. "on this device" — only the removal it triggers is). */
+.btn--evict:hover { border-color: var(--danger); color: var(--danger); background: transparent; }
+/* A pill among buttons that only states something: nothing to press. */
+.btn--fact, .btn--fact:hover { cursor: default; color: var(--ink-soft); background: var(--paper-raised); }
+.btn--fact:active { transform: none; }
+
+/* Icon sizing: .app-icon alone (stamp/inline use) vs. inside a .btn, where
+   it needs to sit taller against the mono small-caps label. */
+.app-icon { width: .9em; height: .9em; }
+.btn .app-icon { width: 1.15em; height: 1.15em; flex-shrink: 0; }
+
+.stamp {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: .62rem;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  padding: .18rem .45rem;
+  background: var(--paper-raised);
+}
+.stamp--ready { border-color: var(--accent); color: var(--accent); }
+.stamp--pending { border-style: dashed; }
+.stamp--failed { border-color: var(--danger); color: var(--danger); }
+/* A stamp that's actually a link (e.g. a file format filter) rather than
+   a status marker — hover reads as interactive, matching .btn/.chip. */
+.stamp--link:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); cursor: pointer; }
+
+label {
+  display: block;
+  font-family: var(--mono);
+  font-size: .66rem;
+  letter-spacing: .2em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+  margin: 1rem 0 .35rem;
+}
+
+input[type="text"], input[type="search"], input[type="email"],
+input[type="password"], input[type="number"], textarea, select {
+  width: 100%;
+  font-family: var(--serif);
+  font-size: 1rem;
+  color: var(--ink);
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  padding: .6rem .7rem;
+  border-radius: 0;
+}
+input:focus-visible, textarea:focus-visible, select:focus-visible, .btn:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- Search ---------- */
+
+.search-bar { display: flex; gap: .5rem; margin: .4rem 0 1.6rem; }
+.search-bar input[type="search"] {
+  flex: 1;
+  font-size: 1.05rem;
+  padding: .7rem .9rem;
+  border: 1px solid var(--ink);
+  background: var(--paper-raised);
+}
+.search-bar .btn { border-color: var(--ink); }
+
+.search-hit {
+  display: flex;
+  gap: 1rem;
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--line);
+  text-decoration: none;
+}
+.search-hit .cover { width: 3.4rem; flex: none; }
+.search-hit-title { font-weight: 600; font-size: 1.1rem; }
+.search-hit-snippet { font-size: .92rem; color: var(--ink-soft); margin-top: .25rem; }
+mark {
+  background: var(--accent-soft);
+  color: inherit;
+  padding: 0 .15em;
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* ---------- Library toolbar, chips, pager ---------- */
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin: -0.6rem 0 1.2rem;
+}
+.toolbar-form { display: flex; gap: .5rem; align-items: center; }
+.toolbar-form select {
+  width: auto;
+  font-family: var(--mono);
+  font-size: .72rem;
+  letter-spacing: .06em;
+  padding: .4rem .5rem;
+}
+.toolbar-stats { margin-left: auto; font-family: var(--mono); font-size: .66rem; letter-spacing: .08em; }
+/* A filter shortcut beside the selects ("On my Kindle"), at their height. */
+.toolbar-link { margin-left: -.5rem; padding: .35rem .7rem; font-size: .68rem; letter-spacing: .1em; line-height: 1.35; }
+
+/* Whose book it is on a Kindle (deliveries/_owner): a select that reads as
+   a name on the row, not as a form field. Dashed while the book is shared. */
+.owner-form { display: inline-flex; align-items: center; gap: .5rem; margin: 0; }
+.owner-form--all { display: flex; flex-wrap: wrap; margin: 0 0 .4rem; }
+.owner-select {
+  width: auto;
+  max-width: 11rem;
+  font-family: var(--mono);
+  font-size: .68rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  border-color: var(--accent);
+  padding: .38rem .5rem;
+  cursor: pointer;
+}
+.owner-select--shared { color: var(--ink-soft); border-color: var(--line); border-style: dashed; }
+/* The owner and the row's own button stay side by side, and go to the right
+   edge together when a narrow row wraps. */
+.row-actions { display: inline-flex; align-items: center; gap: .6rem; margin-left: auto; }
+
+.chips { margin: 0 0 1rem; }
+.chip { text-decoration: none; margin-right: .4rem; }
+.chip:hover { border-color: var(--accent); }
+
+/* ---------- Shelves nav (category browse) ---------- */
+
+.shelves { margin: 0 0 1.2rem; }
+.shelves-clear { margin: 0 0 .6rem; }
+.shelf-root { border-bottom: 1px solid var(--line); }
+.shelf-root summary {
+  cursor: pointer;
+  padding: .55rem 0;
+  display: flex;
+  align-items: baseline;
+  gap: .5rem;
+}
+.shelf-root-link {
+  font-family: var(--mono);
+  font-size: .78rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--ink);
+}
+.shelf-root-link.is-active { color: var(--accent); }
+.shelf-subs {
+  list-style: none;
+  margin: 0 0 .7rem;
+  padding: 0 0 .1rem 1.4rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem 1rem;
+}
+.shelf-subs a { text-decoration: none; font-size: .84rem; color: var(--ink-soft); }
+.shelf-subs a:hover, .shelf-subs a.is-active { color: var(--accent); }
+.shelf-flat {
+  display: flex;
+  align-items: baseline;
+  gap: .5rem;
+  padding: .55rem 0;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: .78rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+.shelf-flat a { text-decoration: none; color: var(--ink); }
+.shelf-flat a.is-active { color: var(--accent); }
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  margin-top: 2rem;
+}
+
+/* ---------- Duplicates ---------- */
+
+.duplicate-cover { width: 3.4rem; flex: none; }
+.duplicate-cover .cover { width: 3.4rem; }
+
+/* ---------- Semantic search & similar books ---------- */
+
+.mode-toggle { text-transform: none; letter-spacing: .08em; }
+.mode-toggle a { color: var(--ink-soft); }
+.mode-toggle b { color: var(--accent); }
+
+.shelf--similar { grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr)); gap: 1rem .8rem; }
+@media (min-width: 721px) {
+  .shelf--similar { grid-template-columns: repeat(auto-fill, minmax(7rem, 1fr)); }
+}
+
+/* ---------- Reading progress ---------- */
+
+.reading-device-line { display: inline-flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.progress-track {
+  display: inline-block;
+  width: 7rem;
+  height: .45rem;
+  background: var(--paper-sunken);
+  border: 1px solid var(--line);
+  vertical-align: middle;
+}
+.progress-fill { display: block; height: 100%; background: var(--accent); }
+
+/* ---------- Cover grid ---------- */
+
+.shelf {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(6rem, 1fr));
+  gap: 1.3rem 1rem;
+}
+@media (min-width: 721px) {
+  .shelf { grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 1.8rem 1.4rem; }
+}
+
+.shelf-item { text-decoration: none; display: block; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .shelf-item { animation: rise .45s ease backwards; }
+  .shelf-item:nth-child(2)  { animation-delay: .04s; }
+  .shelf-item:nth-child(3)  { animation-delay: .08s; }
+  .shelf-item:nth-child(4)  { animation-delay: .12s; }
+  .shelf-item:nth-child(5)  { animation-delay: .16s; }
+  .shelf-item:nth-child(6)  { animation-delay: .20s; }
+  .shelf-item:nth-child(7)  { animation-delay: .24s; }
+  .shelf-item:nth-child(8)  { animation-delay: .28s; }
+  .shelf-item:nth-child(n+9) { animation-delay: .32s; }
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+}
+
+/* A cover is a small physical object: spine shadow on the left,
+   page block hinted on the right edge. */
+.cover {
+  position: relative;
+  aspect-ratio: 2 / 3;
+  border-radius: 2px 5px 5px 2px;
+  overflow: hidden;
+  background: var(--paper-sunken);
+  box-shadow: var(--shadow);
+  transition: transform .18s ease, box-shadow .18s ease;
+}
+.cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    linear-gradient(90deg, rgb(0 0 0 / .22), transparent 7%),
+    linear-gradient(270deg, rgb(255 255 255 / .14), transparent 4%);
+  pointer-events: none;
+}
+.shelf-item:hover .cover {
+  transform: translateY(-4px) rotate(-.6deg);
+  box-shadow: 0 3px 4px rgb(34 28 18 / .12), 0 14px 28px -8px rgb(34 28 18 / .28);
+}
+.cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* Generated typographic cover for books without artwork. */
+.cover--generated {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: .7rem .6rem .6rem;
+  background:
+    linear-gradient(160deg, hsl(var(--h) 26% 34%), hsl(var(--h) 32% 22%));
+  color: #f4efe3;
+}
+.cover--generated .gen-title {
+  font-family: var(--serif);
+  font-size: .82rem;
+  font-weight: 600;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+  overflow: hidden;
+}
+.cover--generated .gen-author {
+  font-family: var(--mono);
+  font-size: .5rem;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  opacity: .75;
+}
+.cover--generated::before {
+  content: "";
+  position: absolute;
+  inset: .45rem;
+  border: 1px solid rgb(244 239 227 / .28);
+  border-radius: 1px 3px 3px 1px;
+  pointer-events: none;
+}
+
+.cover-badge {
+  position: absolute;
+  top: .3rem;
+  right: .3rem;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.2rem;
+  height: 1.2rem;
+  padding: 0 .2rem;
+  font-size: .68rem;
+  line-height: 1;
+  background: var(--danger);
+  color: #fcf9f1;
+  border-radius: 2px;
+  box-shadow: var(--shadow);
+}
+
+.shelf-caption { margin-top: .5rem; line-height: 1.25; }
+.shelf-caption .t {
+  font-size: .86rem;
+  font-weight: 600;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.shelf-caption .a {
+  font-family: var(--mono);
+  font-size: .58rem;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+  margin-top: .15rem;
+}
+
+/* ---------- Book detail ---------- */
+
+.book-sheet { display: grid; gap: 1.6rem; grid-template-columns: minmax(7rem, 11rem) 1fr; align-items: start; }
+@media (max-width: 540px) { .book-sheet { grid-template-columns: 8.2rem 1fr; } }
+
+.book-author {
+  font-family: var(--mono);
+  font-size: .72rem;
+  letter-spacing: .18em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+
+.breadcrumb {
+  font-size: .85rem;
+  color: var(--ink-soft);
+  margin: 0 0 .5rem;
+}
+.breadcrumb a { color: var(--ink-soft); text-decoration: underline; text-decoration-color: var(--line); }
+.breadcrumb a:hover { color: var(--accent); text-decoration-color: var(--accent); }
+
+.book-description { max-width: 46rem; }
+
+.file-row, .device-row, .conversion-row {
+  display: flex;
+  align-items: center;
+  gap: .8rem;
+  padding: .7rem 0;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.file-row .grow, .device-row .grow, .conversion-row .grow { flex: 1; min-width: 8rem; }
+
+.condition-row {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  flex-wrap: wrap;
+  margin: 0 0 .6rem;
+}
+.condition-row select { max-width: 14rem; }
+.condition-row input[type="text"] { flex: 1; min-width: 10rem; }
+
+.conversion-error { margin: -.5rem 0 .7rem; }
+.conversion-error summary {
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: .66rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+.conversion-error summary:hover { color: var(--accent); }
+.conversion-error__pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: .6rem 0 0;
+  padding: .7rem .8rem;
+  background: var(--paper-sunken);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--danger);
+  color: var(--ink);
+  max-height: 22rem;
+  overflow: auto;
+  font-size: .78rem;
+}
+
+.meta-list { font-size: .9rem; color: var(--ink-soft); }
+.meta-list b { color: var(--ink); font-weight: 600; }
+
+.actions { display: flex; gap: .6rem; flex-wrap: wrap; margin-top: 1rem; }
+
+/* Book detail page's primary actions: stacked rows (read/download,
+   per-device sends, manage/danger) instead of one big wrapping cloud. */
+.action-deck { display: flex; flex-direction: column; gap: .7rem; margin-top: 1rem; }
+.action-row { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
+/* Pushes whatever follows (the danger zone) to the row's right edge;
+   collapses to 0 and wraps below on narrow screens like any flex item. */
+.action-row__spacer { flex: 1; }
+
+/* ---------- Upload ---------- */
+
+.dropzone {
+  border: 1.5px dashed var(--ink-soft);
+  background: var(--paper-raised);
+  padding: 2.4rem 1.2rem;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.dropzone:hover, .dropzone.is-dragover { border-color: var(--accent); background: var(--accent-soft); }
+.dropzone input[type="file"] { display: none; }
+.dropzone .dz-icon { font-size: 1.8rem; display: block; margin-bottom: .4rem; color: var(--accent); font-style: normal; }
+.dz-files { font-family: var(--mono); font-size: .78rem; margin-top: 1rem; text-align: left; }
+.dz-files li { padding: .2rem 0; border-bottom: 1px dotted var(--line); list-style: none; }
+.dz-files ul { padding: 0; margin: 0; }
+
+/* ---------- Auth ---------- */
+
+.auth-page {
+  min-height: 78vh;
+  display: grid;
+  place-items: center;
+}
+.auth-card {
+  width: min(22rem, 92vw);
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--accent);
+  box-shadow: var(--shadow);
+  padding: 2rem 1.8rem 2.2rem;
+}
+.auth-card .wordmark { font-size: 1.7rem; }
+
+/* ---------- Misc ---------- */
+
+.empty-state {
+  text-align: center;
+  padding: 4rem 1rem;
+  color: var(--ink-soft);
+}
+.empty-state .fleuron { color: var(--accent); font-size: 1.6rem; display: block; margin-bottom: .8rem; }
+
+code, .mono { font-family: var(--mono); font-size: .85em; }
+
+/* Visually hidden but still announced by screen readers. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Same intent as .sr-only, standard clip-path variant — used for short
+   inline text fallbacks next to an aria-hidden icon (e.g. the preferred
+   star), rather than .sr-only's live-region-style announcements above. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.token-box {
+  font-family: var(--mono);
+  font-size: .78rem;
+  background: var(--paper-sunken);
+  border: 1px solid var(--line);
+  padding: .35rem .5rem;
+  word-break: break-all;
+}
+
+table.plain { border-collapse: collapse; width: 100%; }
+table.plain td, table.plain th { text-align: left; padding: .5rem .4rem; border-bottom: 1px solid var(--line); }
+
+/* ---------- Device page ---------- */
+
+.device-name { font-weight: 700; text-decoration: none; }
+.device-name:hover { text-decoration: underline; }
+
+.device-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: .9rem .8rem;
+  margin: 1.2rem 0;
+}
+.fact { display: flex; flex-direction: column; gap: .15rem; }
+.fact-label {
+  font-size: .68rem;
+  text-transform: uppercase;
+  letter-spacing: .12em;
+  color: var(--ink-soft);
+}
+.fact-value { font-size: .95rem; }
+
+.storage-bar {
+  display: block;
+  max-width: 22rem;
+  height: .55rem;
+  margin-top: .4rem;
+  background: var(--paper-sunken);
+  border: 1px solid var(--line);
+}
+.storage-bar--wide { max-width: 34rem; height: .8rem; }
+.storage-bar-fill { display: block; height: 100%; background: var(--accent); }
+.storage-bar--low .storage-bar-fill { background: var(--danger, #a33); }
+.danger-text { color: var(--danger, #a33); }
+
+.settings-form { margin: 1rem 0 1.6rem; }
+.settings-grid { display: flex; gap: 1.2rem; flex-wrap: wrap; align-items: end; }
+.settings-grid > span { display: flex; flex-direction: column; gap: .25rem; }
+.settings-check { flex-direction: row !important; align-items: center; gap: .5rem !important; }
+
+/* ---------- Reading & queue extras ---------- */
+
+.progress-track--wide { width: 10rem; }
+.shelf--reading .shelf-caption .progress-track { width: 100%; margin-top: .25rem; }
+
+/* ---------- Annotations ---------- */
+
+.annotation {
+  margin: 0 0 1.1rem;
+  padding: .8rem 1rem .7rem;
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+}
+.annotation-content { margin: 0 0 .5rem; white-space: pre-wrap; }
+.annotation footer { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+
+/* ---------- Linked facts (book page → filtered library) ---------- */
+
+a.stamp { text-decoration: none; }
+a.stamp:hover { border-color: var(--accent); }
+.meta-list a { color: inherit; }
+.meta-list a:hover { color: var(--accent); }
+
+/* ---------- Users admin ---------- */
+
+.inline-user-form { display: flex; gap: .5rem; align-items: center; margin: 0; }
+.inline-user-form input[type="password"], .inline-user-form input[type="text"] { width: 10rem; }
+
+/* Reading history: year heatmap + progress sparkline (inline SVG). */
+.heatmap-wrap { overflow-x: auto; margin: 0 0 .5rem; }
+.heatmap { display: block; max-width: 100%; height: auto; }
+.heatmap-month { fill: var(--ink-soft); font-size: 9px; }
+.heatmap-cell--0 { fill: var(--paper-sunken); }
+.heatmap-cell--1 { fill: color-mix(in srgb, var(--accent) 25%, var(--paper-sunken)); }
+.heatmap-cell--2 { fill: color-mix(in srgb, var(--accent) 50%, var(--paper-sunken)); }
+.heatmap-cell--3 { fill: color-mix(in srgb, var(--accent) 75%, var(--paper-sunken)); }
+.heatmap-cell--4 { fill: var(--accent); }
+.sparkline { display: block; width: 260px; max-width: 100%; height: 56px; margin-bottom: .35rem; }
+.sparkline-axis { stroke: var(--line); stroke-width: 1; }
+.sparkline-line { stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.sparkline-dot { fill: var(--accent); }
+
+/* ---------- External (file-less) catalog entries ---------- */
+.shelf-item--external .cover { outline: 2px dashed var(--accent); outline-offset: -3px; }
+.external-card { margin: 1rem 0; }
+.external-card .small { margin: .35rem 0; }
+.csv-result li { margin: .15rem 0; }

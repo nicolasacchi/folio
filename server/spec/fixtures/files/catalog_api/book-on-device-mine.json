@@ -1,0 +1,50 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:e7b5786676cad3a14fd9",
+  "title": "A Lantern for the Drowned",
+  "meta": "The Tidewater Quartet #2 · 2020",
+  "up": null,
+  "id": "e7b5786676cad3a14fd9",
+  "by": "Ilse Varga",
+  "size_bytes": 1389420,
+  "blurb": "Nell Rask returns to the flooded quarter with a borrowed boat and a ledger of names. The lamplighters' guild wants the ledger burned; the harbour court wants it read aloud. The second book of the Tidewater Quartet.",
+  "cover": {
+    "sha256": "c9ed5e5fce39e7270bdd2029bacc91e4fb61bdb7136bdd9742bc3472d23cee38",
+    "size": 20121
+  },
+  "delivery": {
+    "state": "on_device",
+    "reason": null,
+    "since": 1796169600,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": false,
+    "can_remove": true,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": {
+    "id": "1",
+    "name": "Nicola"
+  },
+  "links": [
+    {
+      "k": "ser:60608679b0675fc2",
+      "label": "More in this series (4)"
+    },
+    {
+      "k": "author:1f4e02f7b6354335",
+      "label": "More by this author"
+    },
+    {
+      "k": "notes:e7b5786676cad3a14fd9",
+      "label": "Notes (12)"
+    }
+  ]
+}

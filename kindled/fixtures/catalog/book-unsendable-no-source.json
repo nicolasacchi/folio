@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:3a31d377edcaff3c65a8",
+  "title": "The Harbour Ledger",
+  "meta": "2019",
+  "up": null,
+  "id": "3a31d377edcaff3c65a8",
+  "by": "Mirela Stanescu",
+  "size_bytes": null,
+  "blurb": "Scanned pages of a port authority's day book, 1921 to 1934, with the author's marginal notes.",
+  "cover": null,
+  "delivery": {
+    "state": "unsendable",
+    "reason": "no_source",
+    "since": null,
+    "needs_conversion": false,
+    "can_send": false,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "author:0706eb97bda8c4b7",
+      "label": "More by this author"
+    }
+  ]
+}

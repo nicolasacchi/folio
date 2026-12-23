@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "list",
+  "key": "search",
+  "title": "No results for \"zzyzx\"",
+  "meta": null,
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "page": 1,
+  "pages": 1,
+  "total": 0,
+  "empty": "Nothing in Folio matches those words. Try fewer words, or a name.",
+  "rows": []
+}

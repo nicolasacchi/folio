@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "book",
+  "key": "book:73512c3156f68f9dddb1",
+  "title": "Saltwater Catechism",
+  "meta": "2025",
+  "up": null,
+  "id": "73512c3156f68f9dddb1",
+  "by": "Bram Okafor-Lind",
+  "size_bytes": null,
+  "blurb": "A ferry pilot on the Wadden Sea teaches his niece the names of the sandbanks, which change every winter, and the questions that go with them, which do not.",
+  "cover": {
+    "sha256": "21d04c2fba1c7a47502684dcead0667d1fedbc772811d3fe257f4291c2700262",
+    "size": 14535
+  },
+  "delivery": {
+    "state": "none",
+    "reason": null,
+    "since": null,
+    "needs_conversion": true,
+    "can_send": true,
+    "can_retry": false,
+    "can_remove": false,
+    "can_keep": false,
+    "can_claim": false
+  },
+  "device": {
+    "paused": false,
+    "removals": true
+  },
+  "reader": null,
+  "links": [
+    {
+      "k": "author:43abf25edfce6618",
+      "label": "More by this author"
+    }
+  ]
+}

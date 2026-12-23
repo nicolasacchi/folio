@@ -1,0 +1,43 @@
+default: &default
+  dispatchers:
+    - polling_interval: 30
+      batch_size: 500
+  workers:
+    # For spinning disks: keep one thread and 30s polls to cut SQLite claim
+    # chatter. Queue separation still isolates heavy jobs from each other.
+    - queues: default
+      threads: 1
+      processes: 1
+      polling_interval: 30
+    - queues: conversion
+      threads: 1
+      processes: 1
+      polling_interval: 30
+    # OCR is minutes-long per book; its own serialized queue so it can
+    # never block reader auto-conversions or Kindle delivery prep on
+    # :conversion.
+    - queues: ocr
+      threads: 1
+      processes: 1
+      polling_interval: 30
+    - queues: scan
+      threads: 1
+      processes: 1
+      polling_interval: 30
+    - queues: enrichment
+      threads: 1
+      processes: 1
+      polling_interval: 30
+    - queues: indexing
+      threads: 1
+      processes: 1
+      polling_interval: 30
+
+development:
+  <<: *default
+
+test:
+  <<: *default
+
+production:
+  <<: *default
