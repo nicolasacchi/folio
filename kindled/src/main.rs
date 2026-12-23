@@ -11,7 +11,8 @@
 //!   kindled status                          config + local state overview
 //!   kindled doctor [--online]               read-only pre-flight report
 //!   kindled accept-firmware                 re-record the firmware fingerprint
-//!   kindled home [status|open|install-launcher|remove-launcher]   Folio Home
+//!   kindled home [status|open|install-launcher|remove-launcher] [n]
+//!                                           Folio Home, or link n of FULLSCREEN_LINKS
 //!   kindled version                         print version (+ git sha)
 
 #[macro_use]
@@ -129,7 +130,7 @@ fn print_usage() {
          kindled status\n  \
          kindled doctor [--online]\n  \
          kindled accept-firmware\n  \
-         kindled home [status|open|install-launcher|remove-launcher]\n  \
+         kindled home [status|open|install-launcher|remove-launcher] [n]\n  \
          kindled version",
         version()
     );
@@ -1069,17 +1070,39 @@ fn cmd_status() -> Result<(), String> {
     Ok(())
 }
 
-/// `kindled home [status|open|install-launcher|remove-launcher]`.
+const HOME_USAGE: &str = "usage: kindled home [status|open|install-launcher|remove-launcher] [n] \
+     (n: the number of a link in FULLSCREEN_LINKS; not with status)";
+
+/// The n of `kindled home <command> n`: a number a `HOME_LINK_n` can have.
+/// Whether the config has such a link, and in full screen, is for home.rs to
+/// say; `remove-launcher` does not ask, because an icon can outlive its link.
+fn link_number(text: &str) -> Result<usize, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HOME_USAGE.to_string());
+    }
+    text.parse::<usize>()
+        .ok()
+        .filter(|number| (1..=config::MAX_HOME_LINKS).contains(number))
+        .ok_or_else(|| {
+            format!(
+                "there is no link {text}: the config takes HOME_LINK_1 to HOME_LINK_{}",
+                config::MAX_HOME_LINKS
+            )
+        })
+}
+
+/// `kindled home [status|open|install-launcher|remove-launcher] [n]`.
 fn cmd_home(args: &[String]) -> Result<(), String> {
-    let usage = "usage: kindled home [status|open|install-launcher|remove-launcher]";
-    let sub = match args {
-        [] => "status",
-        [one] => one.as_str(),
-        _ => return Err(usage.to_string()),
+    let (sub, number) = match args {
+        [] => ("status", None),
+        [sub] => (sub.as_str(), None),
+        [sub, number] if sub != "status" => (sub.as_str(), Some(number)),
+        _ => return Err(HOME_USAGE.to_string()),
     };
     if !["status", "open", "install-launcher", "remove-launcher"].contains(&sub) {
-        return Err(usage.to_string());
+        return Err(HOME_USAGE.to_string());
     }
+    let link = number.map(|number| link_number(number)).transpose()?;
     let config = load_config()?;
     match sub {
         "status" => {
@@ -1087,14 +1110,14 @@ fn cmd_home(args: &[String]) -> Result<(), String> {
                 println!("{line}");
             }
         }
-        "open" => println!("{}", home::open_home(&config)?),
+        "open" => println!("{}", home::open_home(&config, link)?),
         "install-launcher" => {
-            for line in home::install_launcher(&config)? {
+            for line in home::install_launcher(&config, link)? {
                 println!("{line}");
             }
         }
-        "remove-launcher" => println!("{}", home::remove_launcher()?),
-        _ => return Err(usage.to_string()),
+        "remove-launcher" => println!("{}", home::remove_launcher(link)?),
+        _ => return Err(HOME_USAGE.to_string()),
     }
     Ok(())
 }
@@ -1116,6 +1139,9 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     let mut found = doctor::checks(&config, &doctor::Env::real(&config), fetched.as_ref());
     if online && config.catalog && config.home {
         found.extend(doctor::catalog_online(&config, catalog::probe(&config)));
+    }
+    if online {
+        found.extend(doctor::sites_online(&config, &doctor::ask_site));
     }
     if doctor::report(&found) {
         Ok(())
@@ -1411,15 +1437,39 @@ mod tests {
 
     #[test]
     fn home_usage_errors_come_before_anything_is_read_or_done() {
-        let usage = "usage: kindled home [status|open|install-launcher|remove-launcher]";
         for args in [
             vec!["bogus"],
+            vec!["bogus", "1"],
             vec!["status", "extra"],
+            vec!["status", "1"],
             vec!["open", "now"],
+            vec!["open", ""],
+            vec!["open", "+1"],
+            vec!["open", "-1"],
+            vec!["install-launcher", "1", "2"],
+            vec!["remove-launcher", "Folio.sh"],
             vec![""],
         ] {
             let args: Vec<String> = args.into_iter().map(String::from).collect();
-            assert_eq!(cmd_home(&args).unwrap_err(), usage, "{args:?}");
+            let error = cmd_home(&args).unwrap_err();
+            assert!(
+                error.starts_with(
+                    "usage: kindled home [status|open|install-launcher|remove-launcher] [n]"
+                ),
+                "{args:?}: {error}"
+            );
+        }
+        // A number no link can have, before the config is even looked for.
+        for sub in ["open", "install-launcher", "remove-launcher"] {
+            for number in ["0", "7", "99999999999999999999999"] {
+                let error = cmd_home(&[sub.to_string(), number.to_string()]).unwrap_err();
+                assert_eq!(
+                    error,
+                    format!(
+                        "there is no link {number}: the config takes HOME_LINK_1 to HOME_LINK_6"
+                    )
+                );
+            }
         }
     }
 

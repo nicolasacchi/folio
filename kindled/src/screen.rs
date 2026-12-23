@@ -1682,9 +1682,13 @@ mod tests {
         let mut child = spawn_guard(&programs, &["-c", "read line"]).unwrap();
         // It runs on its own: the daemon need not keep the copy open.
         drop(copy);
-        let link = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
-        let name = link.file_name().unwrap().to_string_lossy();
-        assert!(name.starts_with("memfd:screen-guard"), "{name}");
+        // The child can still show the program it was started by for a moment.
+        let exe = format!("/proc/{}/exe", child.id());
+        eventually("the guard does not run from the copy", || {
+            let link = std::fs::read_link(&exe).unwrap();
+            let name = link.file_name().unwrap().to_string_lossy();
+            name.starts_with("memfd:screen-guard")
+        });
         let directory = std::fs::read_link(format!("/proc/{}/cwd", child.id())).unwrap();
         assert_eq!(directory, Path::new("/"));
         assert!(child.try_wait().unwrap().is_none());

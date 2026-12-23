@@ -40,7 +40,7 @@ Three rules shape everything below:
 - [Config](#config): [when a pass runs](#when-a-pass-runs)
 - [What a pass does](#what-a-pass-does)
 - [Folio Home](#folio-home)
-- [Full screen](#full-screen)
+- [Full screen](#full-screen): [sites in full screen](#sites-in-full-screen)
 - [The catalog](#the-catalog)
 - [Readers](#readers)
 - [Reader positions](#reader-positions)
@@ -160,11 +160,11 @@ kindled list                    # print the manifest
 kindled status                  # config, switches, pause, books, the last pass
 kindled doctor [--online]       # read-only checks; exit 1 on any BLOCK line
 kindled accept-firmware         # trust the current firmware string
-kindled home [status]           # Folio Home: switches, port, links, readers, positions, full screen, cache, launcher
-kindled home open               # show Folio Home in the browser
-kindled home install-launcher   # write /mnt/us/documents/Folio.sh
-kindled home remove-launcher    # delete it again
-kindled version                 # e.g. kindled 0.8.0+abc1234
+kindled home [status]           # Folio Home: switches, port, links, readers, positions, full screen, cache, launchers
+kindled home open [n]           # show Folio Home in the browser, or the site of HOME_LINK_n
+kindled home install-launcher [n]  # write /mnt/us/documents/Folio.sh, or Folio-link-n.sh for that site
+kindled home remove-launcher [n]   # delete it again
+kindled version                 # e.g. kindled 0.9.0+abc1234
 kindled help                    # version and usage; touches nothing
 ```
 
@@ -181,6 +181,10 @@ kindled help                    # version and usage; touches nothing
   page. It never prints the address: that holds the page's secret.
 - `home install-launcher` never overwrites a file at that name that kindled did
   not write, and `remove-launcher` never deletes one.
+- The number of `home open`, `install-launcher` and `remove-launcher` is the one of
+  a `HOME_LINK_n` that is a [site in full screen](#sites-in-full-screen); any other
+  is refused with the line of the config that is missing. Only `remove-launcher`
+  also works for a link that is no longer in the config.
 - With [full screen](#full-screen) on, `ps` shows two processes more for as long
   as the daemon runs: `/proc/self/fd/<n> screen-guard` and one `lipc-wait-event`.
   The daemon starts both and they end with it. By hand,
@@ -217,6 +221,7 @@ The daemon reads it when it starts, so restart it after a change.
 | `CATALOG` | `0` | the Folio library inside Folio Home (needs `HOME=1`) |
 | `POSITIONS` | `0` | each reader their own bookmark, highlights and notes (needs `HOME=1`, `LIPC=1` and two or more readers) |
 | `FULLSCREEN` | `0` | Folio's pages on the [whole screen](#full-screen), without the browser's bars (needs `HOME=1` and `LIPC=1`) |
+| `FULLSCREEN_LINKS` | none | numbers of `HOME_LINK_` entries, separated by commas, as in `1` or `1,3`: their [sites open in full screen](#sites-in-full-screen), inside a page of kindled's (needs `FULLSCREEN=1`). A number that cannot be used is left out and named by `doctor`; its link stays an ordinary one |
 | `POLL_INTERVAL` | `300` | seconds between passes |
 | `FAST_POLL` | `30` | while awake: seconds between looks at the local reading state, and the first gap between questions to the server. `0` switches the fast path off. Needs `LIPC=1` |
 | `PROBE_MAX` | `300` | the longest gap between questions to the server. `0` keeps it at `FAST_POLL` |
@@ -450,7 +455,8 @@ the longer descriptions come from Folio; a Folio that does not know the request
 sends what it always did, and the pages are right with that too.
 
 **Links.** A link on More opens with the browser's normal bars: address, back
-and ✕. The next Folio page is full again.
+and ✕. The next Folio page is full again. A link of your choice can stay in full
+screen instead, see [Sites in full screen](#sites-in-full-screen).
 
 **Books.** The stock reader looks as it always does. Just before a book opens,
 and with `HOME_RETURN=1`, kindled tells the Kindle to show the browser at Folio
@@ -475,7 +481,8 @@ long as the daemon does:
 | --- | --- |
 | a Folio page is about to be drawn | has no bars |
 | the handle was tapped | has the Kindle's status bar over the page's header |
-| *Close*, a link on More, or a Folio address that is *Not found* | has its bars back |
+| *Close*, a link on More that leaves Folio, or a Folio address that is *Not found* | has its bars back |
+| the handle was tapped over a [site](#sites-in-full-screen) | has its bars back, or loses them again |
 | any application but the browser and the stock reader comes to the front | has its bars back at once |
 | the browser comes to the front and no Folio page is asked for within three seconds | has its bars back |
 | kindled is [paused](#pausing), or the firmware is not accepted | has its bars back with the next page |
@@ -527,6 +534,73 @@ window the page is drawn for the browser with its bars, as with `FULLSCREEN=0`.
 
 **Switching it off**: `FULLSCREEN=0` and a restart of the daemon. The bars are
 back when the daemon stops, and there is nothing else to undo.
+
+### Sites in full screen
+
+A site of your own, a knowledge base for example, can fill the screen as Folio's
+pages do. Give it a link and name the link's number:
+
+```sh
+HOME_LINK_1=Notes|https://notes.example.org/
+FULLSCREEN_LINKS=1
+```
+
+The site is shown in a frame inside a page of kindled's, so what is on the screen
+always has kindled's header, whatever the site does.
+
+**The header**, from the left:
+
+- **‹ Folio** goes to Folio Home;
+- the **label** of the link starts the site again from its first page;
+- the **handle** gives the browser its bars back, address and status bar together,
+  and takes them away again at the next tap. The site keeps its place;
+- **Close** leaves for the Kindle's home screen.
+
+Links, forms and the keyboard work inside the frame, and dragging scrolls it. The
+site cannot run scripts there, so one that needs them does not work this way.
+
+**When the site does not come.** A site that is down, or that does not let itself
+be shown in a frame, leaves the browser's own error or an empty page below the
+header; the empty page says *Nothing here? Check the Wi-Fi, then tap the name
+above.* A link inside the site that leads to another site ends in such an error
+too, because only the site of the link may fill the frame; one that wants a new
+window does nothing. A tap on the label starts again.
+
+**What the site must allow.** Most sites forbid being shown inside another page.
+Yours has to name kindled's, with your `HOME_PORT`:
+
+```text
+Content-Security-Policy: frame-ancestors http://kindle:8765
+```
+
+and send no `X-Frame-Options`. A cookie it needs must be `SameSite=None; Secure`:
+in a frame the browser drops the others. For kb both are one setting:
+
+```toml
+[reader]
+frame_ancestors = ["http://kindle:8765"]
+```
+
+`kindled doctor --online` asks the site once and warns when it does not answer or
+forbids the frame.
+
+**When it is an ordinary link.** With `FULLSCREEN=0`, while kindled is
+[paused](#pausing), without the guard or when the X server does not answer, the
+site opens as every other link does, with the browser's bars. When another
+application was in front meanwhile, the site comes back under its header but with
+the browser's bars; the handle takes them away.
+
+**An icon of its own.** `kindled home install-launcher 1` writes
+`/mnt/us/documents/Folio-link-1.sh`. The Kindle's library lists it under the
+link's label; a tap opens the site in full screen and starts the daemon when none
+is running. While kindled is paused it opens nothing, like the Folio icon. The file
+holds the number and the label, not the address. After a change of the label
+install it again. `kindled home remove-launcher 1` deletes it.
+
+**Switching it off**: empty `FULLSCREEN_LINKS` and restart the daemon; the link
+opens with the browser's bars again. Remove the icon as well: it is refused from
+then on. kindled 0.8.0 ignores the key, and with it an icon left behind does
+nothing but write a usage line to `kindled.log`.
 
 ## The catalog
 
@@ -736,7 +810,7 @@ source gains an absolute path or a program that is not accounted for.
 | `127.0.0.1:<HOME_PORT>` | listen | `HOME=1`, while the daemon runs. `kindled home open` connects to it |
 | `lipc-set-prop com.lab126.scanner` and `com.lab126.ccat` | run | `LIPC=1`: library rescan after a change |
 | `lipc-get-prop com.lab126.powerd` | run | `LIPC=1`: awake? battery? |
-| `lipc-set-prop com.lab126.appmgrd start …` | run | `HOME=1` and `LIPC=1`: open a book, or the browser at Folio Home |
+| `lipc-set-prop com.lab126.appmgrd start …` | run | `HOME=1` and `LIPC=1`: open a book, or the browser at Folio Home or a site's page |
 | `lipc-get-prop com.lab126.appmgrd activeApp` | run | while a book opened from Home is watched, and before a sidecar is swapped |
 | `lipc-wait-event com.lab126.appmgrd` | one process, while a book opened from Home is being read | `HOME_RETURN=1` |
 | the same, once more | one process, while the daemon runs | `FULLSCREEN=1`: which application is in front |
@@ -748,12 +822,13 @@ source gains an absolute path or a program that is not accounted for.
 
 The files under `/var/run` are on tmpfs; where that cannot be written they are
 in `/tmp`. Programs are found through `PATH`. The only machine kindled talks to
-is the one in `SERVER_URL`.
+is the one in `SERVER_URL`; `kindled doctor --online` also asks the sites of
+`FULLSCREEN_LINKS`, once each.
 
 Inside `/mnt/us`, outside its own directory, kindled writes to `DOCUMENT_DIR`,
 to `THUMBNAIL_DIR` (only with `THUMBNAILS=1`) and to
-`/mnt/us/documents/Folio.sh` (only by the launcher commands), and reads
-`My Clippings.txt`.
+`/mnt/us/documents/Folio.sh` and `Folio-link-<n>.sh` (only by the launcher
+commands), and reads `My Clippings.txt`.
 
 ## Hardening
 
@@ -828,6 +903,26 @@ another address. *Close*, the handle and the word from `kindled home open` that
 Folio is being opened are POSTs under rules 1 to 3. With `FULLSCREEN=0` none of
 these addresses exists.
 
+**A site in full screen** is a guest in a page of kindled's:
+
+- That page is the only one whose policy lets something from outside in
+  (`frame-src`), and it names the one origin of the link. Its address takes a
+  number of `FULLSCREEN_LINKS`, never an address, and any other number is the 404.
+- The site can learn the origin it is framed by, `http://kindle:<port>`, and
+  nothing more: it gets no referrer, so never the page's secret, and the browser
+  keeps the two apart as different origins. Rule 3 refuses a form it sends to
+  kindled.
+- The frame is sandboxed. The site may show pages, send its own forms and keep its
+  own cookies. It cannot run scripts, open windows, or replace the page around it,
+  so it can neither remove the header nor put itself in its place.
+- What the header says is kindled's; what stands below it is the site's. There is
+  no address bar to check it by, so frame only a site you trust.
+- When the link's address holds a secret, a share link for example, it is in the
+  config and in the page on the screen. Around the frame kindled names only the
+  site's origin in a header, and the address stands in no log, no icon and no
+  message. Opened as an ordinary link it is in the address bar and the browser's
+  history, as before.
+
 **The catalog and the readers** add buttons, not listeners. A button can only
 name a book the catalog has just shown or one that is on the Kindle, and a
 reader Folio has announced. What the server sends is cut to a length, cleaned
@@ -883,10 +978,16 @@ Tests do not say what a Kindle does. This does.
 | a reader with no books | stage 12, P5 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
 | full screen after a restart of the Kindle | stage 14, F10 |
+| a site in full screen, with kindled itself | stage 15 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:
 
+- On the Kindle with a prototype, a page with a header and a site in a frame below
+  it fills the screen. Dragging scrolls the frame, links open inside it, the
+  keyboard and a search field work in it, and the browser's bars can come and go
+  while it keeps its place. A site that is down and one the policy forbids show the
+  browser's error under the header.
 - The userstore ignores file modes, `/tmp` and `/var/run` are tmpfs. A
   modification time set alone becomes the present time; set together with the
   access time it stays, so kindled always sets both.
@@ -928,6 +1029,7 @@ Folio Home and nothing built on it.
 ```sh
 /mnt/us/privatecloud/kindled stop
 /mnt/us/privatecloud/kindled home remove-launcher   # deletes /mnt/us/documents/Folio.sh
+/mnt/us/privatecloud/kindled home remove-launcher 1 # the same for the icon of HOME_LINK_1, if there is one
 # only if the boot job was installed:
 #   mntroot rw && rm /etc/upstart/kindled.conf; mntroot ro
 rm -r /mnt/us/extensions/folio                      # the KUAL menu
@@ -941,4 +1043,5 @@ sidecars and backups, and the covers in `/mnt/us/system/thumbnails` if
 deleting it. If hardening was ever on, revert that first.
 
 To remove only Folio Home: `HOME=0`, restart the daemon, `kindled home
-remove-launcher`, and delete `/mnt/us/privatecloud/home`.
+remove-launcher` (and once more with the number of every site that has an icon),
+and delete `/mnt/us/privatecloud/home`.

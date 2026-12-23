@@ -3765,10 +3765,11 @@ mod tests {
                 Pending { title: "Tutti i nostri ieri".into(), owner: Some("2".into()) },
                 Pending { title: "Ficciones".into(), owner: None },
             ];
-            m.links = vec![crate::config::HomeLink {
-                label: "Knowledge base".into(),
-                url: "https://kb.example.org/".into(),
-            }];
+            m.links = vec![crate::config::HomeLink::plain(
+                1,
+                "Knowledge base",
+                "https://kb.example.org/",
+            )];
             if people.is_none() {
                 for book in &mut m.books {
                     book.owner = None;
@@ -3877,9 +3878,12 @@ mod tests {
         put("people-more", home(at(kindle(14, Some(two.clone())), View::More, Shelf::Mine, Sort::Recent, 1)));
         let mut full = at(kindle(14, Some(two.clone())), View::More, Shelf::Mine, Sort::Recent, 1);
         full.links = (1..=6)
-            .map(|n| crate::config::HomeLink {
-                label: format!("Link number {n}"),
-                url: format!("https://kb{n}.example.org/"),
+            .map(|n| {
+                crate::config::HomeLink::plain(
+                    n,
+                    &format!("Link number {n}"),
+                    &format!("https://kb{n}.example.org/"),
+                )
             })
             .collect();
         full.paused = true;

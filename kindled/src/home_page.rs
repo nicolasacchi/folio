@@ -38,6 +38,10 @@
 //! stock window carries none of it (`full.css` is only appended to a page
 //! that fills the screen).
 //!
+//! A site of the owner can fill the screen too ([`site_page`]). It is shown
+//! in a frame under a header of ours, so whatever the site does or fails to
+//! do, the way back to Folio and the way out of it stay on the screen.
+//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -76,8 +80,13 @@ pub const POSITIONS_CSS: &str = include_str!("positions.css");
 /// The rules of a page that fills the screen: the body, the header (`fh`)
 /// with its handle (`fg`) and its way out (`fc`), the link over the page
 /// (`ov`), and the taller covers of Home and the Library. Appended after
-/// every other sheet, and only to such a page.
+/// every other sheet of Folio's pages, and only to such a page.
 pub const FULL_CSS: &str = include_str!("full.css");
+/// The rules of the page around a site: the body that never scrolls, the way
+/// back (`fb`) and the site's name (`fn`) in the header, the frame, and the
+/// line behind it. Only [`site_page`] has them, after [`FULL_CSS`], which
+/// draws the rest of the header.
+const SITE_CSS: &str = include_str!("site.css");
 
 /// Covers per Library page (5 x 3).
 pub const PAGE_SIZE: usize = 15;
@@ -1060,12 +1069,60 @@ pub fn full_header(model: &PageModel, hidden: &str) -> String {
     let chip = people_of(model)
         .map(|people| chip_html(token, people, false))
         .unwrap_or_default();
+    header_html(token, &chip, hidden, "Show the status bar")
+}
+
+/// The header itself: `left`, then the handle in the middle (`hidden`: the
+/// fields it posts, `does`: what it does, for a reader of the screen) and
+/// Close on the right.
+fn header_html(token: &str, left: &str, hidden: &str, does: &str) -> String {
     format!(
-        "<div class='fh'>\n{chip}\
+        "<div class='fh'>\n{left}\
          <form class='fg' method='post' action='/{token}/bar'>{hidden}\
-         <button type='submit' aria-label='Show the status bar'><i></i></button></form>\n\
+         <button type='submit' aria-label='{does}'><i></i></button></form>\n\
          <form class='fc' method='post' action='/{token}/close'>\
          <button type='submit'>Close<i></i></button></form>\n</div>\n"
+    )
+}
+
+/// A site of the owner in full screen: our header, and the site in a frame
+/// under it. The page itself is ours and stays, so the header is there even
+/// when the site is not. The frame takes what the header leaves of the
+/// window, with the browser's bars away and with the bars back, and is the
+/// only thing that scrolls.
+///
+/// The header leads back to Folio Home, and the site's name asks for the
+/// site from its start again. The handle switches the browser's bars, which
+/// changes nothing in the page.
+///
+/// A frame that has nothing to show is transparent, and the line behind it
+/// says what to do; a site covers the line with its own background.
+///
+/// The sandbox lets the site post its forms and keep its cookies. It runs no
+/// script, cannot replace this page, and is not told where it is shown.
+pub fn site_page(token: &str, link: &HomeLink) -> String {
+    let token = if valid_sha(token) { token } else { "" };
+    let number = link.number;
+    let label = escape_html(&link.label);
+    let left = format!(
+        "<a class='fb' href='/{token}/home'>\u{2039} Folio</a>\n\
+         <a class='fn' href='/{token}/site/{number}'>{label}</a>\n"
+    );
+    let header = header_html(
+        token,
+        &left,
+        &format!("<input type='hidden' name='l' value='{number}'>"),
+        "Show or hide the bars of the browser",
+    );
+    format!(
+        "<!doctype html>\n<html lang='en'>\n<head>\n<meta charset='utf-8'>\n\
+         <meta name='viewport' content='width=device-width, initial-scale=1'>\n\
+         <title>Folio</title>\n<style>{CSS}{FULL_CSS}{SITE_CSS}</style>\n</head>\n\
+         <body class='site'>\n{header}\
+         <p class='tip'>Nothing here? Check the Wi-Fi, then tap the name above.</p>\n\
+         <iframe src='{}' sandbox='allow-forms allow-same-origin' referrerpolicy='no-referrer' title='{label}'></iframe>\n\
+         </body>\n</html>\n",
+        escape_html(&link.url)
     )
 }
 
@@ -1394,15 +1451,18 @@ impl Layout<'_> {
     }
 
     /// Where a link of the owner leads, for an attribute. From a page that
-    /// fills the screen it goes through the daemon, which gives the browser
-    /// its bars back first: the site has no header of ours and no way back.
-    /// `index`: the link's place in the configuration, which is how the
-    /// daemon finds it; the request never carries a URL.
-    fn link_href(&self, index: usize, link: &HomeLink) -> String {
-        if self.full() {
-            format!("/{}/out?l={}", self.token, index.saturating_add(1))
-        } else {
+    /// fills the screen it goes through the daemon: to the page that shows
+    /// the site under a header of ours, or, for a link without one, to the
+    /// site itself once the browser has its bars back (it has no header of
+    /// ours and no way back). The daemon finds the link by its number; the
+    /// request never carries a URL.
+    fn link_href(&self, link: &HomeLink) -> String {
+        if !self.full() {
             escape_html(&link.url)
+        } else if link.frame.is_some() {
+            format!("/{}/site/{}", self.token, link.number)
+        } else {
+            format!("/{}/out?l={}", self.token, link.number)
         }
     }
 
@@ -2464,16 +2524,15 @@ impl Layout<'_> {
             .any(|link| link.url.starts_with("https://"))
         {
             out.push_str("<div class='sec'><b>Links</b>\n");
-            for (index, link) in model
+            for link in model
                 .links
                 .iter()
-                .enumerate()
-                .filter(|(_, link)| link.url.starts_with("https://"))
+                .filter(|link| link.url.starts_with("https://"))
                 .take(MAX_LINKS)
             {
                 out.push_str(&format!(
                     "<a class='lk' href='{}' rel='noreferrer noopener'>{}<span>{}</span></a>\n",
-                    self.link_href(index, link),
+                    self.link_href(link),
                     escape_html(&link.label),
                     escape_html(&host_of(&link.url))
                 ));
@@ -2662,8 +2721,7 @@ impl Layout<'_> {
         };
         format!(
             "<a class='c ow' href='{}' rel='noreferrer noopener'>{}</a>\n",
-            // The first link of the configuration (see `owner_link`).
-            self.link_href(0, link),
+            self.link_href(link),
             escape_html(&link.label)
         )
     }
@@ -2948,11 +3006,9 @@ mod tests {
         }
     }
 
+    /// `HOME_LINK_1`.
     fn link(label: &str, url: &str) -> HomeLink {
-        HomeLink {
-            label: label.into(),
-            url: url.into(),
-        }
+        HomeLink::plain(1, label, url)
     }
 
     fn ids(items: &[Item<'_>]) -> Vec<String> {
@@ -5702,7 +5758,7 @@ mod tests {
 
     #[test]
     fn the_people_stylesheet_keeps_the_rules_of_the_others() {
-        for sheet in [PEOPLE_CSS, POSITIONS_CSS, FULL_CSS] {
+        for sheet in [PEOPLE_CSS, POSITIONS_CSS, FULL_CSS, SITE_CSS] {
             assert!(!sheet.contains('"'));
             for forbidden in ["url(", "@import", "@font-face", "animation", "transition", "opacity", "rgb", "gray", "grey"] {
                 assert!(!sheet.contains(forbidden), "{forbidden}");
@@ -5892,7 +5948,7 @@ mod tests {
                 m.pending = vec!["Soon".into()];
                 m.links = vec![
                     link("KB", "https://kb.example.org/a?b=1"),
-                    link("Second", "https://two.example.org/"),
+                    HomeLink::plain(2, "Second", "https://two.example.org/"),
                 ];
                 out.push(m);
             }
@@ -5922,7 +5978,15 @@ mod tests {
         for m in every_view() {
             let page = render(&m);
             assert!(!page.contains(FULL_CSS), "{:?}", m.view);
-            for markup in ["class='fh'", "class='ov'", "class='tip'", "/bar'", "/close'", "/out?"] {
+            for markup in [
+                "class='fh'",
+                "class='ov'",
+                "class='tip'",
+                "/bar'",
+                "/close'",
+                "/out?",
+                "/site/",
+            ] {
                 assert!(!page.contains(markup), "{:?}: {markup}", m.view);
             }
             assert_eq!(full_header(&m, "<input>"), "");
@@ -6038,13 +6102,15 @@ mod tests {
                 assert!(!page.contains("href='http"), "{page}");
             }
         }
-        // More numbers them in their order.
+        // A link is called by its number in the config, which may have gaps.
+        let numbers = [2, 3, 6];
         let mut m = more(model(vec![]));
-        m.links = (1..=6)
-            .map(|n| link(&format!("L{n}"), &format!("https://h{n}.example.org/secret")))
+        m.links = numbers
+            .iter()
+            .map(|n| HomeLink::plain(*n, &format!("L{n}"), &format!("https://h{n}.example.org/secret")))
             .collect();
         let page = render(&framed(m.clone(), Frame::Full));
-        for n in 1..=6 {
+        for n in numbers {
             assert!(page.contains(&format!(
                 "<a class='lk' href='/{TOKEN}/out?l={n}' rel='noreferrer noopener'>L{n}<span>h{n}.example.org</span></a>"
             )), "{page}");
@@ -6053,8 +6119,116 @@ mod tests {
         // The cell on Home's bar is the first of them.
         m.view = View::Home;
         assert!(bar_of(&framed(m, Frame::Full)).contains(&format!(
-            "<a class='c ow' href='/{TOKEN}/out?l=1' rel='noreferrer noopener'>L1</a>"
+            "<a class='c ow' href='/{TOKEN}/out?l=2' rel='noreferrer noopener'>L2</a>"
         )));
+    }
+
+    // ---- a site of the owner in full screen ----
+
+    /// `HOME_LINK_3`, shown inside a page of ours.
+    fn site(label: &str) -> HomeLink {
+        HomeLink {
+            frame: Some("https://kb.example".into()),
+            ..HomeLink::plain(3, label, "https://kb.example/r/secret?a=1&b=2")
+        }
+    }
+
+    #[test]
+    fn a_site_is_opened_inside_folio_from_a_full_page_only() {
+        for view in [View::More, View::Home] {
+            let mut m = model(unread(9));
+            m.view = view;
+            m.links = vec![
+                site("Knowledge base"),
+                HomeLink::plain(4, "Plain", "https://two.example/"),
+            ];
+            for frame in [Frame::Full, Frame::Bar] {
+                let page = render(&framed(m.clone(), frame));
+                assert!(page.contains(&format!("href='/{TOKEN}/site/3'")), "{page}");
+                assert!(!page.contains("out?l=3") && !page.contains("secret"));
+                assert_eq!(page.contains("out?l=4"), view == View::More);
+                assert!(!page.contains("/site/4'"));
+            }
+            // In the stock window it is the ordinary link it always was.
+            let page = render(&m);
+            assert!(page.contains("href='https://kb.example/r/secret?a=1&amp;b=2'"));
+            assert!(!page.contains("/site/"));
+        }
+    }
+
+    #[test]
+    fn the_way_out_of_a_site_is_there_whatever_its_name() {
+        // The very Close of Folio's own pages.
+        let own = full_header(&framed(model(vec![]), Frame::Full), "");
+        let close = own.split("<form class='fc'").nth(1).unwrap();
+        for letters in 1..=24 {
+            let label = "W".repeat(letters);
+            let page = site_page(TOKEN, &site(&label));
+            let (before, _) = page.split_once("<iframe").unwrap();
+            let header = before.split("<div class='fh'>\n").nth(1).unwrap();
+            assert!(header.starts_with(&format!(
+                "<a class='fb' href='/{TOKEN}/home'>\u{2039} Folio</a>\n"
+            )));
+            // The name asks for the site again.
+            assert!(header.contains(&format!("<a class='fn' href='/{TOKEN}/site/3'>{label}</a>")));
+            // The handle says which site it is on, and nothing else.
+            assert!(header.contains(&format!(
+                "action='/{TOKEN}/bar'><input type='hidden' name='l' value='3'><button type='submit'"
+            )));
+            assert!(header.contains(close), "{header}");
+        }
+        // The longest name ends before the handle begins, the shortest is
+        // still wide enough for a finger.
+        let handle = 636 / 2 - px(FULL_CSS, ".fg", "width") / 2;
+        assert!(px(SITE_CSS, ".fb", "flex") + px(SITE_CSS, ".fn", "max-width") <= handle);
+        assert!(px(SITE_CSS, ".fb", "flex") >= 60 && px(SITE_CSS, ".fn", "min-width") >= 60);
+        assert!(px(SITE_CSS, ".fb", "height") >= 44);
+    }
+
+    #[test]
+    fn a_site_is_framed_without_scripts_or_a_referrer_and_leaves_our_page_nothing_to_scroll() {
+        let page = site_page(TOKEN, &site("Knowledge base"));
+        assert!(page.contains(
+            "<iframe src='https://kb.example/r/secret?a=1&amp;b=2' sandbox='allow-forms allow-same-origin' \
+             referrerpolicy='no-referrer' title='Knowledge base'></iframe>"
+        ), "{page}");
+        assert_eq!(page.matches("<iframe").count(), 1);
+        // The site's address is in the frame and nowhere else.
+        assert_eq!(page.matches("kb.example").count(), 1);
+        assert!(!page.contains("http-equiv") && !page.contains("<script"));
+        // The line for a frame that stays blank comes first, so the frame
+        // lies over it.
+        let line = page
+            .find("Nothing here? Check the Wi-Fi, then tap the name above.")
+            .unwrap();
+        assert!(line < page.find("<iframe").unwrap());
+        // The header and the frame are the window, however tall it is.
+        assert!(SITE_CSS.contains(&format!(
+            "top:{0}px;left:0;width:100%;height:calc(100% - {0}px);border:0",
+            px(FULL_CSS, ".fh", "height")
+        )));
+        assert_eq!(px(SITE_CSS, "body.site", "min-height"), 0);
+    }
+
+    #[test]
+    fn markup_in_a_sites_name_or_address_stays_text() {
+        let mut evil = site("'\"><script>x</script>");
+        evil.url = "https://kb.example/?q='><script>".into();
+        let page = site_page(TOKEN, &evil);
+        assert!(!page.contains("<script") && !page.contains('"'), "{page}");
+        assert_eq!(
+            page.matches("&#39;&quot;&gt;&lt;script&gt;x&lt;/script&gt;")
+                .count(),
+            2
+        );
+        assert!(page.contains("src='https://kb.example/?q=&#39;&gt;&lt;script&gt;'"));
+        // A token that is none is never written into a link.
+        assert!(!site_page("<bad>", &site("KB")).contains("bad>"));
+    }
+
+    #[test]
+    fn a_site_page_matches_the_checked_in_snapshot() {
+        snapshot("site", &site_page(TOKEN, &site("Knowledge base")));
     }
 
     #[test]
@@ -6242,7 +6416,7 @@ mod tests {
         let mut m = more(people_model());
         m.links = vec![
             link("Knowledge base", "https://kb.example.org/"),
-            link("Folio", "https://folio.example.org/shelf"),
+            HomeLink::plain(2, "Folio", "https://folio.example.org/shelf"),
         ];
         snapshot("full_more", &render(&framed(m, Frame::Full)));
     }
@@ -6267,6 +6441,17 @@ mod tests {
         };
         for count in [0, 1, 2, 4, 5, 9] {
             put(format!("full-home-{count}-books"), model(unread(count)));
+        }
+        // The site is nowhere: the header, and the line behind the frame.
+        for (name, label) in [
+            ("site", "Knowledge base"),
+            ("site-long-name", "Wide words wander widely"),
+        ] {
+            std::fs::write(
+                dir.join(format!("{name}.html")),
+                site_page(TOKEN, &site(label)),
+            )
+            .unwrap();
         }
         for count in 2..=6 {
             let mut m = people_model();

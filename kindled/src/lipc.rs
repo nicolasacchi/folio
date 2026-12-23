@@ -139,8 +139,9 @@ pub fn before_the_browser_opens(tell: BeforeOpen) {
     *BEFORE_OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(tell);
 }
 
-/// Starts (or brings to the foreground) the Kindle browser on `url`, which is
-/// Folio Home's.
+/// Starts (or brings to the foreground) the Kindle browser on `url`, a page of
+/// ours. In the daemon that is Folio Home's: only `kindled home open`, a
+/// process of its own, opens another.
 pub fn open_browser(config: &Config, url: &str) -> bool {
     if !config.lipc {
         return false;

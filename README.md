@@ -115,7 +115,9 @@ SHA-256-verified, renamed into place), perform removals, report status.
   browser's bars are gone, a small handle at the top brings up the Kindle's
   own status bar, and *Close* leaves for the Kindle's home screen. The bars
   are back when Folio is left, when the browser shows another site, and when
-  kindled has stopped.
+  kindled has stopped. A site of your own, a knowledge base for example, can
+  be shown the same way (`FULLSCREEN_LINKS`), under a header of kindled's and
+  with an icon of its own in the Kindle's library.
 - **The catalog on the Kindle** (`CATALOG=1`, and the device's *Catalog on
   the Kindle* switch in Folio) lets the same page browse and search the
   whole Folio library, send a book to this Kindle, remove one from it
@@ -380,7 +382,7 @@ a pass does. The reference, with every key and default, is
 | Bringing in and sending out (on by default) | `AUTO_DOWNLOAD`, `SDR_PUSH`, `CLIPPINGS` | Download queued books; upload reading state and clippings. None of them deletes anything. |
 | Changing the device (off by default) | `SDR_APPLY`, `REMOVALS`, `THUMBNAILS`, `LIPC` | Write server reading state into a sidecar; delete books the server asks to remove; install covers into the firmware's cache; call the firmware's `lipc` at all. |
 | Margins | `MIN_FREE_MB`, `BOOK_IN_USE_SECS` | Free space that must remain; how long a book counts as open. |
-| Folio Home (off by default) | `HOME`, `HOME_PORT`, `HOME_RETURN`, `HOME_LINK_1` to `HOME_LINK_6`, `CATALOG`, `POSITIONS`, `FULLSCREEN` | The home page, auto-return, the owner's links, the catalog, reader positions, full screen. Opening a book, reader positions and full screen need `LIPC=1` as well. |
+| Folio Home (off by default) | `HOME`, `HOME_PORT`, `HOME_RETURN`, `HOME_LINK_1` to `HOME_LINK_6`, `CATALOG`, `POSITIONS`, `FULLSCREEN`, `FULLSCREEN_LINKS` | The home page, auto-return, the owner's links, the catalog, reader positions, full screen, sites in full screen. Opening a book, reader positions and full screen need `LIPC=1` as well. |
 | System changes (off, and absent from the default build) | `HARDENING` | Changes outside the userstore; needs a binary built with `--features hardening`. |
 
 Some things are switched in Folio, per device, on the device's page: pause,

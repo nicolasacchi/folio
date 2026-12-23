@@ -48,6 +48,12 @@
 //! book that is opened, and an answer that is no page. Switched off, none of
 //! these routes exists and the X server is never asked for anything.
 //!
+//! A configured link that `FULLSCREEN_LINKS` names is shown in full screen
+//! too: `GET /site/<n>` is a page of ours with our header and the site in a
+//! frame, so the bars are away only while a page of ours is shown, as
+//! everywhere. When that page may not have the whole screen, the same address
+//! leads to the site itself in the plain browser.
+//!
 //! See the panic-freedom note in home_http.rs: the profile aborts on panic,
 //! so this code is written not to.
 #![cfg_attr(
@@ -81,8 +87,8 @@ use crate::api::{self, ApiError, Reader};
 use crate::catalog::{self, Catalog, Fetched, Mutated, Outcome};
 use crate::catalog_api::{self as capi, MutKind, Problem};
 use crate::catalog_page::{self as cpage, CatNotice, Facts, Params};
-use crate::config::{Config, LAUNCHER_PATH, USERSTORE_ROOT};
-use crate::home_bars::{BarKeeper, Wish};
+use crate::config::{Config, HomeLink, LAUNCHER_PATH, MAX_HOME_LINKS, USERSTORE_ROOT};
+use crate::home_bars::{BarKeeper, Target, Wish};
 use crate::home_http::{self, Form, Method, Reject, Request, Response};
 use crate::home_page::{
     self, BookView, Frame, Gate, Notice, PageModel, PassOutcome, Pending, People, Place, Shelf,
@@ -243,14 +249,17 @@ pub fn prepare_screen(config: &Config) {
     screen::start_guard(config);
 }
 
-/// The window a page gets. `bar`: with the Kindle's status bar over the
-/// header. `plain`: this page is about the browser's own bars. A device that
-/// stands still has them too. `refresh`: the page asks for itself again.
-fn frame_for(ctx: &Ctx, gate: Option<Gate>, bar: bool, plain: bool, refresh: bool) -> Frame {
+/// May a page have the browser's bars away right now? Not on a device that
+/// stands still, nor while the daemon stops.
+fn bars_may_be_away(gate: Option<Gate>) -> bool {
+    gate.is_none() && !signals::stopping()
+}
+
+/// The window a page gets: the one it wishes for, or the plain one.
+fn frame_for(ctx: &Ctx, gate: Option<Gate>, wish: Wish) -> Frame {
     let wish = Wish {
-        bar,
-        stock: gate.is_some() || plain || signals::stopping(),
-        refresh,
+        stock: wish.stock || !bars_may_be_away(gate),
+        ..wish
     };
     ctx.bars.page(&ctx.config, wish)
 }
@@ -292,7 +301,26 @@ fn close_response(ctx: &Ctx) -> Response {
 /// the question before a removal too, but no notice and no refresh counter.
 /// The address is built from the parsed parameters, never from the request's
 /// text.
+///
+/// A form with `l` is the page around a site: the bars change, and the page
+/// stays (204), because a page that is loaded again would start the site
+/// again. Whatever is wrong with the request, or with the screen, the bars
+/// come back.
 fn bar_response(ctx: &Ctx, form: &Form) -> Response {
+    if form.get("l").is_some() {
+        match site_link(&ctx.config, form.get("l")) {
+            Some(link) => ctx.bars.toggle(
+                &ctx.config,
+                Target::Site(link.number),
+                bars_may_be_away(ctx.gate().err()),
+            ),
+            None => ctx.bars.give_back(&ctx.config),
+        }
+        return Response::no_content();
+    }
+    if !screen::enabled(&ctx.config) {
+        return reject("route");
+    }
     if form.get("k").is_some() && ctx.catalog.is_some() {
         let page = Params {
             w: 0,
@@ -317,24 +345,59 @@ fn bar_response(ctx: &Ctx, form: &Form) -> Response {
     ))
 }
 
-/// `GET /out?l=<n>`: the n-th configured link (the pages number them so),
-/// opened with the browser's bars back. Any other number is the uniform 404,
-/// and the request never carries an address.
-fn out_response(ctx: &Ctx, query: &str) -> Response {
-    let form = Form::parse(query).unwrap_or_default();
-    let link = form
-        .get("l")
+/// The link a request names by the n of its `HOME_LINK_n`: one digit, and
+/// nothing else a request may say about it.
+fn link_named<'a>(config: &'a Config, number: Option<&str>) -> Option<&'a HomeLink> {
+    number
         .filter(|text| text.len() == 1 && text.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|text| text.parse::<usize>().ok())
-        .and_then(|number| number.checked_sub(1))
-        .and_then(|index| ctx.config.home_links.get(index))
-        .filter(|link| link.url.starts_with("https://"));
-    let Some(link) = link else {
+        .and_then(|number| config.home_link(number))
+        .filter(|link| link.url.starts_with("https://"))
+}
+
+/// The same for a link that has a page of ours around it.
+fn site_link<'a>(config: &'a Config, number: Option<&str>) -> Option<&'a HomeLink> {
+    link_named(config, number).filter(|link| link.frame.is_some())
+}
+
+/// Off to a configured site in the plain browser, with its bars back.
+fn leave_for(ctx: &Ctx, link: &HomeLink) -> Response {
+    if full_screen_wanted(&ctx.config) {
+        ctx.bars.leaving();
+        ctx.bars.give_back(&ctx.config);
+    }
+    Response::see_other(link.url.clone())
+}
+
+/// `GET /out?l=<n>`: `HOME_LINK_n` in the plain browser. Any other number is
+/// the uniform 404, and the request never carries an address.
+fn out_response(ctx: &Ctx, query: &str) -> Response {
+    let form = Form::parse(query).unwrap_or_default();
+    match link_named(&ctx.config, form.get("l")) {
+        Some(link) => leave_for(ctx, link),
+        None => reject("route"),
+    }
+}
+
+/// `GET /site/<n>`: the page around `HOME_LINK_n`, for a link that
+/// `FULLSCREEN_LINKS` names; the uniform 404 for every other. A window that
+/// keeps the browser's bars has no use for a second header: there the same
+/// address leads to the site itself, so the icon of a link works also with
+/// full screen off, on a paused device and when the X server does not answer.
+fn site_response(ctx: &Ctx, number: &str) -> Response {
+    let Some(link) = site_link(&ctx.config, Some(number)) else {
         return reject("route");
     };
-    ctx.bars.leaving();
-    ctx.bars.give_back(&ctx.config);
-    Response::see_other(link.url.clone())
+    let wish = Wish {
+        target: Target::Site(link.number),
+        ..Wish::default()
+    };
+    match (&link.frame, frame_for(ctx, ctx.gate().err(), wish)) {
+        (Some(origin), Frame::Full) => {
+            Response::framing(home_page::site_page(&ctx.token, link), origin)
+        }
+        _ => leave_for(ctx, link),
+    }
 }
 
 // ---- the token, the URL and the runtime file ----------------------------------
@@ -368,6 +431,14 @@ fn random_token() -> Result<String, String> {
 
 fn home_url(port: u16, token: &str) -> String {
     format!("http://kindle:{port}/{token}/home")
+}
+
+/// The address of a page the browser is started for, from Folio Home's.
+pub fn page_address(home: &str, target: Target) -> String {
+    match (target, home.strip_suffix("home")) {
+        (Target::Site(number), Some(base)) => format!("{base}site/{number}"),
+        _ => home.to_string(),
+    }
 }
 
 pub fn runtime_paths() -> Vec<PathBuf> {
@@ -597,6 +668,9 @@ fn start_with(config: &Config, runtime: &[PathBuf]) -> Option<Home> {
         "on"
     };
     logln!("home: Folio Home listening on 127.0.0.1:{port} (auto-return {auto_return})");
+    if config.home_links.iter().any(|link| link.frame.is_some()) {
+        logln!("home: links in full screen: {}", sites_text(config));
+    }
     Some(Home {
         config: config.clone(),
         bars,
@@ -790,6 +864,7 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
     match (request.method, rest) {
         (Method::Get, ["home"]) => page_response(ctx, &request.query),
         (Method::Get, ["cover", name]) => cover_response(ctx, name),
+        (Method::Get, ["site", number]) => site_response(ctx, number),
         (Method::Post, ["open"]) | (Method::Post, ["sync"]) => {
             let form_type = request
                 .header("content-type")
@@ -841,17 +916,31 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
                 Err(response) => response,
             }
         }
-        // `kindled home open`, right before it starts the browser.
+        // `kindled home open`, right before it starts the browser; with `l`
+        // for the site of that link.
         (Method::Post, ["opening"]) if screen::enabled(&ctx.config) => {
             match post_form(request, ctx.port) {
-                Ok(_) => {
-                    ctx.bars.expect();
-                    Response::no_content()
+                Ok(form) => {
+                    let target = match form.get("l") {
+                        None => Some(Target::Home),
+                        number => {
+                            site_link(&ctx.config, number).map(|link| Target::Site(link.number))
+                        }
+                    };
+                    match target {
+                        Some(target) => {
+                            ctx.bars.expect(target);
+                            Response::no_content()
+                        }
+                        None => reject("route"),
+                    }
                 }
                 Err(response) => response,
             }
         }
-        (Method::Post, ["bar"]) if screen::enabled(&ctx.config) => {
+        // Also when the guard has gone: the page around a site is still on
+        // the screen, and its mark must give the bars back.
+        (Method::Post, ["bar"]) if full_screen_wanted(&ctx.config) => {
             match post_form(request, ctx.port) {
                 Ok(form) => bar_response(ctx, &form),
                 Err(response) => response,
@@ -1002,8 +1091,12 @@ fn cat_response(ctx: &Ctx, query: &str) -> Response {
     let people = people_of(&library);
     let gate = ctx.gate().err();
     // The two counters are in the address only when the page refreshes itself.
-    let refresh = params.w > 0 || params.r > 0;
-    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), false, refresh);
+    let wish = Wish {
+        bar: form.get("bar") == Some("1"),
+        refresh: params.w > 0 || params.r > 0,
+        ..Wish::default()
+    };
+    let frame = frame_for(ctx, gate, wish);
     // With People on the screen is asked for as the active reader; a page
     // that has the whole screen has room for one more row.
     let req = catalog::Req::new(&params.k, params.p, &params.q)
@@ -1187,9 +1280,13 @@ fn page_response(ctx: &Ctx, query: &str) -> Response {
     let library = home_cache::load(&ctx.config);
     let people = people_of(&library);
     let gate = ctx.gate().err();
-    // "Use the X of the browser" needs the browser's bars.
-    let plain = ask.notice == Some(Notice::NoClose);
-    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), plain, false);
+    let wish = Wish {
+        bar: form.get("bar") == Some("1"),
+        // "Use the X of the browser" needs the browser's bars.
+        stock: ask.notice == Some(Notice::NoClose),
+        ..Wish::default()
+    };
+    let frame = frame_for(ctx, gate, wish);
     Response::html(home_page::render(&build_model(
         ctx, &library, people, ask, gate, frame,
     )))
@@ -1759,6 +1856,54 @@ pub fn full_screen_text(config: &Config) -> (bool, String) {
     }
 }
 
+/// The links with a page of ours around them, by number and label (never the
+/// address), and what they still need. For the log at start and `kindled home
+/// status`.
+fn sites_text(config: &Config) -> String {
+    let sites: Vec<String> = config
+        .home_links
+        .iter()
+        .filter(|link| link.frame.is_some())
+        .map(|link| format!("{} ({})", link.number, link.label))
+        .collect();
+    if sites.is_empty() {
+        return "none (FULLSCREEN_LINKS)".to_string();
+    }
+    let missing = if !config.fullscreen {
+        Some("FULLSCREEN=1")
+    } else {
+        full_screen_needs(config)
+    };
+    match missing {
+        None => sites.join(", "),
+        Some(missing) => format!(
+            "{}; with the browser's bars, because full screen needs {missing}",
+            sites.join(", ")
+        ),
+    }
+}
+
+/// The icons of links in the Library, also of links that have left the config:
+/// such an icon is still there to be removed.
+fn site_icons_text() -> String {
+    let icons: Vec<String> = (1..=MAX_HOME_LINKS)
+        .filter_map(
+            |number| match launcher::state_at(&launcher::target(Some(number))) {
+                launcher::LauncherState::NotInstalled => None,
+                launcher::LauncherState::Installed => Some(format!("{number} installed")),
+                launcher::LauncherState::Foreign => {
+                    Some(format!("{number} present but not kindled's"))
+                }
+            },
+        )
+        .collect();
+    if icons.is_empty() {
+        "none".to_string()
+    } else {
+        icons.join(", ")
+    }
+}
+
 fn auto_return_text(config: &Config) -> &'static str {
     if !config.home_return {
         "off (HOME_RETURN=0)"
@@ -1833,6 +1978,8 @@ pub fn status_lines(config: &Config) -> Vec<String> {
             (true, Some(missing)) => format!("off (FULLSCREEN=1 needs {missing})"),
         }
     ));
+    out.push(format!("full links:    {}", sites_text(config)));
+    out.push(format!("link icons:    {}", site_icons_text()));
     out.push(format!(
         "cache:         {}",
         match home_cache::stats(config) {
@@ -1936,10 +2083,10 @@ fn serving_daemon(
 const OPENING_WAIT: Duration = Duration::from_secs(2);
 
 /// `POST /opening`: tells the daemon that the browser is about to be started
-/// for Folio, so that it asks once more when no page comes (a browser that has
-/// just started can miss the address). True: the daemon has taken it. Without
-/// it the browser is started all the same.
-fn tell_opening(runtime: &Runtime, limit: Duration) -> bool {
+/// for `target`, so that it asks once more when that page does not come (a
+/// browser that has just started can miss the address). True: the daemon has
+/// taken it. Without it the browser is started all the same.
+fn tell_opening(runtime: &Runtime, target: Target, limit: Duration) -> bool {
     let origin = format!("http://kindle:{}", runtime.port);
     let Some(path) = runtime
         .url
@@ -1947,6 +2094,10 @@ fn tell_opening(runtime: &Runtime, limit: Duration) -> bool {
         .and_then(|path| path.strip_suffix("home"))
     else {
         return false;
+    };
+    let body = match target {
+        Target::Home => String::new(),
+        Target::Site(number) => format!("l={number}"),
     };
     let began = Instant::now();
     let told = || -> std::io::Result<bool> {
@@ -1959,8 +2110,9 @@ fn tell_opening(runtime: &Runtime, limit: Duration) -> bool {
         stream.set_read_timeout(Some(left))?;
         let request = format!(
             "POST {path}opening HTTP/1.1\r\nHost: kindle:{}\r\nOrigin: {origin}\r\n\
-             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n",
-            runtime.port
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            runtime.port,
+            body.len()
         );
         stream.write_all(request.as_bytes())?;
         let mut status = [0u8; 12];
@@ -1970,10 +2122,47 @@ fn tell_opening(runtime: &Runtime, limit: Duration) -> bool {
     told().unwrap_or(false)
 }
 
-/// `kindled home open`: the browser on Folio Home, and the daemon first when
-/// none is running. Says what to do for every refusal, and starts nothing on
-/// a refusal.
-pub fn open_home(config: &Config) -> Result<String, String> {
+/// The link `kindled home open <n>` and `install-launcher <n>` are about, or
+/// the line that is missing in the config, and why when it is there and was
+/// left out.
+fn site_of(config: &Config, number: usize) -> Result<&HomeLink, String> {
+    let place = config.config_path.display();
+    if !(1..=MAX_HOME_LINKS).contains(&number) {
+        return Err(format!(
+            "there is no link {number}: links have the numbers 1 to {MAX_HOME_LINKS}"
+        ));
+    }
+    let (mut refusal, about) = match config.home_link(number) {
+        Some(link) if link.frame.is_some() => return Ok(link),
+        Some(_) => (
+            format!(
+                "link {number} is not one for full screen: {place} needs {number} in the line \
+                 FULLSCREEN_LINKS="
+            ),
+            format!("FULLSCREEN_LINKS: {number} "),
+        ),
+        None => (
+            format!(
+                "there is no usable link {number}: {place} needs a line \
+                 HOME_LINK_{number}=Label|https://..."
+            ),
+            format!("HOME_LINK_{number} "),
+        ),
+    };
+    if let Some(reason) = config
+        .home_rejected
+        .iter()
+        .find(|reason| reason.starts_with(&about))
+    {
+        refusal.push_str(&format!(" ({reason})"));
+    }
+    Err(refusal)
+}
+
+/// `kindled home open [n]`: the browser on Folio Home, or on the page around
+/// the site of link n, and the daemon first when none is running. Says what to
+/// do for every refusal, and starts nothing on a refusal.
+pub fn open_home(config: &Config, link: Option<usize>) -> Result<String, String> {
     if !config.home {
         return Err(format!(
             "Folio Home is off: set HOME=1 in {} and restart the daemon",
@@ -1983,6 +2172,8 @@ pub fn open_home(config: &Config) -> Result<String, String> {
     if !config.lipc {
         return Err("opening the browser needs LIPC=1 (see the runbook, stage 4)".to_string());
     }
+    let site = link.map(|number| site_of(config, number)).transpose()?;
+    let target = site.map_or(Target::Home, |link| Target::Site(link.number));
     match lipc_gate(config) {
         Ok(()) => {}
         Err(Gate::NoLipc) => return Err("opening the browser needs LIPC=1".to_string()),
@@ -2002,29 +2193,47 @@ pub fn open_home(config: &Config) -> Result<String, String> {
         (START_WAIT, RUNNING_WAIT),
     )?;
     if full_screen_wanted(config) {
-        tell_opening(&runtime, OPENING_WAIT);
+        tell_opening(&runtime, target, OPENING_WAIT);
     }
-    if !lipc::open_browser(config, &runtime.url) {
+    if !lipc::open_browser(config, &page_address(&runtime.url, target)) {
         return Err("the Kindle did not accept the request".to_string());
     }
-    Ok("Folio Home opened".to_string())
+    Ok(match site {
+        None => "Folio Home opened".to_string(),
+        Some(link) => format!("{} opened", link.label),
+    })
 }
 
-/// `kindled home install-launcher`.
-pub fn install_launcher(config: &Config) -> Result<Vec<String>, String> {
+/// `kindled home install-launcher [n]`.
+pub fn install_launcher(config: &Config, link: Option<usize>) -> Result<Vec<String>, String> {
+    let site = link.map(|number| site_of(config, number)).transpose()?;
     guard::userstore_check(config).map_err(|reason| format!("userstore guard: {reason}"))?;
-    let installed = launcher::install(config, Path::new(LAUNCHER_PATH), Path::new(USERSTORE_ROOT))?;
+    let installed = launcher::install(
+        config,
+        &launcher::target(link),
+        Path::new(USERSTORE_ROOT),
+        site,
+    )?;
     Ok(vec![
         format!("wrote {}", installed.target.display()),
-        "it needs HOME=1 and LIPC=1, and starts the daemon when none is running".to_string(),
+        match site {
+            None => "it needs HOME=1 and LIPC=1, and starts the daemon when none is running",
+            Some(_) => {
+                "it needs HOME=1 and LIPC=1 (FULLSCREEN=1 for the full screen), and starts the \
+                 daemon when none is running"
+            }
+        }
+        .to_string(),
     ])
 }
 
-/// `kindled home remove-launcher`.
-pub fn remove_launcher() -> Result<String, String> {
-    Ok(match launcher::remove_at(Path::new(LAUNCHER_PATH))? {
+/// `kindled home remove-launcher [n]`. The config is not asked: an icon can be
+/// removed after its link.
+pub fn remove_launcher(link: Option<usize>) -> Result<String, String> {
+    let target = launcher::target(link);
+    Ok(match launcher::remove_at(&target)? {
         launcher::Removed::Absent => "not installed".to_string(),
-        launcher::Removed::Removed => format!("removed {LAUNCHER_PATH}"),
+        launcher::Removed::Removed => format!("removed {}", target.display()),
     })
 }
 
@@ -3270,10 +3479,7 @@ mod tests {
         assert!(warn && text.contains("read-only: LIPC=0"), "{text}");
         fixture.config().lipc = true;
         fixture.config().home_port = 9000;
-        fixture.config().home_links = vec![crate::config::HomeLink {
-            label: "KB".into(),
-            url: "https://kb.example/".into(),
-        }];
+        fixture.config().home_links = vec![HomeLink::plain(1, "KB", "https://kb.example/")];
         assert_eq!(
             describe(&fixture.ctx.config),
             (
@@ -3389,7 +3595,7 @@ mod tests {
     fn home_open_explains_every_refusal_in_order() {
         let mut fixture = Fixture::new("cli-open");
         fixture.config().home = false;
-        let error = open_home(&fixture.ctx.config).unwrap_err();
+        let error = open_home(&fixture.ctx.config, None).unwrap_err();
         assert!(
             error.starts_with("Folio Home is off: set HOME=1 in "),
             "{error}"
@@ -3397,7 +3603,7 @@ mod tests {
         fixture.config().home = true;
         fixture.config().lipc = false;
         assert_eq!(
-            open_home(&fixture.ctx.config).unwrap_err(),
+            open_home(&fixture.ctx.config, None).unwrap_err(),
             "opening the browser needs LIPC=1 (see the runbook, stage 4)"
         );
         fixture.config().lipc = true;
@@ -3405,11 +3611,11 @@ mod tests {
         // The gate reads the device's real firmware here; on this host it is
         // either unreadable or different from the recorded one: refused, quietly.
         fs::write(guard::pause_file(&fixture.ctx.config), b"").unwrap();
-        assert!(open_home(&fixture.ctx.config)
+        assert!(open_home(&fixture.ctx.config, None)
             .unwrap_err()
             .contains("paused"));
         fs::remove_file(guard::pause_file(&fixture.ctx.config)).unwrap();
-        let error = open_home(&fixture.ctx.config).unwrap_err();
+        let error = open_home(&fixture.ctx.config, None).unwrap_err();
         assert!(
             error.contains("firmware") || error.contains("paused"),
             "{error}"
@@ -3458,7 +3664,10 @@ mod tests {
         let x = FakeX::with_browser();
         let mut fixture = full_fixture("full-off", &x);
         fixture.book("ok1", "Book.azw3");
-        fixture.config().home_links = vec![link("Notes", "https://notes.example/")];
+        fixture.config().home_links = vec![
+            HomeLink::plain(1, "Notes", "https://notes.example/"),
+            site(2, "Maps", "https://maps.example/s/secret"),
+        ];
         fixture.config().home_return = true;
         // The switch off, and the switch on without what it needs.
         for (fullscreen, lipc) in [(false, true), (true, false)] {
@@ -3468,10 +3677,15 @@ mod tests {
                 post(&format!("/{TOKEN}/close"), ""),
                 post(&format!("/{TOKEN}/opening"), ""),
                 post(&format!("/{TOKEN}/bar"), "v=home&p=1"),
+                post(&format!("/{TOKEN}/bar"), "l=2"),
                 get(&format!("/{TOKEN}/out?l=1")),
+                get(&format!("/{TOKEN}/site/1")),
             ] {
                 assert_eq!(respond(&fixture.ctx, &request).to_bytes(), not_found_bytes());
             }
+            // The icon of a site opens the site all the same.
+            let opened = respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2")));
+            assert_eq!(location(&opened), "https://maps.example/s/secret");
             prepare_screen(&fixture.ctx.config);
             let plain = page(&fixture, "/home");
             assert_eq!(drawn_for(&plain), Frame::Stock);
@@ -3644,7 +3858,10 @@ mod tests {
     fn the_full_screen_routes_keep_the_origin_type_and_method_discipline() {
         let x = FakeX::with_browser();
         let mut fixture = full_fixture("full-discipline", &x);
-        fixture.config().home_links = vec![link("Notes", "https://notes.example/")];
+        fixture.config().home_links = vec![
+            HomeLink::plain(1, "Notes", "https://notes.example/"),
+            site(2, "Maps", "https://maps.example/"),
+        ];
         let (close, bar) = (format!("/{TOKEN}/close"), format!("/{TOKEN}/bar"));
         let before = spawns();
         for request in [
@@ -3658,6 +3875,12 @@ mod tests {
             get(&format!("/{TOKEN}/opening")),
             replacing(post(&bar, "v=home"), "origin", "http://evil.example.test"),
             replacing(post(&bar, "v=home"), "content-type", "text/plain"),
+            replacing(post(&bar, "l=2"), "origin", "https://maps.example"),
+            post(&format!("/{TOKEN}/site/2"), ""),
+            get(&format!("/{TOKEN}/site/2/x")),
+            get(&format!("/{TOKEN}/site")),
+            get(&format!("/{}/site/2", "f".repeat(64))),
+            get("/site/2"),
             get(&close),
             get(&bar),
             post(&format!("/{TOKEN}/out"), "l=1"),
@@ -3762,11 +3985,192 @@ mod tests {
         assert_eq!(gets()[1], "/api/v1/catalog/screen?k=front&p=1");
     }
 
-    fn link(label: &str, url: &str) -> crate::config::HomeLink {
-        crate::config::HomeLink {
-            label: label.into(),
-            url: url.into(),
+    /// A link that `FULLSCREEN_LINKS` names.
+    fn site(number: usize, label: &str, url: &str) -> HomeLink {
+        let host = url
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap();
+        HomeLink {
+            frame: Some(format!("https://{host}")),
+            ..HomeLink::plain(number, label, url)
         }
+    }
+
+    #[test]
+    fn the_page_around_a_site_has_the_whole_screen_and_says_only_the_sites_origin() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("site-full", &x);
+        fixture.config().home_links = vec![site(2, "Notes", "https://notes.example/s/secret")];
+        let answer = respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2")));
+        assert_eq!(answer.status, 200);
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        assert!(text(&answer).contains("src='https://notes.example/s/secret'"));
+        let bytes = String::from_utf8_lossy(&answer.to_bytes()).into_owned();
+        let (head, _) = bytes.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("frame-src https://notes.example"), "{head}");
+        assert!(!head.contains("secret"), "{head}");
+        // Back to Folio Home, which allows no frame.
+        let home = respond(&fixture.ctx, &get(&format!("/{TOKEN}/home")));
+        assert!(!String::from_utf8_lossy(&home.to_bytes()).contains("frame-src"));
+        assert_eq!(drawn_for(&text(&home)), Frame::Full);
+    }
+
+    #[test]
+    fn a_site_that_may_not_have_the_screen_opens_in_the_plain_browser() {
+        let secret = "https://notes.example/s/secret";
+        // The device stands still.
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("site-plain", &x);
+        fixture.config().home_links = vec![site(2, "Notes", secret)];
+        let open_site =
+            |fixture: &Fixture| location(&respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2"))));
+        page(&fixture, "/home");
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        let pause = guard::pause_file(&fixture.ctx.config);
+        fs::write(&pause, b"").unwrap();
+        assert_eq!(open_site(&fixture), secret);
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        fs::remove_file(&pause).unwrap();
+        // Nobody listens to the Kindle's app events.
+        page(&fixture, "/home");
+        fixture.ctx.bars = Arc::new(BarKeeper::new());
+        assert_eq!(open_site(&fixture), secret);
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        // The X server does not answer.
+        fixture.ctx.bars = Arc::new(BarKeeper::listening());
+        x.break_down();
+        assert_eq!(open_site(&fixture), secret);
+    }
+
+    #[test]
+    fn only_a_link_that_full_screen_links_names_has_a_page_around_it() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("site-only", &x);
+        fixture.config().home_links = vec![
+            HomeLink::plain(1, "Maps", "https://maps.example/"),
+            site(2, "Notes", "https://notes.example/"),
+        ];
+        for number in ["1", "0", "3", "9", "02", "2x", "", "22", "https:"] {
+            page(&fixture, "/home");
+            let answer = respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/{number}")));
+            assert_eq!(answer.to_bytes(), not_found_bytes(), "{number}");
+            assert_eq!(x.shown(), Some(screen::Bars::Stock), "{number}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_was_skipped_does_not_shift_the_numbers_of_the_others() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("site-shift", &x);
+        // HOME_LINK_1 was no usable link.
+        fixture.config().home_links = vec![
+            site(2, "Notes", "https://notes.example/"),
+            HomeLink::plain(3, "Maps", "https://maps.example/"),
+        ];
+        let at = |path: &str| respond(&fixture.ctx, &get(&format!("/{TOKEN}{path}")));
+        assert!(text(&at("/site/2")).contains("src='https://notes.example/'"));
+        assert_eq!(location(&at("/out?l=3")), "https://maps.example/");
+        assert_eq!(location(&at("/out?l=2")), "https://notes.example/");
+        assert_eq!(at("/out?l=1").to_bytes(), not_found_bytes());
+        // What More draws leads to the same places.
+        let more = page(&fixture, "/home?v=more");
+        assert!(more.contains(&format!("href='/{TOKEN}/site/2'")), "{more}");
+        assert!(more.contains(&format!("href='/{TOKEN}/out?l=3'")), "{more}");
+    }
+
+    #[test]
+    fn the_mark_on_a_site_switches_the_bars_and_leaves_the_page_where_it_is() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("site-mark", &x);
+        fixture.config().home_links = vec![
+            HomeLink::plain(1, "Maps", "https://maps.example/"),
+            site(2, "Notes", "https://notes.example/"),
+        ];
+        let touch = |fixture: &Fixture, body: &str| {
+            let answer = respond(&fixture.ctx, &post(&format!("/{TOKEN}/bar"), body));
+            assert_eq!((answer.status, answer.body.len()), (204, 0), "{body}");
+            x.shown().unwrap()
+        };
+        respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2")));
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        assert_eq!(touch(&fixture, "l=2"), screen::Bars::Stock);
+        assert_eq!(touch(&fixture, "l=2"), screen::Bars::None);
+        // A paused device: back, and not away again until the pause is over.
+        let pause = guard::pause_file(&fixture.ctx.config);
+        fs::write(&pause, b"").unwrap();
+        assert_eq!(touch(&fixture, "l=2"), screen::Bars::Stock);
+        assert_eq!(touch(&fixture, "l=2"), screen::Bars::Stock);
+        fs::remove_file(&pause).unwrap();
+        assert_eq!(touch(&fixture, "l=2"), screen::Bars::None);
+        // A number that has no such page only ever gives them back.
+        for body in ["l=1", "l=9", "l=", "l=2x"] {
+            respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2")));
+            assert_eq!(touch(&fixture, body), screen::Bars::Stock, "{body}");
+            assert_eq!(touch(&fixture, body), screen::Bars::Stock, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_link_without_its_line_in_the_config_is_refused_with_the_line_that_is_missing() {
+        let mut fixture = Fixture::new("site-refuse");
+        fixture.config().fullscreen = true;
+        fixture.config().home_links =
+            vec![HomeLink::plain(1, "Maps", "https://maps.example/s/secret")];
+        fixture.config().home_rejected = vec!["HOME_LINK_3 ignored: not an https:// URL".into()];
+        let before = spawns();
+        for (number, missing) in [
+            (1, "1 in the line FULLSCREEN_LINKS="),
+            (2, "HOME_LINK_2=Label|https://"),
+            (3, "(HOME_LINK_3 ignored: not an https:// URL)"),
+            (0, "links have the numbers 1 to 6"),
+            (7, "links have the numbers 1 to 6"),
+        ] {
+            let open = open_home(&fixture.ctx.config, Some(number)).unwrap_err();
+            assert!(open.contains(missing), "{open}");
+            assert!(!open.contains("secret"), "{open}");
+            assert_eq!(
+                install_launcher(&fixture.ctx.config, Some(number)).unwrap_err(),
+                open
+            );
+        }
+        assert_eq!(spawns(), before);
+    }
+
+    #[test]
+    fn the_address_of_a_page_is_made_from_the_one_in_the_runtime_file() {
+        let home = home_url(PORT, TOKEN);
+        assert_eq!(page_address(&home, Target::Home), home);
+        assert_eq!(
+            page_address(&home, Target::Site(2)),
+            format!("http://kindle:{PORT}/{TOKEN}/site/2")
+        );
+    }
+
+    #[test]
+    fn the_status_lists_the_links_in_full_screen_without_their_addresses() {
+        let mut fixture = Fixture::new("site-status");
+        let line = |fixture: &Fixture| {
+            let lines = status_lines(&fixture.ctx.config);
+            assert!(!lines.join("\n").contains("secret"));
+            assert!(lines.iter().any(|line| line.starts_with("link icons:")));
+            lines
+                .into_iter()
+                .find(|line| line.starts_with("full links:"))
+                .unwrap()
+        };
+        assert_eq!(line(&fixture), "full links:    none (FULLSCREEN_LINKS)");
+        fixture.config().home_links = vec![
+            HomeLink::plain(1, "Maps", "https://maps.example/s/secret"),
+            site(2, "Notes", "https://notes.example/s/secret"),
+        ];
+        assert_eq!(
+            line(&fixture),
+            "full links:    2 (Notes); with the browser's bars, because full screen needs FULLSCREEN=1"
+        );
+        fixture.config().fullscreen = true;
+        assert_eq!(line(&fixture), "full links:    2 (Notes)");
     }
 
     #[test]
@@ -3774,8 +4178,8 @@ mod tests {
         let x = FakeX::with_browser();
         let mut fixture = full_fixture("full-out", &x);
         fixture.config().home_links = vec![
-            link("Notes", "https://notes.example/a?b=1&c=2"),
-            link("Maps", "https://maps.example/"),
+            HomeLink::plain(1, "Notes", "https://notes.example/a?b=1&c=2"),
+            HomeLink::plain(2, "Maps", "https://maps.example/"),
         ];
         let more = page(&fixture, "/home?v=more");
         for (number, label) in [(1, "Notes"), (2, "Maps")] {
@@ -3928,11 +4332,18 @@ mod tests {
             };
             (listener, runtime)
         };
-        for fullscreen in [true, false] {
+        for (fullscreen, target, taken) in [
+            (true, Target::Home, Some(Target::Home)),
+            (true, Target::Site(2), Some(Target::Site(2))),
+            // A daemon that was started before the link was added.
+            (true, Target::Site(3), None),
+            (false, Target::Home, None),
+        ] {
             let (listener, runtime) = listen();
             let port = runtime.port;
             let mut config = fixture.ctx.config.clone();
             config.fullscreen = fullscreen;
+            config.home_links = vec![site(2, "Notes", "https://notes.example/")];
             let ctx = Ctx {
                 config,
                 token: TOKEN.into(),
@@ -3946,20 +4357,27 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
                 handle(&ctx, stream, FIRST_BYTE, TOTAL);
-                ctx.bars.expects()
+                ctx.bars.expected()
             });
-            assert_eq!(tell_opening(&runtime, Duration::from_secs(10)), fullscreen);
-            assert_eq!(server.join().unwrap(), fullscreen);
+            assert_eq!(
+                tell_opening(&runtime, target, Duration::from_secs(10)),
+                taken.is_some()
+            );
+            assert_eq!(server.join().unwrap(), taken);
         }
 
         // A daemon that is busy and does not answer: the wait has an end.
         let (listener, runtime) = listen();
         let started = Instant::now();
-        assert!(!tell_opening(&runtime, Duration::from_millis(200)));
+        assert!(!tell_opening(&runtime, Target::Home, Duration::from_millis(200)));
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         // And none at all.
         drop(listener);
-        assert!(!tell_opening(&runtime, Duration::from_millis(200)));
+        assert!(!tell_opening(
+            &runtime,
+            Target::Home,
+            Duration::from_millis(200)
+        ));
     }
 
     #[test]

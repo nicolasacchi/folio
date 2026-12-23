@@ -2,7 +2,8 @@
 //!
 //! Offline by default. Reads only: access(2) checks (no probe file is ever
 //! created), stat/statvfs, /proc/mounts, /proc via uname, PATH lookups
-//! WITHOUT running anything found there. `--online` adds one manifest GET.
+//! WITHOUT running anything found there. `--online` adds one GET each of the
+//! manifest, the catalog's front screen and every link shown in full screen.
 //! Every line ends in OK / WARN / BLOCK; any BLOCK makes the exit status
 //! non-zero.
 
@@ -11,7 +12,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::api::{Manifest, MAX_MANIFEST_VERSION, MIN_MANIFEST_VERSION};
-use crate::config::Config;
+use crate::config::{Config, HomeLink, MAX_HOME_LINKS};
+use crate::launcher::{self, LauncherState};
 use crate::state::State;
 use crate::{device, guard, hardening, lock, sync};
 
@@ -518,21 +520,81 @@ fn home_checks(config: &Config, env: &Env) -> Vec<Check> {
     ));
     // HOME=0: no stat of the launcher file either.
     if config.home {
-        out.push(
-            match crate::launcher::state_at(Path::new(crate::config::LAUNCHER_PATH)) {
-                crate::launcher::LauncherState::Installed => {
-                    Check::new("home-launcher", Level::Ok, "installed")
-                }
-                crate::launcher::LauncherState::NotInstalled => {
-                    Check::new("home-launcher", Level::Ok, "not installed")
-                }
-                crate::launcher::LauncherState::Foreign => Check::new(
-                    "home-launcher",
-                    Level::Warn,
-                    "present but not written by kindled",
+        out.push(match launcher::state_at(&launcher::target(None)) {
+            LauncherState::Installed => Check::new("home-launcher", Level::Ok, "installed"),
+            LauncherState::NotInstalled => Check::new("home-launcher", Level::Ok, "not installed"),
+            LauncherState::Foreign => Check::new(
+                "home-launcher",
+                Level::Warn,
+                "present but not written by kindled",
+            ),
+        });
+    }
+    out.extend(site_checks(config, &|number| {
+        launcher::state_at(&launcher::target(Some(number)))
+    }));
+    out
+}
+
+/// The links that are shown inside a page of ours.
+fn full_screen_links(config: &Config) -> impl Iterator<Item = &HomeLink> {
+    config.home_links.iter().filter(|link| link.frame.is_some())
+}
+
+/// What a link is called in the report: never by its address, which can be a
+/// secret.
+fn link_name(link: &HomeLink) -> String {
+    format!("link {} ({})", link.number, link.label)
+}
+
+/// The links of `FULLSCREEN_LINKS` that are in force, and the icons of links.
+/// An entry that was left out is a `home-config` row. `icon` is only asked
+/// with HOME=1.
+fn site_checks(config: &Config, icon: &dyn Fn(usize) -> LauncherState) -> Vec<Check> {
+    let mut out = Vec::new();
+    let names: Vec<String> = full_screen_links(config).map(link_name).collect();
+    if !names.is_empty() {
+        let names = names.join(", ");
+        let missing = if config.fullscreen {
+            crate::home::full_screen_needs(config)
+        } else {
+            Some("FULLSCREEN=1")
+        };
+        out.push(match missing {
+            None => Check::new("fullscreen-links", Level::Ok, names),
+            Some(missing) => Check::new(
+                "fullscreen-links",
+                Level::Warn,
+                format!("{names}: not in full screen, needs {missing}"),
+            ),
+        });
+    }
+    if !config.home {
+        return out;
+    }
+    for number in 1..=MAX_HOME_LINKS {
+        let link = config.home_link(number).filter(|link| link.frame.is_some());
+        let (level, text) = match (icon(number), link) {
+            (LauncherState::NotInstalled, None) => continue,
+            (LauncherState::NotInstalled, Some(link)) => {
+                (Level::Ok, format!("{}: not installed", link_name(link)))
+            }
+            (LauncherState::Installed, Some(link)) => {
+                (Level::Ok, format!("{}: installed", link_name(link)))
+            }
+            (LauncherState::Installed, None) => (
+                Level::Warn,
+                format!(
+                    "link {number}: installed, but no link in full screen has this number; \
+                     'kindled home remove-launcher {number}' takes the icon away"
                 ),
-            },
-        );
+            ),
+            (LauncherState::Foreign, _) => (
+                Level::Warn,
+                format!("link {number}: present but not written by kindled"),
+            ),
+        };
+        out.push(Check::new("home-launcher", level, text));
     }
     out
 }
@@ -603,6 +665,166 @@ pub fn catalog_online(config: &Config, probe: crate::catalog::Probe) -> Vec<Chec
         Probe::Unreadable => (Level::Warn, "the answer could not be read"),
     };
     vec![Check::new("catalog-online", level, text)]
+}
+
+/// Time limit of the one question to a site, the same as for the one read of
+/// the catalog.
+const SITE_TIMEOUT_SECS: u64 = 8;
+
+/// What a site's answer says about being shown in a frame.
+#[derive(Debug, Default)]
+pub struct SiteAnswer {
+    pub status: i32,
+    pub x_frame_options: Option<String>,
+    pub content_security_policy: Option<String>,
+}
+
+/// One GET of `url`; `None` without an answer. The reason is not passed on,
+/// because an error text may repeat the address. Neither the device token nor
+/// anything else of ours is sent, a redirect is not followed and the body is
+/// not read. Of a header that is sent twice only the last one is seen.
+pub fn ask_site(url: &str) -> Option<SiteAnswer> {
+    let mut answer = minreq::get(url)
+        .with_follow_redirects(false)
+        .with_timeout(SITE_TIMEOUT_SECS)
+        .send_lazy()
+        .ok()?;
+    Some(SiteAnswer {
+        status: answer.status_code,
+        x_frame_options: answer.headers.remove("x-frame-options"),
+        content_security_policy: answer.headers.remove("content-security-policy"),
+    })
+}
+
+/// May a page of ours show an answer in a frame? As the browser decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Allowed,
+    /// Forbidden by `X-Frame-Options`.
+    XFrameOptions,
+    /// Forbidden by a `frame-ancestors` that does not name us.
+    FrameAncestors,
+}
+
+/// `frame-ancestors` decides when there is one, and `X-Frame-Options` is then
+/// ignored. Several policies (separated by commas) must all allow it.
+fn framing(x_frame_options: Option<&str>, policies: Option<&str>, port: u16) -> Framing {
+    let mut decided = false;
+    for policy in policies.unwrap_or_default().split(',') {
+        let Some(sources) = frame_ancestors(policy) else {
+            continue;
+        };
+        if !sources
+            .split_ascii_whitespace()
+            .any(|source| names_our_page(source, port))
+        {
+            return Framing::FrameAncestors;
+        }
+        decided = true;
+    }
+    // Any other value (ALLOW-FROM included) means nothing to the browser.
+    let forbidden = !decided
+        && x_frame_options
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .any(|value| {
+                value.eq_ignore_ascii_case("deny") || value.eq_ignore_ascii_case("sameorigin")
+            });
+    if forbidden {
+        Framing::XFrameOptions
+    } else {
+        Framing::Allowed
+    }
+}
+
+/// The sources of a policy's first `frame-ancestors` (a second one does not
+/// count); empty, which allows nobody, when it lists none.
+fn frame_ancestors(policy: &str) -> Option<&str> {
+    policy.split(';').find_map(|directive| {
+        let directive = directive.trim();
+        let (name, sources) = directive
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((directive, ""));
+        name.eq_ignore_ascii_case("frame-ancestors")
+            .then_some(sources)
+    })
+}
+
+/// Does one source of `frame-ancestors` match `http://kindle:<port>`? A
+/// source without a scheme means the site's own, https, so it never does; nor
+/// does one without a port, which means port 80.
+fn names_our_page(source: &str, port: u16) -> bool {
+    let source = source.to_ascii_lowercase();
+    if source == "*" || source == "http:" {
+        return true;
+    }
+    let Some(place) = source.strip_prefix("http://") else {
+        return false;
+    };
+    let Some((host, source_port)) = place.strip_suffix('/').unwrap_or(place).split_once(':') else {
+        return false;
+    };
+    (host == "kindle" || host == "*")
+        && (source_port == "*"
+            || source_port
+                .parse::<u16>()
+                .is_ok_and(|number| number == port))
+}
+
+/// The online rows of the links shown in full screen: each site is asked
+/// once, through `ask`, whether its page may be shown inside ours.
+pub fn sites_online(config: &Config, ask: &dyn Fn(&str) -> Option<SiteAnswer>) -> Vec<Check> {
+    if !(config.home && config.fullscreen) {
+        return Vec::new();
+    }
+    full_screen_links(config)
+        .map(|link| {
+            let name = link_name(link);
+            let Some(answer) = ask(&link.url) else {
+                return Check::new(
+                    "site-online",
+                    Level::Warn,
+                    format!("{name}: the site did not answer"),
+                );
+            };
+            let status = if (200..300).contains(&answer.status) {
+                String::new()
+            } else {
+                format!(" (the site answered {})", answer.status)
+            };
+            let port = config.home_port;
+            let (level, text) = match framing(
+                answer.x_frame_options.as_deref(),
+                answer.content_security_policy.as_deref(),
+                port,
+            ) {
+                Framing::Allowed => (
+                    if answer.status >= 400 {
+                        Level::Warn
+                    } else {
+                        Level::Ok
+                    },
+                    "may be shown inside Folio's page".to_string(),
+                ),
+                Framing::XFrameOptions => (
+                    Level::Warn,
+                    format!(
+                        "the site forbids being shown inside Folio's page (X-Frame-Options); \
+                         it must send frame-ancestors http://kindle:{port}"
+                    ),
+                ),
+                Framing::FrameAncestors => (
+                    Level::Warn,
+                    format!(
+                        "the site forbids being shown inside Folio's page: \
+                         its frame-ancestors does not name http://kindle:{port}"
+                    ),
+                ),
+            };
+            Check::new("site-online", level, format!("{name}: {text}{status}"))
+        })
+        .collect()
 }
 
 fn online_checks(online: &Online) -> Vec<Check> {
@@ -1087,6 +1309,272 @@ mod tests {
             }
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    const NOTES_URL: &str = "https://notes.example/s/not-for-everybody";
+
+    /// Notes (1) in full screen, Maps (2) an ordinary link.
+    fn with_links(config: &mut Config) {
+        let mut notes = HomeLink::plain(1, "Notes", NOTES_URL);
+        notes.frame = Some("https://notes.example".into());
+        config.home_links = vec![notes, HomeLink::plain(2, "Maps", "https://maps.example/")];
+        (config.home, config.lipc, config.fullscreen) = (true, true, true);
+    }
+
+    #[test]
+    fn the_links_in_full_screen_are_listed_with_what_they_still_need() {
+        let (root, mut config) = fixture("site-rows");
+        let none = |_: usize| LauncherState::NotInstalled;
+        // No link in full screen: nothing to say.
+        assert!(site_checks(&config, &none).is_empty());
+
+        with_links(&mut config);
+        let found = site_checks(&config, &none);
+        assert_eq!(
+            level(&found, "fullscreen-links", "link 1 (Notes)"),
+            Level::Ok
+        );
+        assert!(
+            !found.iter().any(|c| c.detail.contains("Maps")),
+            "{found:#?}"
+        );
+
+        config.lipc = false;
+        let found = site_checks(&config, &none);
+        assert_eq!(
+            level(&found, "fullscreen-links", "needs LIPC=1"),
+            Level::Warn
+        );
+        config.fullscreen = false;
+        let found = site_checks(&config, &none);
+        assert_eq!(
+            level(&found, "fullscreen-links", "needs FULLSCREEN=1"),
+            Level::Warn
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_entry_of_full_screen_links_that_is_left_out_is_a_warning() {
+        let (root, _) = fixture("site-left-out");
+        let path = root.join("base/config");
+        fs::write(
+            &path,
+            "SERVER_URL=http://h:1\nHOME=1\nLIPC=1\nFULLSCREEN=1\nFULLSCREEN_LINKS=1,2\n\
+             HOME_LINK_1=Notes|https://notes.example/s/not-for-everybody\n",
+        )
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        let found = checks(&config, &env(&root, true), None);
+        assert_eq!(level(&found, "home-config", "HOME_LINK_2"), Level::Warn);
+        assert_eq!(
+            level(&found, "fullscreen-links", "link 1 (Notes)"),
+            Level::Ok
+        );
+        assert!(
+            !found.iter().any(|c| c.line().contains("notes.example")),
+            "{found:#?}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_icon_whose_link_is_gone_is_warned_about_with_the_command_that_removes_it() {
+        let (root, mut config) = fixture("site-icons");
+        with_links(&mut config);
+        let icons = |number: usize| match number {
+            1 | 2 | 5 => LauncherState::Installed,
+            4 => LauncherState::Foreign,
+            _ => LauncherState::NotInstalled,
+        };
+        let found = site_checks(&config, &icons);
+        assert_eq!(
+            level(&found, "home-launcher", "link 1 (Notes): installed"),
+            Level::Ok
+        );
+        // Maps opens in the plain browser: the icon of number 2 does nothing.
+        for number in [2, 5] {
+            let command = format!("'kindled home remove-launcher {number}'");
+            assert_eq!(level(&found, "home-launcher", &command), Level::Warn);
+        }
+        assert_eq!(
+            level(&found, "home-launcher", "link 4: present but not"),
+            Level::Warn
+        );
+        assert_eq!(
+            found.iter().filter(|c| c.label == "home-launcher").count(),
+            4
+        );
+
+        // HOME=0: the library folder is not looked at.
+        config.home = false;
+        let found = site_checks(&config, &|_| panic!("looked for an icon"));
+        assert!(!found.iter().any(|c| c.label == "home-launcher"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sites_headers_are_read_as_the_browser_reads_them() {
+        use Framing::*;
+        for (x_frame_options, policy, expected) in [
+            // Nothing said: anybody may show it.
+            (None, None, Allowed),
+            (None, Some("default-src 'self'; img-src *"), Allowed),
+            // The old header alone.
+            (Some("DENY"), None, XFrameOptions),
+            (Some("SAMEORIGIN"), None, XFrameOptions),
+            (Some(" sameorigin "), None, XFrameOptions),
+            (Some("SAMEORIGIN, DENY"), None, XFrameOptions),
+            (Some("DENY"), Some("default-src 'self'"), XFrameOptions),
+            (Some("ALLOW-FROM http://other.example"), None, Allowed),
+            // frame-ancestors decides, whatever the old header says.
+            (Some("DENY"), Some("frame-ancestors http://kindle:8765"), Allowed),
+            (
+                None,
+                Some("default-src 'none'; style-src 'self'; frame-ancestors http://kindle:8765; base-uri 'none'"),
+                Allowed,
+            ),
+            (None, Some("Frame-Ancestors 'self' HTTP://Kindle:8765/"), Allowed),
+            (None, Some("frame-ancestors https://a.example http://kindle:8765;"), Allowed),
+            (None, Some("frame-ancestors *"), Allowed),
+            (None, Some("frame-ancestors http:"), Allowed),
+            (None, Some("frame-ancestors http://kindle:*"), Allowed),
+            (None, Some("frame-ancestors http://*:8765"), Allowed),
+            // One that does not name us.
+            (None, Some("default-src 'self'; frame-ancestors 'none'"), FrameAncestors),
+            (Some("SAMEORIGIN"), Some("frame-ancestors 'self'"), FrameAncestors),
+            (None, Some("frame-ancestors"), FrameAncestors),
+            (None, Some("frame-ancestors https:"), FrameAncestors),
+            (None, Some("frame-ancestors https://kindle:8765"), FrameAncestors),
+            (None, Some("frame-ancestors http://kindle:8766"), FrameAncestors),
+            (None, Some("frame-ancestors http://kindle"), FrameAncestors),
+            (None, Some("frame-ancestors kindle:8765"), FrameAncestors),
+            (None, Some("frame-ancestors http://*.kindle:8765"), FrameAncestors),
+            (None, Some("frame-ancestors http://kindle:8765/home"), FrameAncestors),
+            (None, Some("frame-ancestors http://kindle.example:8765"), FrameAncestors),
+            // The first directive of a policy counts, and every policy must
+            // allow it.
+            (
+                None,
+                Some("frame-ancestors 'none'; frame-ancestors http://kindle:8765"),
+                FrameAncestors,
+            ),
+            (
+                None,
+                Some("frame-ancestors http://kindle:8765, frame-ancestors 'none'"),
+                FrameAncestors,
+            ),
+            (
+                None,
+                Some("default-src 'self', frame-ancestors http://kindle:8765"),
+                Allowed,
+            ),
+        ] {
+            assert_eq!(
+                framing(x_frame_options, policy, 8765),
+                expected,
+                "X-Frame-Options: {x_frame_options:?}, Content-Security-Policy: {policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_site_in_full_screen_is_asked_once_and_its_address_is_never_printed() {
+        let (root, mut config) = fixture("site-online");
+        with_links(&mut config);
+        config.home_port = 9001;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let row = |answer: fn() -> Option<SiteAnswer>| {
+            asked.borrow_mut().clear();
+            let found = sites_online(&config, &|url| {
+                asked.borrow_mut().push(url.to_string());
+                answer()
+            });
+            assert_eq!(*asked.borrow(), [NOTES_URL]);
+            assert_eq!(found.len(), 1, "{found:#?}");
+            let line = found[0].line();
+            assert!(line.contains("link 1 (Notes)"), "{line}");
+            assert!(!line.contains("notes.example"), "{line}");
+            found
+        };
+        let label = "site-online";
+
+        assert_eq!(level(&row(|| None), label, "did not answer"), Level::Warn);
+        let found = row(|| {
+            Some(SiteAnswer {
+                status: 200,
+                ..Default::default()
+            })
+        });
+        assert_eq!(level(&found, label, "may be shown"), Level::Ok);
+        // The origin asked for is the one of this Kindle's port.
+        let found = row(|| {
+            Some(SiteAnswer {
+                status: 200,
+                content_security_policy: Some("frame-ancestors http://kindle:8765".into()),
+                ..Default::default()
+            })
+        });
+        assert_eq!(
+            level(&found, label, "does not name http://kindle:9001"),
+            Level::Warn
+        );
+        let found = row(|| {
+            Some(SiteAnswer {
+                status: 303,
+                x_frame_options: Some("DENY".into()),
+                ..Default::default()
+            })
+        });
+        assert_eq!(level(&found, label, "X-Frame-Options"), Level::Warn);
+        assert_eq!(level(&found, label, "(the site answered 303)"), Level::Warn);
+        // Allowed, but there is no page at that address.
+        let found = row(|| {
+            Some(SiteAnswer {
+                status: 404,
+                ..Default::default()
+            })
+        });
+        assert_eq!(level(&found, label, "(the site answered 404)"), Level::Warn);
+
+        // Nothing is asked while no page is shown in full screen.
+        config.fullscreen = false;
+        assert!(sites_online(&config, &|_| panic!("asked a site")).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn asking_a_site_reads_its_headers_and_follows_no_redirect() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/s/page", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /s/other\r\nX-FRAME-OPTIONS: DENY\r\n\
+                      Content-Security-Policy: frame-ancestors 'none'\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+            (listener, String::from_utf8(request).unwrap())
+        });
+        let answer = ask_site(&url).unwrap();
+        assert_eq!(answer.status, 303);
+        assert_eq!(answer.x_frame_options.as_deref(), Some("DENY"));
+        assert_eq!(
+            answer.content_security_policy.as_deref(),
+            Some("frame-ancestors 'none'")
+        );
+        let (listener, request) = server.join().unwrap();
+        assert!(request.starts_with("GET /s/page HTTP/1.1\r\n"), "{request}");
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "a second request came");
     }
 
     #[test]

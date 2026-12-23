@@ -173,7 +173,9 @@ With <code>FULLSCREEN=1</code> its pages have the whole screen (636&times;848 CS
 and the window manager takes the bars away. A thread of the daemon follows the Kindle's application events and
 gives them back when Folio is left or the browser shows another site. A small
 helper process, <code>screen-guard</code>, gives them back when the daemon dies. The server's only part in
-full screen is <code>rows</code>, below.
+full screen is <code>rows</code>, below. With <code>FULLSCREEN_LINKS</code> kindled also shows a configured site in
+full screen, in a sandboxed frame inside a page of its own; that site talks to the browser alone, and neither
+Folio's server nor its API has a part in it.
 The server's part is this small device-token API: it says what is on each screen and it
 performs <em>send</em>, <em>remove</em> and <em>make it mine</em> for the calling device. One read endpoint serves every
 screen (five templates: front, grid, list, book, text), so a new list is a server change, not a new

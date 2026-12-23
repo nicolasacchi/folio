@@ -201,9 +201,20 @@ struct Start {
     front: Option<Instant>,
 }
 
-/// Folio was asked for, and no page of it has been asked for since.
+/// A page the browser is started for, and is asked for once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// Folio Home; every other page of Folio's counts as it.
+    #[default]
+    Home,
+    /// The page around the site of `HOME_LINK_n`.
+    Site(usize),
+}
+
+/// A page of ours was asked for, and has not come since.
 #[derive(Debug, Clone, Copy)]
 struct Expected {
+    target: Target,
     since: Instant,
     /// The browser is there: until when the page is waited for.
     due: Option<Instant>,
@@ -218,6 +229,8 @@ pub struct Wish {
     pub stock: bool,
     /// By the page itself, which refreshes: nobody has touched anything.
     pub refresh: bool,
+    /// Which page it is.
+    pub target: Target,
 }
 
 /// The entry `lipc::save_return` leaves in the Kindle's history.
@@ -237,8 +250,9 @@ struct State {
     listening: bool,
     /// The daemon is stopping: nothing takes the bars away any more.
     stopped: bool,
-    /// When a Folio page was last asked for.
+    /// When a Folio page was last asked for, and which one.
     asked: Option<Instant>,
+    page: Target,
     /// Since when the browser is in front; `None` while another app is, and
     /// while it is not known.
     front: Option<Instant>,
@@ -264,8 +278,8 @@ struct State {
     /// and because the bookmarks came.
     missed_again: bool,
     covered_again: bool,
-    /// Folio is to be asked for once more.
-    open_again: bool,
+    /// This page is to be asked for once more.
+    open_again: Option<Target>,
     way_back: WayBack,
 }
 
@@ -283,6 +297,7 @@ impl State {
             listening: false,
             stopped: false,
             asked: None,
+            page: Target::Home,
             front: None,
             covered: false,
             launcher: false,
@@ -296,7 +311,7 @@ impl State {
             expected: None,
             missed_again: false,
             covered_again: false,
-            open_again: false,
+            open_again: None,
             way_back: WayBack::None,
         }
     }
@@ -395,19 +410,23 @@ impl State {
     }
 
     /// A Folio page is asked for: the browser that came, or is coming, to the
-    /// front shows Folio.
-    fn page_asked(&mut self, now: Instant) {
+    /// front shows Folio. Another page than the expected one leaves that one
+    /// expected: a browser that has missed its address opens the last page it
+    /// had, which can be one of ours.
+    fn page_asked(&mut self, now: Instant, page: Target) {
         self.asked = Some(now);
+        self.page = page;
         self.unanswered = None;
-        self.expected = None;
+        self.expected = self.expected.filter(|expected| expected.target != page);
         if self.front.is_some() {
             self.folio_in_front();
         }
     }
 
-    /// Folio is being asked for, by the icon or by the return after a book.
-    fn folio_expected(&mut self, now: Instant) {
+    /// Folio is being asked for, by an icon or by the return after a book.
+    fn folio_expected(&mut self, now: Instant, target: Target) {
         self.expected = Some(Expected {
+            target,
             since: now,
             due: None,
         });
@@ -427,21 +446,25 @@ impl State {
         self.expected.is_some()
     }
 
-    /// Asks for Folio once more, and expects its page again.
-    fn ask_again(&mut self, now: Instant) {
+    /// Asks for the page once more, and expects it again.
+    fn ask_again(&mut self, now: Instant, target: Target) {
         self.expected = Some(Expected {
+            target,
             since: now,
             due: Some(after(now, AGAIN_FOR)),
         });
-        self.open_again = true;
+        self.open_again = Some(target);
     }
 
     /// No page has come. The browser has missed the address; the second one
     /// it takes. When that one brings nothing either, it is left alone.
-    fn page_missed(&mut self, world: &dyn World, now: Instant) {
+    fn page_missed(&mut self, world: &dyn World, now: Instant, expected: Expected) {
         if self.missed_again {
             self.expected = None;
-            self.left(world);
+            // Unless another page of ours is what it shows.
+            if self.asked.is_none_or(|at| at < expected.since) {
+                self.left(world);
+            }
             return;
         }
         self.missed_again = true;
@@ -449,7 +472,7 @@ impl State {
         if let Some(start) = self.start.as_mut() {
             start.front = None;
         }
-        self.ask_again(now);
+        self.ask_again(now, expected.target);
     }
 
     /// The bookmarks have come up. They were opened by the browser when a
@@ -465,7 +488,8 @@ impl State {
         });
         if !self.covered_again && (self.expecting(now) || just_started) {
             self.covered_again = true;
-            self.ask_again(now);
+            let target = self.expected.map_or(self.page, |expected| expected.target);
+            self.ask_again(now, target);
         }
     }
 
@@ -568,7 +592,7 @@ impl State {
         if let Some(start) = self.start.as_mut() {
             start.front.get_or_insert(now);
         }
-        // While one is expected, the last page is older than the request.
+        // While one is expected, the last page was not the one asked for.
         if self.expecting(now) {
             if let Some(expected) = self.expected.as_mut() {
                 expected.due = Some(after(now, EXPECTED_AFTER));
@@ -606,8 +630,8 @@ impl State {
         if due(self.unanswered) {
             self.left(world);
         }
-        if due(self.expected.and_then(|expected| expected.due)) {
-            self.page_missed(world, now);
+        if let Some(expected) = self.expected.filter(|expected| due(expected.due)) {
+            self.page_missed(world, now, expected);
         }
         if due(self.owed) {
             self.give_back(world);
@@ -657,7 +681,13 @@ impl BarKeeper {
     /// Is a page of Folio expected?
     #[cfg(test)]
     pub fn expects(&self) -> bool {
-        self.state().expected.is_some()
+        self.expected().is_some()
+    }
+
+    /// Which one?
+    #[cfg(test)]
+    pub fn expected(&self) -> Option<Target> {
+        self.state().expected.map(|expected| expected.target)
     }
 
     /// Another app has come to the front.
@@ -693,7 +723,7 @@ impl BarKeeper {
         let now = world.now();
         // A page that refreshes itself says nothing about who is in front.
         if !wish.refresh {
-            state.page_asked(now);
+            state.page_asked(now, wish.target);
         }
         if state.resting(now) {
             // Bars that are owed come back through `tick`.
@@ -733,11 +763,36 @@ impl BarKeeper {
         Frame::Stock
     }
 
-    /// Folio is about to be asked for: by `kindled home open`, which says so
-    /// through `POST /opening`, or by the daemon's own return after a book.
-    pub fn expect(&self) {
+    /// The mark on the page around a site: the browser's bars come back, or go
+    /// away again. The page stays as it is, so the site keeps its place; the
+    /// window under it changes. `may`: this page may have them away right now.
+    /// When it may not, the mark only ever gives them back.
+    pub fn toggle(&self, config: &Config, target: Target, may: bool) {
+        self.toggle_on(config, target, may && screen::enabled(config));
+        self.wake();
+    }
+
+    fn toggle_on(&self, world: &dyn World, target: Target, may: bool) {
+        let mut state = self.state();
+        let now = world.now();
+        let away = state.wanted != Bars::Stock;
+        if away || !may || !state.listening || state.stopped || state.resting(now) {
+            state.give_back(world);
+            return;
+        }
+        // Somebody has just touched the page: it is what the browser shows.
+        state.page_asked(now, target);
+        if matches!(state.take(world, Bars::None), Taken::NoWindow) {
+            state.note(Some("no browser window".to_string()));
+        }
+    }
+
+    /// A page of ours is about to be asked for: by `kindled home open`, which
+    /// says so through `POST /opening`, or by the daemon's own return after a
+    /// book.
+    pub fn expect(&self, target: Target) {
         let now = Instant::now();
-        self.state().folio_expected(now);
+        self.state().folio_expected(now, target);
     }
 
     /// The person leaves Folio by a button or a link of ours. A view of
@@ -818,7 +873,8 @@ impl BarKeeper {
         lipc::before_the_browser_opens(Box::new(move || {
             // Without the guard no page tells the keeper that it has come.
             if let Some(keeper) = keeper.upgrade().filter(|_| screen::enabled(&switches)) {
-                keeper.expect();
+                // After a book Folio Home comes, whatever was there before.
+                keeper.expect(Target::Home);
             }
         }));
         let pipe = UnixStream::pair().and_then(|(ours, theirs)| {
@@ -834,7 +890,7 @@ impl BarKeeper {
                 .stack_size(256 * 1024)
                 .spawn(move || {
                     let spawn = || lipc::wait_browser_events(&config, CHILD_CAP.as_secs());
-                    let again = || open_again(&config, &address);
+                    let again = |target| open_again(&config, &home::page_address(&address, target));
                     run(&keeper, &config, &theirs, &spawn, &again, LISTEN_AGAIN);
                 })
         });
@@ -849,7 +905,7 @@ impl BarKeeper {
         &self,
         world: &dyn World,
         source: &mut dyn Source,
-        open_again: &dyn Fn(),
+        open_again: &dyn Fn(Target),
         until: Option<Instant>,
     ) -> bool {
         let mut lines = LineBuf::default();
@@ -887,8 +943,8 @@ impl BarKeeper {
                 std::mem::take(&mut state.open_again)
             };
             // Without the state: appmgrd may take its time, a page may not.
-            if again {
-                open_again();
+            if let Some(target) = again {
+                open_again(target);
             }
         }
     }
@@ -900,7 +956,7 @@ fn run(
     world: &dyn World,
     wake: &UnixStream,
     spawn: &dyn Fn() -> Option<Child>,
-    open_again: &dyn Fn(),
+    open_again: &dyn Fn(Target),
     listen_again: Duration,
 ) {
     let mut said = false;
@@ -936,7 +992,8 @@ fn run(
     }
 }
 
-/// Asks appmgrd for Folio once more, unless nothing may be opened right now.
+/// Asks appmgrd for `address`, a page of ours, once more, unless nothing may be
+/// opened right now.
 /// The keeper knows about this request: it has decided on it.
 fn open_again(config: &Config, address: &str) {
     if home::lipc_gate(config).is_err() {
@@ -1059,6 +1116,14 @@ mod tests {
         Refresh(Frame),
         /// Folio is asked for: the icon, or the return after a book.
         Expect,
+        /// The page around the site of link 2 is asked for by its icon, comes
+        /// and is drawn for this window, and its mark is touched (`true`: it
+        /// may have the bars away).
+        ExpectSite,
+        SitePage(Frame),
+        Mark(bool),
+        /// The last one that was asked for again.
+        AskedFor(Target),
         /// Chromium writes its own title.
         ChromiumTitles,
         /// The browser's window is there, as a new process makes it.
@@ -1088,6 +1153,7 @@ mod tests {
         /// Every X conversation, by its moment.
         conversations: RefCell<Vec<u64>>,
         asked_again: Cell<u32>,
+        asked_for: Cell<Option<Target>>,
         story: RefCell<VecDeque<(u64, Now)>>,
     }
 
@@ -1116,6 +1182,7 @@ mod tests {
                 stalled: Cell::new(false),
                 conversations: RefCell::new(Vec::new()),
                 asked_again: Cell::new(0),
+                asked_for: Cell::new(None),
                 story: RefCell::new(story.iter().copied().collect()),
             }
         }
@@ -1165,7 +1232,22 @@ mod tests {
                 }
                 Expect => {
                     let now = self.now();
-                    self.keeper.state().folio_expected(now);
+                    self.keeper.state().folio_expected(now, Target::Home);
+                }
+                ExpectSite => {
+                    let now = self.now();
+                    self.keeper.state().folio_expected(now, SITE);
+                }
+                SitePage(frame) => {
+                    let wish = Wish {
+                        target: SITE,
+                        ..PLAIN
+                    };
+                    assert_eq!(self.keeper.page_on(self, wish), frame, "at {at} ms");
+                }
+                Mark(may) => self.keeper.toggle_on(self, SITE, may),
+                AskedFor(target) => {
+                    assert_eq!(self.asked_for.get(), Some(target), "at {at} ms");
                 }
                 ChromiumTitles | WindowAppears => self.window.set(Some(Bars::Stock)),
                 WindowGoes => self.window.set(None),
@@ -1198,7 +1280,10 @@ mod tests {
         let play = Play::new(window, story);
         let last = story.last().map_or(0, |(at, _)| *at);
         let until = play.base + Duration::from_millis(last + 1);
-        let again = || play.asked_again.set(play.asked_again.get() + 1);
+        let again = |target| {
+            play.asked_again.set(play.asked_again.get() + 1);
+            play.asked_for.set(Some(target));
+        };
         play.keeper.drive(&play, &mut Story(&play), &again, Some(until));
         assert!(play.story.borrow().is_empty(), "the story was not played to its end");
         play
@@ -1209,7 +1294,9 @@ mod tests {
         bar: false,
         stock: false,
         refresh: false,
+        target: Target::Home,
     };
+    const SITE: Target = Target::Site(2);
     const FULL: Now = Page(Frame::Full);
     const AWAY: Now = Shows(Bars::None);
     const BACK: Now = Shows(Bars::Stock);
@@ -1652,6 +1739,168 @@ mod tests {
         ]);
     }
 
+    // ---- a site inside a page of ours ----
+
+    #[test]
+    fn a_cold_start_for_a_site_that_misses_the_address_is_asked_for_that_site_again() {
+        let story = [
+            (0, ExpectSite),
+            (170, Says(LOAD)),
+            (600, WindowAppears),
+            (750, Says(FRONT_BROWSER)),
+            (2_740, AskedAgain(0)),
+            (2_760, AskedAgain(1)),
+            (2_761, AskedFor(SITE)),
+            (3_000, Says(FRONT_BROWSER)),
+        ];
+        let with = |rest: &[(u64, Now)]| {
+            let story: Vec<(u64, Now)> = story.iter().chain(rest).copied().collect();
+            play_from(None, &story);
+        };
+        with(&[
+            (3_500, SitePage(Frame::Full)),
+            (30_000, AWAY),
+            (30_001, AskedAgain(1)),
+        ]);
+        // Nothing comes: once is enough, and the browser keeps its bars.
+        with(&[(30_000, AskedAgain(1)), (30_001, BACK)]);
+    }
+
+    #[test]
+    fn bookmarks_over_a_site_are_answered_with_the_site_before_and_after_its_page() {
+        for page in [SitePage(Frame::Full), AskedAgain(0)] {
+            play_from(
+                None,
+                &[
+                    (0, ExpectSite),
+                    (170, Says(LOAD)),
+                    (600, WindowAppears),
+                    (750, Says(FRONT_BROWSER)),
+                    (1_200, page),
+                    (1_710, Says(BOOKMARKS_COME)),
+                    (1_711, BACK),
+                    (1_712, AskedAgain(1)),
+                    (1_713, AskedFor(SITE)),
+                    (2_950, Says(FRONT_BROWSER)),
+                    (3_300, SitePage(Frame::Full)),
+                    (20_000, AWAY),
+                    (20_001, AskedAgain(1)),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_browser_that_opens_its_last_page_of_ours_instead_is_asked_for_the_right_one() {
+        // Folio Home where the site was asked for, and the other way round.
+        for (expect, shown, target, right) in [
+            (ExpectSite, FULL, SITE, SitePage(Frame::Full)),
+            (Expect, SitePage(Frame::Full), Target::Home, FULL),
+        ] {
+            let start = [
+                (0, expect),
+                (170, Says(LOAD)),
+                (600, WindowAppears),
+                (750, Says(FRONT_BROWSER)),
+                (1_200, shown),
+                (2_760, AskedAgain(1)),
+                (2_761, AskedFor(target)),
+                (3_000, Says(FRONT_BROWSER)),
+            ];
+            let with = |rest: &[(u64, Now)]| {
+                let story: Vec<(u64, Now)> = start.iter().chain(rest).copied().collect();
+                play_from(None, &story);
+            };
+            with(&[(3_500, right), (30_000, AWAY), (30_001, AskedAgain(1))]);
+            // The same page again: it is ours, and stays as it is.
+            with(&[(3_500, shown), (30_000, AWAY), (30_001, AskedAgain(1))]);
+        }
+    }
+
+    #[test]
+    fn the_mark_on_a_site_gives_the_bars_back_and_takes_them_away_again() {
+        play(&[
+            (0, SitePage(Frame::Full)),
+            (10_000, Mark(true)),
+            (10_001, BACK),
+            // It is the person's wish: nothing takes them away behind it.
+            (60_000, BACK),
+            (60_001, Mark(true)),
+            (60_002, AWAY),
+            // The title Chromium may write is looked at as after a page.
+            (60_100, ChromiumTitles),
+            (60_400, AWAY),
+            (90_000, AWAY),
+        ]);
+    }
+
+    #[test]
+    fn the_mark_only_gives_the_bars_back_while_they_may_not_be_away() {
+        play(&[
+            (0, SitePage(Frame::Full)),
+            (10_000, Mark(false)),
+            (10_001, BACK),
+            (20_000, Mark(false)),
+            (20_001, BACK),
+            // The device stands still no more.
+            (30_000, Mark(true)),
+            (30_001, AWAY),
+        ]);
+        // Nobody listens to the events, or the daemon stops.
+        for stopped in [false, true] {
+            let play = play(&[(0, SitePage(Frame::Full)), (10_000, Mark(true))]);
+            play.keeper.state().listening = stopped;
+            play.keeper.state().stopped = stopped;
+            play.keeper.toggle_on(&play, SITE, true);
+            assert_eq!(play.window.get(), Some(Bars::Stock), "stopped: {stopped}");
+        }
+        // A moment ago the X server did not answer.
+        play(&[
+            (0, SitePage(Frame::Full)),
+            (10_000, XStalls(true)),
+            (10_001, Mark(true)),
+            (10_002, AWAY),
+            (11_000, XStalls(false)),
+            (11_001, Mark(true)),
+            (11_002, BACK),
+            (12_000, Mark(true)),
+            (12_001, BACK),
+        ]);
+    }
+
+    #[test]
+    fn a_site_left_through_the_settings_comes_back_with_its_bars_and_the_mark_takes_them_away() {
+        play(&[
+            (0, SitePage(Frame::Full)),
+            (10_000, Says(FRONT_SETTINGS)),
+            (10_001, BACK),
+            (40_000, Says(FRONT_BROWSER)),
+            (40_500, BACK),
+            // Within the three seconds in which a page is waited for: the
+            // touch says that the page is there.
+            (41_000, Mark(true)),
+            (41_001, AWAY),
+            (60_000, AWAY),
+            (60_001, Says(FRONT_LIBRARY)),
+            (60_002, BACK),
+        ]);
+    }
+
+    #[test]
+    fn after_a_book_folio_home_is_expected_and_not_the_site_from_before() {
+        play(&[
+            (0, SitePage(Frame::Full)),
+            (10_000, FULL),
+            (20_000, Opening),
+            (22_000, Says(FRONT_READER)),
+            (600_000, Says(FRONT_LIBRARY)),
+            (601_000, Expect),
+            (601_500, Says(FRONT_BROWSER)),
+            (603_510, AskedAgain(1)),
+            (603_511, AskedFor(Target::Home)),
+        ]);
+    }
+
     #[test]
     fn a_stalled_x_server_gets_no_more_pages_but_gives_the_bars_back_when_it_answers() {
         // The page before was full; the next one meets the stall.
@@ -1886,7 +2135,7 @@ mod tests {
                     &config,
                     &theirs,
                     &|| child.spawn(),
-                    &|| {},
+                    &|_| {},
                     Duration::from_millis(300),
                 );
                 over.store(true, Ordering::SeqCst);

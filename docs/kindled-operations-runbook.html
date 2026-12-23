@@ -51,6 +51,7 @@ last and optional.</div>
   <li><a href="#stage-people">Stage 12: reader profiles, &ldquo;People&rdquo; (steps P0 to P9)</a></li>
   <li><a href="#stage-positions">Stage 13: reader positions, a bookmark per reader (steps S0 to S10)</a></li>
   <li><a href="#stage-fullscreen">Stage 14: full screen (steps F0 to F12)</a></li>
+  <li><a href="#stage-sites">Stage 15: a site in full screen (steps L0 to L10)</a></li>
   <li><a href="#deploy-rollback">Deploy / upgrade with rollback</a></li>
   <li><a href="#kill-switches">Kill switches without a working GUI</a></li>
   <li><a href="#hardening">Hardening (off by default)</a></li>
@@ -1245,7 +1246,8 @@ ps | grep '[l]ipc-wait-event'</pre>
   the shell, whatever is shown:
 <pre>lipc-set-prop -s com.lab126.appmgrd startView "KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME"</pre></li>
   <li id="fullscreen-f6"><strong>F6 &mdash; a link on More.</strong> Open More and tap a
-  link. Then go back to Folio with the browser's back arrow; once more with the Folio
+  link that is not in <code>FULLSCREEN_LINKS</code> (<a href="#stage-sites">stage
+  15</a>). Then go back to Folio with the browser's back arrow; once more with the Folio
   icon. <strong>Pass when:</strong> the site opens with the address bar, the back arrow
   and the ✕ (&ldquo;with bars&rdquo;); the back arrow and the icon each lead to a Folio
   page that is full again.</li>
@@ -1343,6 +1345,126 @@ ps | grep '[s]creen-guard\|[l]ipc-wait-event'              # nothing</pre>
   <code>FULLSCREEN=1</code> as well. That is not a fault to work around on the
   Kindle.</li>
 </ul>
+
+<h3 id="stage-sites">Stage 15 &mdash; A site in full screen</h3>
+<p><strong>A site in full screen</strong> (kindled 0.9.0,
+<code>FULLSCREEN_LINKS</code>) is one of your <code>HOME_LINK_n</code> sites, a
+knowledge base for example, shown in a frame inside a page of kindled's. The header
+stays kindled's: <em>&lsaquo; Folio</em>, the link's label, which starts the site
+again, the handle, which gives the browser its bars back and takes them away, and
+<em>Close</em>. The site can have an icon of its own in the Kindle's library.
+<strong>Without <code>FULLSCREEN_LINKS</code> (the default) every link opens with the
+browser's bars, as in stage 14.</strong></p>
+<p><strong>Seen on the Kindle with a prototype</strong> (Paperwhite 12, firmware
+5.18.5.0.1, 2026-12-23): the layout, dragging, links inside the site, the keyboard and
+a search field, the bars on and off with the site keeping its place, and a site that is
+down and one that is forbidden, both with the browser's error under the header.
+<strong>With kindled itself none of the steps below has been seen.</strong> Take each
+step once, in order, and stop at the first failed check.
+<strong>Before anything:</strong> <a href="#stage-fullscreen">full screen</a> works on
+this Kindle, the site opens as an ordinary link from More, and you can change the
+site's settings. Keep a root shell open over ssh; the commands and the table of
+<a href="#stage-fullscreen">stage 14</a> read the state here as well. The steps use
+<code>HOME_LINK_1</code>.</p>
+<p><strong>Going back, from any step:</strong> remove the number from
+<code>FULLSCREEN_LINKS</code> and restart the daemon (step L10).</p>
+<ol>
+  <li id="sites-l0"><strong>L0 &mdash; the site allows the frame.</strong> The site has to
+  name kindled's page, with your <code>HOME_PORT</code>, and its cookies must work in a
+  frame. For kb, in its configuration, followed by a restart of kb:
+<pre>[reader]
+frame_ancestors = ["http://kindle:8765"]</pre>
+  Any other site needs <code>Content-Security-Policy: frame-ancestors
+  http://kindle:8765</code>, no <code>X-Frame-Options</code>, and
+  <code>SameSite=None; Secure</code> on the cookies it needs. On the host, with the
+  address of the link typed at the prompt (it may be a secret, so it stays out of the
+  shell's history):
+<pre>read -r URL
+curl -s -o /dev/null -D - "$URL" | grep -i 'content-security-policy\|x-frame-options\|set-cookie'</pre>
+  <strong>Pass when:</strong> <code>frame-ancestors</code> names
+  <code>http://kindle:8765</code>, there is no <code>X-Frame-Options</code>, and a
+  <code>Set-Cookie</code> line, if there is one, has <code>SameSite=None</code> and
+  <code>Secure</code>; the site still works in an ordinary browser.
+  <strong>Back:</strong> take the setting out again and restart the site.</li>
+  <li id="sites-l1"><strong>L1 &mdash; the binary, switch off.</strong> Install 0.9.0 by
+  <a href="#deploy-rollback">Deploy / upgrade</a> and do not touch the config.
+  <strong>Pass when:</strong> the checks F1, F2 and F6 of
+  <a href="#stage-fullscreen">stage 14</a> pass as before; the link on More opens with
+  the browser's bars; <code>./kindled home status</code> prints
+  <code>full links:    none (FULLSCREEN_LINKS)</code>. <strong>Back:</strong> <a href="#rollback">Rollback</a>.</li>
+  <li id="sites-l2"><strong>L2 &mdash; switch it on.</strong> Add
+  <code>FULLSCREEN_LINKS=1</code> to <code>/mnt/us/privatecloud/config</code> and restart
+  the daemon.
+<pre>./kindled doctor --online | grep -i 'fullscreen\|site-online'
+./kindled home status | grep 'full links'
+grep 'links in full screen' kindled.log | tail -n 1</pre>
+  <strong>Pass when:</strong> <code>doctor</code> has a <code>fullscreen-links</code> line
+  with the number and the label, ending in <code>OK</code>, no line that says an entry of
+  <code>FULLSCREEN_LINKS</code> <code>is left out</code>, and a <code>site-online</code>
+  line with <code>may be shown inside Folio's page</code>; <code>home status</code> and the
+  log name the link the same way; none of them prints the site's address. If
+  <code>site-online</code> says that the site forbids it, go back to L0.</li>
+  <li id="sites-l3"><strong>L3 &mdash; the site from More.</strong> Open More, tap the link.
+  <strong>Pass when:</strong> the site fills the screen below kindled's header, without
+  the browser's bars (&ldquo;full&rdquo;); the header has <em>&lsaquo; Folio</em>, the
+  label, the handle and <em>Close</em>; the site reaches the bottom edge and the header
+  stays where it is. Take a screenshot.</li>
+  <li id="sites-l4"><strong>L4 &mdash; using it.</strong> Drag a long page up and down, open
+  a few links, type into a search field, send a form (in kb: a comment), and change a
+  setting the site keeps in a cookie (in kb: the text size, the article view).
+  <strong>Pass when:</strong> only the site moves, not the header; links open under the
+  header; the field stays visible above the keyboard; the form arrives; the setting is
+  still there on the site's next page.</li>
+  <li id="sites-l5"><strong>L5 &mdash; the handle.</strong> In the middle of a long page tap
+  the handle, use the Kindle's pull-down, tap the handle again.
+  <strong>Pass when:</strong> the first tap brings the address bar and the status bar
+  (&ldquo;with bars&rdquo;), the second takes them away; the site is at the same place
+  each time and does not load again.</li>
+  <li id="sites-l6"><strong>L6 &mdash; the label, Folio, Close.</strong> From a page deep in
+  the site tap the label; then <em>&lsaquo; Folio</em>; open the site again and tap
+  <em>Close</em>. <strong>Pass when:</strong> the label leads to the site's first page;
+  Folio Home comes, full; <em>Close</em> shows the Kindle's home screen and
+  <code>xwininfo</code> gives the browser's window the stock size.</li>
+  <li id="sites-l7"><strong>L7 &mdash; a site that does not come.</strong> Turn Wi-Fi off and
+  tap the label; turn it on and tap the label again. Then follow a link inside the site
+  that leads to another site. <strong>Pass when:</strong> each time the header is there
+  and works, with the browser's error or the line &ldquo;Nothing here? Check the Wi-Fi,
+  then tap the name above.&rdquo; below it; the label brings the site back.</li>
+  <li id="sites-l8"><strong>L8 &mdash; the second icon.</strong>
+<pre>./kindled home install-launcher 1
+grep -c 'https://' /mnt/us/documents/Folio-link-1.sh       # 0: no address in it
+./kindled home status | grep 'link icons'                  # 1 installed</pre>
+  Tap the new icon in the Kindle's library: once with the browser running, once after
+  closing it with its ✕ (the handle brings it), and once after
+  <code>./kindled stop</code>. <strong>Pass when:</strong> the library lists the icon
+  under the link's label, with a picture that is not Folio's; each tap ends on the site
+  in full screen, not on Folio Home, Google or Amazon's bookmarks, which may show for a
+  few seconds first; the Folio icon still opens Folio Home. <strong>Back:</strong>
+  <code>./kindled home remove-launcher 1</code>.</li>
+  <li id="sites-l9"><strong>L9 &mdash; the bars come back here too.</strong> With the site on
+  the screen, one after the other: open the Kindle's settings through the pull-down and
+  come back; let the Kindle sleep and wake it; <code>touch
+  /mnt/us/privatecloud/PAUSE</code>, tap the label, <code>rm</code> the file again;
+  <code>./kindled stop</code>. <strong>Pass when:</strong> after the settings the site has
+  the browser's bars and the handle takes them away; after sleep it is as it was; paused,
+  the label opens the site as an ordinary link, with bars; after the stop the bars are
+  back at once and the browser can be left with its ✕.</li>
+  <li id="sites-l10"><strong>L10 &mdash; switch it off.</strong> Remove the icon, empty
+  <code>FULLSCREEN_LINKS</code>, restart the daemon. <strong>Pass when:</strong> the link
+  on More opens with the browser's bars, and <code>./kindled home open 1</code> answers
+  <code>link 1 is not one for full screen</code> and names the line of the config that
+  needs the number. Set it again if it is to stay. Then update the
+  README &ldquo;Verified&rdquo; section and this stage with what was observed, and nothing
+  more.</li>
+</ol>
+<h4 id="sites-switches">Rolling back to 0.8.0</h4>
+<p>The usual <a href="#rollback">Rollback</a>. 0.8.0 ignores
+<code>FULLSCREEN_LINKS</code> and opens the link with the browser's bars. An icon of a
+site that is left behind does nothing there: 0.8.0 answers its command with the usage
+line, in <code>kindled.log</code>. Remove it before the rollback with
+<code>./kindled home remove-launcher 1</code>, or delete
+<code>/mnt/us/documents/Folio-link-1.sh</code>. The site's own setting can stay: it only
+names who may frame it.</p>
 
 <h2 id="deploy-rollback">Deploy / upgrade with rollback</h2>
 <p>Never overwrite the running binary in one step. The new binary is tested
@@ -1906,6 +2028,22 @@ symptoms may have other causes.</p>
     the daemon is restarted. A title kindled does not recognise is left alone
     (<code>getActiveAppTitle</code>, see <a href="#stage-fullscreen">stage
     14</a>).</li>
+  <li id="ts-site-empty"><strong>A site in full screen stays empty or shows the browser's
+    error</strong> — the <code>site-online</code> line of <code>./kindled doctor
+    --online</code> says whether the site answers and whether it forbids the frame
+    (<a href="#sites-l0">step L0</a>; the port in its setting must be your
+    <code>HOME_PORT</code>). Otherwise the site is down, the Wi-Fi is off, or a link led
+    to another site: tap the label in the header. A setting of the site that is forgotten
+    on every page is a cookie without <code>SameSite=None; Secure</code>. A site that
+    needs scripts cannot be shown this way: take its number out of
+    <code>FULLSCREEN_LINKS</code>.</li>
+  <li id="ts-site-bars"><strong>A site of <code>FULLSCREEN_LINKS</code> opens with the
+    browser's bars and without Folio's header</strong> — it opened as an ordinary link:
+    <code>./kindled doctor</code> says whether its number was left out
+    (<code>home-config</code>) and what full screen still needs
+    (<code>fullscreen-links</code>); otherwise the reason is the same as for Folio's own
+    pages, above. With the header and the bars, a tap on the handle takes them
+    away.</li>
   <li id="ts-cold-browser"><strong>The Folio icon shows Google or Amazon's
     bookmarks</strong> — a browser that was not running may open one of them over Folio;
     with full screen on the keeper puts that right within a few seconds. With
