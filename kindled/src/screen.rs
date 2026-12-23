@@ -105,7 +105,8 @@ pub enum Outcome {
 pub enum Problem {
     /// The feature is off: a switch, or no guard.
     Off,
-    /// There is no X socket: not a Kindle, or X is not up yet.
+    /// No X server listens there: not a Kindle, or X is not up yet, or no
+    /// longer. A server that was killed leaves its socket file behind.
     NoSocket,
     /// The browser's window has a title this version does not know.
     Unknown,
@@ -117,7 +118,7 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Problem::Off => f.write_str("full screen is off"),
-            Problem::NoSocket => f.write_str("there is no X socket"),
+            Problem::NoSocket => f.write_str("there is no X server"),
             Problem::Unknown => f.write_str("the browser's window has an unknown title"),
             Problem::X(why) => f.write_str(why),
         }
@@ -266,7 +267,9 @@ impl Guard {
 
 /// Starts the guard process from the first of `programs` that can be started.
 /// It gets a process group of its own: upstart and terminals signal the whole
-/// group of the daemon, and would otherwise take both at once.
+/// group of the daemon, and would otherwise take both at once. And it leaves
+/// the daemon's directory, which may be on /mnt/us: a guard that is still at
+/// work must not keep the userstore from being unmounted.
 fn spawn_guard(programs: &[&str], args: &[&str]) -> io::Result<Child> {
     let mut started = Err(io::Error::from(io::ErrorKind::NotFound));
     for program in programs {
@@ -276,6 +279,7 @@ fn spawn_guard(programs: &[&str], args: &[&str]) -> io::Result<Child> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
+            .current_dir("/")
             .spawn();
         if started.is_ok() {
             break;
@@ -381,8 +385,8 @@ fn guard_until_end(
 
 /// Restores the bars, and while the X server fails tries again every `pause`,
 /// for as long as `patience` lasts or until `over` says that somebody else sees
-/// to it. Without a socket or a browser window there is nothing to restore: a
-/// new browser starts with its bars.
+/// to it. Without an X server or a browser window there is nothing to restore:
+/// a new browser starts with its bars.
 fn keep_restoring(
     config: &Config,
     pause: Duration,
@@ -635,7 +639,7 @@ impl Client {
             return Err(Problem::NoSocket);
         }
         let stream = UnixStream::connect(socket).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => Problem::NoSocket,
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Problem::NoSocket,
             _ => Problem::X(format!("cannot connect to the X server ({error})")),
         })?;
         stream
@@ -1571,17 +1575,24 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_socket_is_told_apart_from_a_server_that_fails() {
+    fn a_server_that_is_not_there_is_told_apart_from_one_that_fails() {
         let x = FakeX::with_browser();
         let mut config = config(&x);
         assert!(socket_present(&config));
+        x.break_down();
+        assert!(matches!(set(&config, Bars::None), Err(Problem::X(_))));
+
         config.x_socket = x.socket().with_file_name("X1");
         assert!(!socket_present(&config));
         assert_eq!(set(&config, Bars::None), Err(Problem::NoSocket));
-        // A plain file in its place is no socket either.
-        std::fs::write(&config.x_socket, b"").unwrap();
-        assert!(!socket_present(&config));
-        assert!(matches!(set(&config, Bars::None), Err(Problem::X(_))));
+        leave_a_dead_socket(&config.x_socket);
+        assert!(socket_present(&config));
+        assert_eq!(set(&config, Bars::None), Err(Problem::NoSocket));
+    }
+
+    /// The file of a server that was killed: nobody listens, nobody removed it.
+    fn leave_a_dead_socket(path: &Path) {
+        drop(std::os::unix::net::UnixListener::bind(path).unwrap());
     }
 
     #[test]
@@ -1625,12 +1636,14 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_does_not_wait_for_a_socket_or_a_browser_that_is_gone() {
+    fn the_guard_does_not_wait_for_a_server_or_a_browser_that_is_gone() {
         let over = || -> bool { panic!("there was a second attempt") };
         let x = FakeX::without_browser();
         let mut config = config(&x);
         guard_until_end(&config, io::empty(), SHORT_PAUSE, PATIENCE, over);
         config.x_socket = x.socket().with_file_name("X1");
+        guard_until_end(&config, io::empty(), SHORT_PAUSE, PATIENCE, over);
+        leave_a_dead_socket(&config.x_socket);
         guard_until_end(&config, io::empty(), SHORT_PAUSE, PATIENCE, over);
     }
 
@@ -1662,7 +1675,7 @@ mod tests {
     }
 
     #[test]
-    fn a_guard_that_runs_from_memory_is_not_known_by_the_name_of_the_binary() {
+    fn a_guard_from_memory_has_neither_the_binarys_name_nor_the_daemons_directory() {
         let copy = memory_copy("/bin/sh").unwrap();
         // The path that cannot be started stands for a copy that may not run.
         let programs = ["/nonexistent-program", &path_in_child(&copy)];
@@ -1672,6 +1685,8 @@ mod tests {
         let link = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
         let name = link.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("memfd:screen-guard"), "{name}");
+        let directory = std::fs::read_link(format!("/proc/{}/cwd", child.id())).unwrap();
+        assert_eq!(directory, Path::new("/"));
         assert!(child.try_wait().unwrap().is_none());
 
         drop(child.stdin.take());

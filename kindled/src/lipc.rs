@@ -128,9 +128,32 @@ pub fn open_book(config: &Config, encoded_path: &str) -> bool {
     ])
 }
 
-/// `lipc-set-prop com.lab126.appmgrd start app://com.lab126.browser?url=<url>`:
-/// starts (or brings to the foreground) the Kindle browser on `url`.
+/// What the daemon does before `open_browser` asks appmgrd for Folio.
+type BeforeOpen = Box<dyn Fn() + Send + Sync>;
+static BEFORE_OPEN: std::sync::Mutex<Option<BeforeOpen>> = std::sync::Mutex::new(None);
+
+/// Full screen: home_bars.rs wants to know that a Folio page is due before
+/// the browser moves. Said here, it also holds for the return of
+/// home_watch.rs, which knows nothing about bars.
+pub fn before_the_browser_opens(tell: BeforeOpen) {
+    *BEFORE_OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(tell);
+}
+
+/// Starts (or brings to the foreground) the Kindle browser on `url`, which is
+/// Folio Home's.
 pub fn open_browser(config: &Config, url: &str) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    if let Some(tell) = BEFORE_OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        tell();
+    }
+    start_browser(config, url)
+}
+
+/// `lipc-set-prop com.lab126.appmgrd start app://com.lab126.browser?url=<url>`,
+/// and nothing else.
+pub fn start_browser(config: &Config, url: &str) -> bool {
     if !config.lipc {
         return false;
     }

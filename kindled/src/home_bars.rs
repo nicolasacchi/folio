@@ -18,12 +18,18 @@
 //! without waiting. Sleep and wake send no event and stop the clock used
 //! here: a Kindle that wakes up shows what it showed.
 //!
-//! Two things a starting browser does are put right here:
+//! Three things a starting browser does are put right here:
 //!   * it writes its own window title once more after kindled has written the
 //!     full-screen one: the title is looked at again a few times after every
 //!     page;
-//!   * started from Amazon Home, it opens Amazon's bookmarks view over the
-//!     page it was asked for: appmgrd is asked for Folio once more.
+//!   * started from Amazon Home, it can open Amazon's bookmarks view over the
+//!     page it was asked for;
+//!   * it can miss the address it was started with and show another page.
+//!
+//! For the last two appmgrd is asked for Folio once more, once for each of
+//! them at most: the keeper is told whenever Folio is asked for (`kindled
+//! home open`, the return after a book), so it knows that a page is due. A
+//! browser that the person starts for something else is left alone.
 //!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
@@ -65,6 +71,9 @@ const WINDOW_TRIES: u32 = 6;
 /// to the front, or this long before: when it starts, either can be first.
 const PAGE_AFTER: Duration = Duration::from_secs(3);
 const PAGE_BEFORE: Duration = Duration::from_millis(1500);
+/// The same wait when Folio was asked for. The page comes 0.3 to 1 s after
+/// the browser; a browser that has missed the address never asks for it.
+const EXPECTED_AFTER: Duration = Duration::from_secs(2);
 /// When the title is looked at again after a page has taken the screen.
 const CHECKS: [Duration; 5] = [
     Duration::from_millis(300),
@@ -75,9 +84,18 @@ const CHECKS: [Duration; 5] = [
 ];
 /// How often bars that could not be given back are tried again.
 const OWED_EVERY: Duration = Duration::from_secs(2);
-/// A new browser process that Amazon's own view covers within this long of
-/// coming to the front did so by itself, not at the person's wish.
+/// The browser comes to the front in two lines, a moment apart. A line later
+/// than this is another arrival, also when the browser was in front already.
+const SAME_ARRIVAL: Duration = Duration::from_millis(500);
+/// Bookmarks within this long of a new browser process coming to the front
+/// were opened by the browser, not by the person.
 const COVERED_WITHIN: Duration = Duration::from_secs(4);
+/// A browser that has not come to the front this long after Folio was asked
+/// for is not coming for Folio any more.
+const EXPECTED_FOR: Duration = Duration::from_secs(30);
+/// How long the second request may take to bring a page when the browser does
+/// not even come to the front: the call alone has a bound of 5 s.
+const AGAIN_FOR: Duration = Duration::from_secs(8);
 /// A child that has ended is started again after this long.
 const LISTEN_AGAIN: Duration = Duration::from_secs(5);
 /// The longest one child runs (`lipc-wait-event -s`). It ends with the daemon
@@ -93,10 +111,20 @@ fn after(at: Instant, wait: Duration) -> Instant {
 
 // ---- what appmgrd says -----------------------------------------------------------
 
+/// Amazon's name for the bookmarks view of the browser.
+const BOOKMARKS: &str = "KPP_SLATE_BROWSER";
+/// The app that runs a script of the Library, Folio's icon among them. It
+/// passes by on the way to the browser and ends itself.
+const LAUNCHER: &str = "tech.hackerdude.shell_integration.launcher";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Happened {
     /// An app has come to the front.
     Front(App),
+    /// Amazon's app has, with the bookmarks of the browser.
+    Bookmarks,
+    /// The launcher of Folio's icon has.
+    Launcher,
     /// A new process of the browser starts.
     BrowserStarts,
     /// The browser's process ends, and its window with it.
@@ -104,13 +132,23 @@ enum Happened {
 }
 
 /// One line of `lipc-wait-event -m` output; `None` for everything that does
-/// not bear on the bars. Besides the lines home_watch.rs knows:
+/// not bear on the bars. Besides the lines home_watch.rs knows, one of them
+/// with its view:
+///   `appStateChange "com.lab126.KPPMainApp" "go" 1 "KPP_SLATE_BROWSER"`
 ///   `appStateChange "com.lab126.browser" "load" ...`
 ///   `appStateChange "com.lab126.browser" "unload" ...`
 ///   `processExited "com.lab126.browser" ...`
 fn parse(line: &str) -> Option<Happened> {
     if let Some(Event::Foreground(app)) = home_watch::parse_line(line) {
-        return Some(Happened::Front(app));
+        let names = |name: &str| {
+            line.split_ascii_whitespace()
+                .any(|word| word.trim_matches('"') == name)
+        };
+        return Some(match app {
+            App::Kpp if names(BOOKMARKS) => Happened::Bookmarks,
+            App::Other if names(LAUNCHER) => Happened::Launcher,
+            app => Happened::Front(app),
+        });
     }
     let mut words = line
         .split_ascii_whitespace()
@@ -159,8 +197,25 @@ struct Start {
     began: Instant,
     /// When it came to the front.
     front: Option<Instant>,
-    /// When Amazon's own view covered it, before any Folio page was asked for.
-    covered: Option<Instant>,
+}
+
+/// Folio was asked for, and no page of it has been asked for since.
+#[derive(Debug, Clone, Copy)]
+struct Expected {
+    since: Instant,
+    /// The browser is there: until when the page is waited for.
+    due: Option<Instant>,
+}
+
+/// How a page is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Wish {
+    /// With the Kindle's status bar over the header.
+    pub bar: bool,
+    /// For the browser with its own bars.
+    pub stock: bool,
+    /// By the page itself, which refreshes: nobody has touched anything.
+    pub refresh: bool,
 }
 
 /// The entry `lipc::save_return` leaves in the Kindle's history.
@@ -182,8 +237,13 @@ struct State {
     stopped: bool,
     /// When a Folio page was last asked for.
     asked: Option<Instant>,
-    /// Since when the browser is in front; `None` while another app is.
+    /// Since when the browser is in front; `None` while another app is, and
+    /// while it is not known.
     front: Option<Instant>,
+    /// Another app is known to be in front.
+    covered: bool,
+    /// The launcher was the last to come to the front.
+    launcher: bool,
     /// The browser came to the front without a Folio page: until when one is
     /// waited for.
     unanswered: Option<Instant>,
@@ -197,6 +257,11 @@ struct State {
     /// What went wrong the last time, already in the log.
     trouble: Option<String>,
     start: Option<Start>,
+    expected: Option<Expected>,
+    /// For this opening Folio was asked for once more, because no page came,
+    /// and because the bookmarks came.
+    missed_again: bool,
+    covered_again: bool,
     /// Folio is to be asked for once more.
     open_again: bool,
     way_back: WayBack,
@@ -217,6 +282,8 @@ impl State {
             stopped: false,
             asked: None,
             front: None,
+            covered: false,
+            launcher: false,
             unanswered: None,
             drawn: None,
             checked: 0,
@@ -224,6 +291,9 @@ impl State {
             failed_at: None,
             trouble: None,
             start: None,
+            expected: None,
+            missed_again: false,
+            covered_again: false,
             open_again: false,
             way_back: WayBack::None,
         }
@@ -327,18 +397,80 @@ impl State {
     fn page_asked(&mut self, now: Instant) {
         self.asked = Some(now);
         self.unanswered = None;
+        self.expected = None;
         if self.front.is_some() {
             self.folio_in_front();
         }
-        // Amazon's view was faster than the page of the start it covered.
+    }
+
+    /// Folio is being asked for, by the icon or by the return after a book.
+    fn folio_expected(&mut self, now: Instant) {
+        self.expected = Some(Expected {
+            since: now,
+            due: None,
+        });
+        self.missed_again = false;
+        self.covered_again = false;
+    }
+
+    /// Is a page of Folio expected? Not for ever: a browser that comes much
+    /// later is there for something else.
+    fn expecting(&mut self, now: Instant) -> bool {
         if self
-            .start
-            .and_then(|start| start.covered)
-            .is_some_and(|at| now.saturating_duration_since(at) < PAGE_AFTER)
+            .expected
+            .is_some_and(|expected| now.saturating_duration_since(expected.since) > EXPECTED_FOR)
         {
-            self.start = None;
-            self.open_again = true;
+            self.expected = None;
         }
+        self.expected.is_some()
+    }
+
+    /// Asks for Folio once more, and expects its page again.
+    fn ask_again(&mut self, now: Instant) {
+        self.expected = Some(Expected {
+            since: now,
+            due: Some(after(now, AGAIN_FOR)),
+        });
+        self.open_again = true;
+    }
+
+    /// No page has come. The browser has missed the address; the second one
+    /// it takes. When that one brings nothing either, it is left alone.
+    fn page_missed(&mut self, world: &dyn World, now: Instant) {
+        if self.missed_again {
+            self.expected = None;
+            self.left(world);
+            return;
+        }
+        self.missed_again = true;
+        // Its bookmarks may still come, after this second request.
+        if let Some(start) = self.start.as_mut() {
+            start.front = None;
+        }
+        self.ask_again(now);
+    }
+
+    /// The bookmarks have come up. They were opened by the browser when a
+    /// page of Folio is still expected, and right after a start that has
+    /// asked for one.
+    fn bookmarks_came(&mut self, now: Instant) {
+        let start = self.start.take();
+        let just_started = start.is_some_and(|start| {
+            start
+                .front
+                .is_some_and(|at| now.saturating_duration_since(at) <= COVERED_WITHIN)
+                && self.asked.is_some_and(|at| at >= start.began)
+        });
+        if !self.covered_again && (self.expecting(now) || just_started) {
+            self.covered_again = true;
+            self.ask_again(now);
+        }
+    }
+
+    /// The person does something else: what was expected is not any more.
+    fn give_up(&mut self) {
+        self.start = None;
+        self.expected = None;
     }
 
     /// The browser is in front and shows Folio. After a book that was the way
@@ -353,76 +485,101 @@ impl State {
     fn happened(&mut self, world: &dyn World, event: Happened) {
         let now = world.now();
         match event {
-            // The second shape of the same event is not a second arrival.
-            Happened::Front(App::Browser) if self.front.is_some() => {}
-            Happened::Front(App::Browser) => {
-                self.front = Some(now);
-                if let Some(start) = self.start.as_mut() {
-                    start.front.get_or_insert(now);
-                }
-                if self
-                    .asked
-                    .is_some_and(|at| now.saturating_duration_since(at) <= PAGE_BEFORE)
-                {
-                    self.folio_in_front();
-                } else {
-                    self.unanswered = Some(after(now, PAGE_AFTER));
-                }
-            }
+            Happened::Front(App::Browser) => self.browser_in_front(now),
             // A book opened from Folio returns to the page behind it.
             Happened::Front(App::Reader) => {
-                self.front = None;
+                self.other_in_front();
                 self.unanswered = None;
+                self.give_up();
                 if self.way_back == WayBack::Saved {
                     self.way_back = WayBack::Read;
                 }
             }
-            Happened::Front(app @ (App::Kpp | App::Other)) => {
-                self.front = None;
-                if app == App::Kpp {
-                    self.covered(now);
-                }
+            // Under any other view this is the person's doing, or the
+            // launcher's. A page that is still expected stays expected: the
+            // time that is left decides.
+            Happened::Front(App::Kpp) => {
+                self.other_in_front();
                 self.left(world);
             }
+            Happened::Front(App::Other) => {
+                self.other_in_front();
+                self.give_up();
+                self.left(world);
+            }
+            Happened::Bookmarks => {
+                self.other_in_front();
+                self.left(world);
+                self.bookmarks_came(now);
+            }
+            // It passes by without a view of its own, so it changes nothing
+            // that is shown; what comes after it does.
+            Happened::Launcher => self.launcher = true,
             // Two lines for one start: the first one counts.
             Happened::BrowserStarts => {
+                if self.expected.is_none() {
+                    // Started by hand: an opening of its own.
+                    self.missed_again = false;
+                    self.covered_again = false;
+                }
                 if self.start.is_none_or(|start| start.front.is_some()) {
                     self.start = Some(Start {
                         began: now,
                         front: None,
-                        covered: None,
                     });
                 }
                 self.front = None;
                 self.unanswered = None;
             }
-            // The window has gone, whatever bars it had.
+            // The window has gone, whatever bars it had. A page that is
+            // expected comes from the next process, if at all.
             Happened::BrowserEnds => {
                 self.settle();
                 self.front = None;
                 self.start = None;
+                if let Some(expected) = self.expected.as_mut() {
+                    expected.due = None;
+                }
             }
         }
     }
 
-    /// Amazon's own app has come to the front. Right after the start of a
-    /// browser that was started for Folio, the browser has done that itself.
-    fn covered(&mut self, now: Instant) {
-        let Some(mut start) = self.start else {
-            return;
-        };
-        let Some(front) = start.front else {
-            return;
-        };
-        self.start = None;
-        if now.saturating_duration_since(front) > COVERED_WITHIN {
+    fn other_in_front(&mut self) {
+        self.front = None;
+        self.covered = true;
+        self.launcher = false;
+    }
+
+    /// The browser has come to the front, or something has sent it an address
+    /// while it was there.
+    fn browser_in_front(&mut self, now: Instant) {
+        let same = self
+            .front
+            .is_some_and(|at| now.saturating_duration_since(at) < SAME_ARRIVAL);
+        // The launcher ends itself after the browser it has brought is there,
+        // and the browser is then in front as it was.
+        let passed_by = std::mem::take(&mut self.launcher) && self.front.is_some();
+        if same || passed_by {
             return;
         }
-        if self.asked.is_some_and(|at| at >= start.began) {
-            self.open_again = true;
+        self.front = Some(now);
+        self.covered = false;
+        if let Some(start) = self.start.as_mut() {
+            start.front.get_or_insert(now);
+        }
+        // While one is expected, the last page is older than the request.
+        if self.expecting(now) {
+            if let Some(expected) = self.expected.as_mut() {
+                expected.due = Some(after(now, EXPECTED_AFTER));
+            }
+            self.unanswered = None;
+        } else if self
+            .asked
+            .is_some_and(|at| now.saturating_duration_since(at) <= PAGE_BEFORE)
+        {
+            self.folio_in_front();
         } else {
-            start.covered.get_or_insert(now);
-            self.start = Some(start);
+            self.unanswered = Some(after(now, PAGE_AFTER));
         }
     }
 
@@ -434,7 +591,8 @@ impl State {
 
     /// When `tick` has something to do next.
     fn next(&self) -> Option<Instant> {
-        [self.unanswered, self.owed, self.next_check()]
+        let expected = self.expected.and_then(|expected| expected.due);
+        [self.unanswered, expected, self.owed, self.next_check()]
             .into_iter()
             .flatten()
             .min()
@@ -446,6 +604,9 @@ impl State {
         let due = |at: Option<Instant>| at.is_some_and(|at| now >= at);
         if due(self.unanswered) {
             self.left(world);
+        }
+        if due(self.expected.and_then(|expected| expected.due)) {
+            self.page_missed(world, now);
         }
         if due(self.owed) {
             self.give_back(world);
@@ -492,6 +653,18 @@ impl BarKeeper {
         keeper
     }
 
+    /// Is a page of Folio expected?
+    #[cfg(test)]
+    pub fn expects(&self) -> bool {
+        self.state().expected.is_some()
+    }
+
+    /// Another app has come to the front.
+    #[cfg(test)]
+    pub fn cover(&self) {
+        self.state().other_in_front();
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -504,31 +677,39 @@ impl BarKeeper {
     }
 
     /// A Folio page is about to be drawn: the window it gets. The bars are
-    /// changed first, and the answer is what the window really is. `bar`: with
-    /// the Kindle's status bar over the header. `stock`: this page is for the
-    /// browser with its bars.
-    pub fn page(&self, config: &Config, bar: bool, stock: bool) -> Frame {
+    /// changed first, and the answer is what the window really is.
+    pub fn page(&self, config: &Config, wish: Wish) -> Frame {
         if !screen::enabled(config) {
             return Frame::Stock;
         }
-        let frame = self.page_on(config, bar, stock);
+        let frame = self.page_on(config, wish);
         self.wake();
         frame
     }
 
-    fn page_on(&self, world: &dyn World, bar: bool, stock: bool) -> Frame {
+    fn page_on(&self, world: &dyn World, wish: Wish) -> Frame {
         let mut state = self.state();
         let now = world.now();
-        state.page_asked(now);
+        // A page that refreshes itself says nothing about who is in front.
+        if !wish.refresh {
+            state.page_asked(now);
+        }
         if state.resting(now) {
             // Bars that are owed come back through `tick`.
             return Frame::Stock;
         }
-        if stock || !state.listening || state.stopped {
+        if wish.stock || !state.listening || state.stopped {
             state.give_back(world);
             return Frame::Stock;
         }
-        let (bars, frame) = if bar {
+        // Behind another app it leaves the bars as they are, and in front it
+        // does not end a wait for a page: the old page can refresh once more
+        // while the browser is already on its way to a site.
+        if wish.refresh && state.covered {
+            return Frame::Stock;
+        }
+        let waiting = state.unanswered.filter(|_| wish.refresh);
+        let (bars, frame) = if wish.bar {
             (Bars::Status, Frame::Bar)
         } else {
             (Bars::None, Frame::Full)
@@ -538,7 +719,10 @@ impl BarKeeper {
                 world.pause(WINDOW_STEP);
             }
             match state.take(world, bars) {
-                Taken::Yes => return frame,
+                Taken::Yes => {
+                    state.unanswered = waiting;
+                    return frame;
+                }
                 Taken::NoWindow => {}
                 Taken::No => return Frame::Stock,
             }
@@ -548,10 +732,17 @@ impl BarKeeper {
         Frame::Stock
     }
 
+    /// Folio is about to be asked for: by `kindled home open`, which says so
+    /// through `POST /opening`, or by the daemon's own return after a book.
+    pub fn expect(&self) {
+        let now = Instant::now();
+        self.state().folio_expected(now);
+    }
+
     /// The person leaves Folio by a button or a link of ours. A view of
     /// Amazon's that comes to the front now is what was asked for.
     pub fn leaving(&self) {
-        self.state().start = None;
+        self.state().give_up();
     }
 
     /// A book is about to be opened; `saved`: the way back to Folio was left
@@ -559,7 +750,7 @@ impl BarKeeper {
     /// its events cannot come first.
     pub fn opening(&self, saved: bool) {
         let mut state = self.state();
-        state.start = None;
+        state.give_up();
         if saved {
             state.way_back = WayBack::Saved;
         }
@@ -596,6 +787,7 @@ impl BarKeeper {
         let mut state = self.state();
         state.listening = true;
         state.front = None;
+        state.covered = false;
     }
 
     /// The events have ended: nobody would notice that Folio is left.
@@ -603,7 +795,8 @@ impl BarKeeper {
         let mut state = self.state();
         state.listening = false;
         state.front = None;
-        state.start = None;
+        state.covered = false;
+        state.give_up();
         if !state.stopped {
             state.left(world);
         }
@@ -619,6 +812,13 @@ impl BarKeeper {
         }
         // What an earlier daemon may have left; when it fails now, it is owed.
         self.state().give_back(config);
+        // The return after a book asks for Folio through lipc.rs.
+        let keeper = Arc::downgrade(self);
+        lipc::before_the_browser_opens(Box::new(move || {
+            if let Some(keeper) = keeper.upgrade() {
+                keeper.expect();
+            }
+        }));
         let pipe = UnixStream::pair().and_then(|(ours, theirs)| {
             ours.set_nonblocking(true)?;
             theirs.set_nonblocking(true)?;
@@ -735,14 +935,15 @@ fn run(
 }
 
 /// Asks appmgrd for Folio once more, unless nothing may be opened right now.
+/// The keeper knows about this request: it has decided on it.
 fn open_again(config: &Config, address: &str) {
     if home::lipc_gate(config).is_err() {
         return;
     }
-    if lipc::open_browser(config, address) {
-        logln!("home: the starting browser covered Folio with Amazon's bookmarks; asked for Folio again");
+    if lipc::start_browser(config, address) {
+        logln!("home: the browser did not end on Folio; asked for it once more");
     } else {
-        logln!("home: the starting browser covered Folio, and the Kindle did not accept the request to go back");
+        logln!("home: the browser did not end on Folio, and the Kindle did not accept a second request");
     }
 }
 
@@ -797,6 +998,13 @@ mod tests {
             (r#"appActivating 1 "com.lab126.browser" """#, Some(Happened::Front(App::Browser))),
             (FRONT_READER, Some(Happened::Front(App::Reader))),
             (FRONT_LIBRARY, Some(Happened::Front(App::Kpp))),
+            (BOOKMARKS_COME, Some(Happened::Bookmarks)),
+            (r#"appStateChange "com.lab126.KPPMainApp" "pause" 1 "KPP_SLATE_BROWSER""#, None),
+            (FRONT_LAUNCHER, Some(Happened::Launcher)),
+            (
+                r#"processExited "tech.hackerdude.shell_integration.launcher" 18652 0"#,
+                None,
+            ),
             (FRONT_SETTINGS, Some(Happened::Front(App::Other))),
             (LOAD, Some(Happened::BrowserStarts)),
             (UNLOAD, Some(Happened::BrowserEnds)),
@@ -826,6 +1034,10 @@ mod tests {
     const FRONT_READER: &str = r#"appStateChange "com.lab126.booklet.reader" "go" 1 """#;
     const FRONT_LIBRARY: &str = r#"appStateChange "com.lab126.KPPMainApp" "go" 1 "KPP_LIBRARY""#;
     const FRONT_SETTINGS: &str = r#"appStateChange "com.lab126.booklet.settings" "go" 1 """#;
+    const BOOKMARKS_COME: &str =
+        r#"appStateChange "com.lab126.KPPMainApp" "go" 1 "KPP_SLATE_BROWSER""#;
+    const FRONT_LAUNCHER: &str =
+        r#"appStateChange "tech.hackerdude.shell_integration.launcher" "go" 1 """#;
     const LOAD: &str = r#"appStateChange "com.lab126.browser" "load" 1 """#;
     const UNLOAD: &str = r#"appStateChange "com.lab126.browser" "unload" 0 """#;
     const EXITED: &str = r#"processExited "com.lab126.browser" 4711 0"#;
@@ -841,6 +1053,10 @@ mod tests {
         PageWithBar(Frame),
         /// A page for the browser with its bars (the device is paused).
         StockPage,
+        /// A page refreshes itself.
+        Refresh(Frame),
+        /// Folio is asked for: the icon, or the return after a book.
+        Expect,
         /// Chromium writes its own title.
         ChromiumTitles,
         /// The browser's window is there, as a new process makes it.
@@ -931,13 +1147,23 @@ mod tests {
                 Says(line) => return Poll::Data(format!("{line}\n").into_bytes()),
                 Ends => return Poll::Closed,
                 Page(frame) => {
-                    assert_eq!(self.keeper.page_on(self, false, false), frame, "at {at} ms");
+                    assert_eq!(self.keeper.page_on(self, PLAIN), frame, "at {at} ms");
                 }
                 PageWithBar(frame) => {
-                    assert_eq!(self.keeper.page_on(self, true, false), frame, "at {at} ms");
+                    let wish = Wish { bar: true, ..PLAIN };
+                    assert_eq!(self.keeper.page_on(self, wish), frame, "at {at} ms");
                 }
                 StockPage => {
-                    assert_eq!(self.keeper.page_on(self, false, true), Frame::Stock, "at {at} ms");
+                    let wish = Wish { stock: true, ..PLAIN };
+                    assert_eq!(self.keeper.page_on(self, wish), Frame::Stock, "at {at} ms");
+                }
+                Refresh(frame) => {
+                    let wish = Wish { refresh: true, ..PLAIN };
+                    assert_eq!(self.keeper.page_on(self, wish), frame, "at {at} ms");
+                }
+                Expect => {
+                    let now = self.now();
+                    self.keeper.state().folio_expected(now);
                 }
                 ChromiumTitles | WindowAppears => self.window.set(Some(Bars::Stock)),
                 WindowGoes => self.window.set(None),
@@ -976,6 +1202,12 @@ mod tests {
         play
     }
 
+    /// A page the person asks for.
+    const PLAIN: Wish = Wish {
+        bar: false,
+        stock: false,
+        refresh: false,
+    };
     const FULL: Now = Page(Frame::Full);
     const AWAY: Now = Shows(Bars::None);
     const BACK: Now = Shows(Bars::Stock);
@@ -1078,6 +1310,51 @@ mod tests {
     }
 
     #[test]
+    fn a_site_opened_while_folio_is_in_front_has_the_browsers_bars_after_three_seconds() {
+        // The browser is told to show another address (a Wi-Fi login page):
+        // it comes to the front although it is there already.
+        play(&[
+            (0, Says(FRONT_BROWSER)),
+            (100, FULL),
+            (20_000, Says(FRONT_BROWSER)),
+            (22_900, AWAY),
+            (23_010, BACK),
+        ]);
+        // The icon does the same, and brings a page.
+        play(&[
+            (0, Says(FRONT_BROWSER)),
+            (100, FULL),
+            (20_000, Says(FRONT_BROWSER)),
+            (20_600, FULL),
+            (40_000, AWAY),
+        ]);
+    }
+
+    #[test]
+    fn a_page_that_refreshes_itself_is_nobodys_arrival() {
+        // Behind another app it takes nothing away and is not drawn full, and
+        // a look-up that follows it is a look-up all the same.
+        play(&[
+            (0, FULL),
+            (10_000, Says(FRONT_SETTINGS)),
+            (10_001, BACK),
+            (20_000, Refresh(Frame::Stock)),
+            (20_001, BACK),
+        ]);
+        play(&[
+            (0, FULL),
+            (10_000, Says(FRONT_READER)),
+            (60_000, Refresh(Frame::Stock)),
+            (60_001, AWAY),
+            (61_000, Says(FRONT_BROWSER)),
+            (62_000, Refresh(Frame::Full)),
+            (64_010, BACK),
+        ]);
+        // In front of everybody it is the page it was.
+        play(&[(0, FULL), (20_000, Refresh(Frame::Full)), (30_000, AWAY)]);
+    }
+
+    #[test]
     fn a_cold_start_ends_in_full_screen_although_chromium_titles_its_window_again() {
         // After a reboot, or after the browser's own Close.
         for (page, title) in [(1_000, 1_150), (1_000, 1_700), (1_000, 3_500), (300, 900)] {
@@ -1120,7 +1397,7 @@ mod tests {
                 self.0.give_back()
             }
         }
-        assert_eq!(play.keeper.page_on(&Late(&play), false, false), Frame::Full);
+        assert_eq!(play.keeper.page_on(&Late(&play), PLAIN), Frame::Full);
         assert_eq!(play.window.get(), Some(Bars::None));
     }
 
@@ -1135,81 +1412,219 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_start_from_amazon_home_asks_for_folio_once_more_and_ends_there() {
-        play_from(
-            None,
-            &[
-                (0, Says(LOAD)),
-                (100, Says(LOAD)),
-                (200, WindowAppears),
-                (900, Says(FRONT_BROWSER)),
-                (1_000, FULL),
-                // The browser opens Amazon's bookmarks over the page.
-                (1_900, AskedAgain(0)),
-                (1_901, Says(FRONT_LIBRARY)),
-                (1_902, BACK),
-                (1_903, AskedAgain(1)),
-                (1_904, Says(r#"appActivating 1 "com.lab126.KPPMainApp" """#)),
-                (2_500, Says(FRONT_BROWSER)),
-                (2_600, FULL),
-                (12_000, AWAY),
-                // Once: what covers it now is the person's own doing.
-                (12_001, Says(FRONT_LIBRARY)),
-                (20_000, AskedAgain(1)),
-                (20_001, BACK),
-            ],
-        );
-        // The bookmarks can be faster than the page.
-        play_from(
-            Some(Bars::Stock),
-            &[
-                (0, Says(LOAD)),
-                (900, Says(FRONT_BROWSER)),
-                (1_000, Says(FRONT_LIBRARY)),
-                (1_100, AskedAgain(0)),
-                (1_300, FULL),
-                (1_400, AskedAgain(1)),
-            ],
-        );
+    fn bookmarks_that_cover_folio_at_a_cold_start_are_answered_once_and_folio_ends_in_front() {
+        // The events and times of a real start, with a page and without one
+        // before the bookmarks.
+        for page_first in [true, false] {
+            let page = if page_first { FULL } else { AskedAgain(0) };
+            play_from(
+                None,
+                &[
+                    (0, Expect),
+                    (170, Says(LOAD)),
+                    (510, Says(LOAD)),
+                    (600, WindowAppears),
+                    (750, Says(FRONT_BROWSER)),
+                    (760, Says(r#"appActivating 1 "com.lab126.browser" """#)),
+                    (840, Says(r#"appStateChange "com.lab126.KPPMainApp" "pause" 0 "KPP_HOME""#)),
+                    (1_200, page),
+                    (1_700, AskedAgain(0)),
+                    (1_710, Says(BOOKMARKS_COME)),
+                    (1_711, BACK),
+                    (1_712, AskedAgain(1)),
+                    (1_720, Says(r#"appActivating 1 "com.lab126.KPPMainApp" """#)),
+                    (2_950, Says(FRONT_BROWSER)),
+                    (3_300, FULL),
+                    // The browser came to the front a second time.
+                    (3_610, Says(FRONT_BROWSER)),
+                    (20_000, AWAY),
+                    (20_001, AskedAgain(1)),
+                ],
+            );
+        }
     }
 
     #[test]
-    fn folio_is_asked_for_again_only_after_a_start_that_was_for_folio() {
-        // A browser started for something else: no Folio page was asked for.
-        play(&[
-            (0, FULL),
-            (10_000, Says(LOAD)),
-            (11_000, Says(FRONT_BROWSER)),
-            (12_000, Says(FRONT_LIBRARY)),
-            (30_000, AskedAgain(0)),
-        ]);
-        // The same process coming to the front again.
+    fn a_browser_that_missed_the_address_is_asked_for_folio_once_more() {
+        // The events and times of a real start through the Library's icon,
+        // which ended on the browser's own first page.
+        let start = [
+            (2_780, Says(r#"appStateChange "tech.hackerdude.shell_integration.launcher" "load" 0 """#)),
+            (2_954, Says(FRONT_LAUNCHER)),
+            (2_969, Says(r#"appStateChange "com.lab126.KPPMainApp" "pause" 0 "KPP_LIBRARY""#)),
+            (3_100, Expect),
+            (3_255, Says(LOAD)),
+            (3_559, Says(LOAD)),
+            (3_600, WindowAppears),
+            (3_750, Says(FRONT_BROWSER)),
+            (
+                3_799,
+                Says(r#"appStateChange "tech.hackerdude.shell_integration.launcher" "pause" 0 """#),
+            ),
+            (
+                4_813,
+                Says(r#"processExited "tech.hackerdude.shell_integration.launcher" 18652 0"#),
+            ),
+            (5_740, AskedAgain(0)),
+            (5_760, AskedAgain(1)),
+            (6_000, Says(FRONT_BROWSER)),
+        ];
+        let with = |rest: &[(u64, Now)]| {
+            let story: Vec<(u64, Now)> = start.iter().chain(rest).copied().collect();
+            play_from(None, &story);
+        };
+        with(&[(6_500, FULL), (30_000, AWAY), (30_001, AskedAgain(1))]);
+        // The second request brings no page either: the browser is left as
+        // it is.
+        with(&[(8_100, BACK), (60_000, AskedAgain(1)), (60_001, BACK)]);
+    }
+
+    #[test]
+    fn bars_that_are_away_wait_for_the_second_request_and_then_come_back() {
         play(&[
             (0, Says(FRONT_BROWSER)),
             (100, FULL),
-            (1_000, Says(FRONT_LIBRARY)),
-            (30_000, AskedAgain(0)),
+            (10_000, Expect),
+            (10_100, Says(FRONT_BROWSER)),
+            (12_050, AskedAgain(0)),
+            (12_110, AskedAgain(1)),
+            (12_200, AWAY),
+            // The browser does not even come to the front for it.
+            (20_000, AWAY),
+            (20_110, BACK),
+            (60_000, AskedAgain(1)),
         ]);
-        // More than four seconds later it is the person who leaves.
+    }
+
+    #[test]
+    fn a_missed_address_and_the_bookmarks_in_one_start_are_answered_once_each() {
+        play_from(
+            None,
+            &[
+                (0, Expect),
+                (170, Says(LOAD)),
+                (600, WindowAppears),
+                (750, Says(FRONT_BROWSER)),
+                (2_760, AskedAgain(1)),
+                (3_000, Says(FRONT_BROWSER)),
+                (3_400, FULL),
+                (3_900, Says(BOOKMARKS_COME)),
+                (3_901, AskedAgain(2)),
+                (4_400, Says(FRONT_BROWSER)),
+                // Whatever happens now, nobody asks a third time.
+                (5_000, Says(BOOKMARKS_COME)),
+                (6_000, Says(FRONT_BROWSER)),
+                (60_000, AskedAgain(2)),
+                (60_001, BACK),
+            ],
+        );
+        // Nor when the browser ends and starts again and again.
+        let mut story = vec![(0, Expect)];
+        for round in 0..4 {
+            let at = 1_000 + round * 4_000;
+            story.extend([
+                (at, Says(LOAD)),
+                (at + 500, Says(FRONT_BROWSER)),
+                (at + 3_000, Says(EXITED)),
+            ]);
+        }
+        story.push((30_000, AskedAgain(1)));
+        play(&story);
+    }
+
+    #[test]
+    fn amazons_own_pages_in_front_change_nothing_about_a_page_that_is_still_due() {
+        // The launcher or the person; the time that is left decides.
         play(&[
-            (0, Says(LOAD)),
+            (0, Expect),
+            (170, Says(LOAD)),
+            (750, Says(FRONT_BROWSER)),
+            (1_000, Says(FRONT_LIBRARY)),
+            (2_700, AskedAgain(0)),
+            (2_760, AskedAgain(1)),
+        ]);
+    }
+
+    #[test]
+    fn the_launcher_of_the_icon_may_pass_by_before_and_after_the_browser() {
+        play(&[
+            (0, Says(FRONT_LIBRARY)),
+            (100, Says(FRONT_LAUNCHER)),
+            (200, Expect),
+            (900, Says(FRONT_BROWSER)),
+            (1_400, FULL),
+            (3_000, Says(FRONT_LAUNCHER)),
+            (3_100, Says(FRONT_BROWSER)),
+            (20_000, AWAY),
+            (20_001, AskedAgain(0)),
+        ]);
+    }
+
+    #[test]
+    fn folio_is_not_asked_for_again_when_the_person_did_something_else() {
+        // The browser started by hand: nothing is expected.
+        for view in [FRONT_LIBRARY, BOOKMARKS_COME] {
+            play(&[
+                (0, FULL),
+                (10_000, Says(LOAD)),
+                (11_000, Says(FRONT_BROWSER)),
+                (12_000, Says(view)),
+                (30_000, AskedAgain(0)),
+            ]);
+        }
+        // Leaving for Amazon Home right after a start that brought the page.
+        play(&[
+            (0, Expect),
+            (100, Says(LOAD)),
             (1_000, Says(FRONT_BROWSER)),
-            (1_100, FULL),
-            (5_200, Says(FRONT_LIBRARY)),
+            (1_500, FULL),
+            (2_500, Says(FRONT_LIBRARY)),
             (30_000, AskedAgain(0)),
         ]);
-        // And sooner too, after Close, a link or a book: the Library passes
-        // by before the reader comes.
+        // The bookmarks, opened by hand: later, or by a browser that runs.
+        for (story_start, bookmarks) in [(LOAD, 5_200), (FRONT_LIBRARY, 2_000)] {
+            play(&[
+                (0, Says(story_start)),
+                (1_000, Says(FRONT_BROWSER)),
+                (1_100, FULL),
+                (bookmarks, Says(BOOKMARKS_COME)),
+                (30_000, AskedAgain(0)),
+            ]);
+        }
+        // Close, a link or a book, all sooner.
         for tap in [Leaving, Opening] {
             play(&[
                 (0, Says(LOAD)),
                 (1_000, Says(FRONT_BROWSER)),
                 (1_100, FULL),
                 (3_000, tap),
-                (3_500, Says(FRONT_LIBRARY)),
+                (3_500, Says(BOOKMARKS_COME)),
                 (30_000, AskedAgain(0)),
             ]);
         }
+        // Another app or a book while the page is still due, and a browser
+        // that comes much later.
+        for (at, line) in [(1_000, FRONT_READER), (1_000, FRONT_SETTINGS)] {
+            play(&[
+                (0, Expect),
+                (500, Says(FRONT_BROWSER)),
+                (at, Says(line)),
+                (30_000, AskedAgain(0)),
+            ]);
+        }
+        play(&[(0, Expect), (40_000, Says(FRONT_BROWSER)), (60_000, AskedAgain(0))]);
+    }
+
+    #[test]
+    fn bookmarks_over_a_page_of_ours_are_answered_although_nobody_said_it_was_due() {
+        // `kindled home open` could not tell the daemon.
+        play(&[
+            (0, Says(LOAD)),
+            (750, Says(FRONT_BROWSER)),
+            (1_100, FULL),
+            (1_710, Says(BOOKMARKS_COME)),
+            (1_712, AskedAgain(1)),
+        ]);
     }
 
     #[test]
@@ -1298,16 +1713,16 @@ mod tests {
         let play = play(&[(0, FULL), (20_000, AWAY), (20_001, Ends)]);
         play.keeper.deaf(&play);
         assert_eq!(play.window.get(), Some(Bars::Stock));
-        assert_eq!(play.keeper.page_on(&play, false, false), Frame::Stock);
+        assert_eq!(play.keeper.page_on(&play, PLAIN), Frame::Stock);
         play.keeper.hears();
-        assert_eq!(play.keeper.page_on(&play, false, false), Frame::Full);
+        assert_eq!(play.keeper.page_on(&play, PLAIN), Frame::Full);
     }
 
     #[test]
     fn after_the_stop_no_page_takes_the_bars_away_again() {
         let play = play(&[(0, FULL)]);
         play.keeper.state().stopped = true;
-        assert_eq!(play.keeper.page_on(&play, false, false), Frame::Stock);
+        assert_eq!(play.keeper.page_on(&play, PLAIN), Frame::Stock);
         assert_eq!(play.window.get(), Some(Bars::Stock));
     }
 
@@ -1436,7 +1851,7 @@ mod tests {
         theirs.set_nonblocking(true).unwrap();
         keeper.wake.set(ours).unwrap();
         // Nobody listens yet: the page is the browser's own size.
-        assert_eq!(keeper.page(&config, false, false), Frame::Stock);
+        assert_eq!(keeper.page(&config, PLAIN), Frame::Stock);
 
         let over = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -1453,14 +1868,14 @@ mod tests {
             });
             let _stop = StopAtEnd(&keeper);
             wait_until("the first child", || keeper.state().listening);
-            assert_eq!(keeper.page(&config, false, false), Frame::Full);
+            assert_eq!(keeper.page(&config, PLAIN), Frame::Full);
             // The look after the page needs no event: the page woke the thread.
             x.set_title("L:A_N:application_PC:TS_ID:com.lab126.browser_WT:true");
             wait_until("the title is looked at again", || x.shown() == Some(Bars::None));
             child.says(FRONT_SETTINGS);
             wait_until("the bars after an event", || x.shown() == Some(Bars::Stock));
 
-            assert_eq!(keeper.page(&config, false, false), Frame::Full);
+            assert_eq!(keeper.page(&config, PLAIN), Frame::Full);
             child.ends();
             wait_until("the bars after the end of the child", || {
                 x.shown() == Some(Bars::Stock)
@@ -1468,7 +1883,7 @@ mod tests {
             wait_until("the second child", || {
                 child.started().len() == 2 && keeper.state().listening
             });
-            assert_eq!(keeper.page(&config, false, false), Frame::Full);
+            assert_eq!(keeper.page(&config, PLAIN), Frame::Full);
 
             // The daemon stops: the bars are back, the thread and its child end.
             assert!(!keeper.stop(&config));

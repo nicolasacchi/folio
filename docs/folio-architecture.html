@@ -171,8 +171,8 @@ nobody's.</p>
 With <code>FULLSCREEN=1</code> its pages have the whole screen (636&times;848 CSS&nbsp;px instead of
 636&times;740): kindled rewrites the title of the browser's window through the Kindle's local X server,
 and the window manager takes the bars away. A thread of the daemon follows the Kindle's application events and
-gives them back when Folio is left or the browser shows another site; behind an open book they stay away. A small
-helper process, <code>kindled screen-guard</code>, gives them back when the daemon dies. The server's only part in
+gives them back when Folio is left or the browser shows another site. A small
+helper process, <code>screen-guard</code>, gives them back when the daemon dies. The server's only part in
 full screen is <code>rows</code>, below.
 The server's part is this small device-token API: it says what is on each screen and it
 performs <em>send</em>, <em>remove</em> and <em>make it mine</em> for the calling device. One read endpoint serves every

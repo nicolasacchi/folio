@@ -67,7 +67,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -82,7 +82,7 @@ use crate::catalog::{self, Catalog, Fetched, Mutated, Outcome};
 use crate::catalog_api::{self as capi, MutKind, Problem};
 use crate::catalog_page::{self as cpage, CatNotice, Facts, Params};
 use crate::config::{Config, LAUNCHER_PATH, USERSTORE_ROOT};
-use crate::home_bars::BarKeeper;
+use crate::home_bars::{BarKeeper, Wish};
 use crate::home_http::{self, Form, Method, Reject, Request, Response};
 use crate::home_page::{
     self, BookView, Frame, Gate, Notice, PageModel, PassOutcome, Pending, People, Place, Shelf,
@@ -245,10 +245,14 @@ pub fn prepare_screen(config: &Config) {
 
 /// The window a page gets. `bar`: with the Kindle's status bar over the
 /// header. `plain`: this page is about the browser's own bars. A device that
-/// stands still has them too.
-fn frame_for(ctx: &Ctx, gate: Option<Gate>, bar: bool, plain: bool) -> Frame {
-    let stock = gate.is_some() || plain || signals::stopping();
-    ctx.bars.page(&ctx.config, bar, stock)
+/// stands still has them too. `refresh`: the page asks for itself again.
+fn frame_for(ctx: &Ctx, gate: Option<Gate>, bar: bool, plain: bool, refresh: bool) -> Frame {
+    let wish = Wish {
+        bar,
+        stock: gate.is_some() || plain || signals::stopping(),
+        refresh,
+    };
+    ctx.bars.page(&ctx.config, wish)
 }
 
 /// The end of a clean stop: the browser has its bars, and a book that was
@@ -837,6 +841,16 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
                 Err(response) => response,
             }
         }
+        // `kindled home open`, right before it starts the browser.
+        (Method::Post, ["opening"]) if screen::enabled(&ctx.config) => {
+            match post_form(request, ctx.port) {
+                Ok(_) => {
+                    ctx.bars.expect();
+                    Response::no_content()
+                }
+                Err(response) => response,
+            }
+        }
         (Method::Post, ["bar"]) if screen::enabled(&ctx.config) => {
             match post_form(request, ctx.port) {
                 Ok(form) => bar_response(ctx, &form),
@@ -987,7 +1001,9 @@ fn cat_response(ctx: &Ctx, query: &str) -> Response {
     let library = home_cache::load(&ctx.config);
     let people = people_of(&library);
     let gate = ctx.gate().err();
-    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), false);
+    // The two counters are in the address only when the page refreshes itself.
+    let refresh = params.w > 0 || params.r > 0;
+    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), false, refresh);
     // With People on the screen is asked for as the active reader; a page
     // that has the whole screen has room for one more row.
     let req = catalog::Req::new(&params.k, params.p, &params.q)
@@ -1173,7 +1189,7 @@ fn page_response(ctx: &Ctx, query: &str) -> Response {
     let gate = ctx.gate().err();
     // "Use the X of the browser" needs the browser's bars.
     let plain = ask.notice == Some(Notice::NoClose);
-    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), plain);
+    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), plain, false);
     Response::html(home_page::render(&build_model(
         ctx, &library, people, ask, gate, frame,
     )))
@@ -1916,6 +1932,44 @@ fn serving_daemon(
     }
 }
 
+/// How long `home open` tries to tell the daemon that Folio is about to open.
+const OPENING_WAIT: Duration = Duration::from_secs(2);
+
+/// `POST /opening`: tells the daemon that the browser is about to be started
+/// for Folio, so that it asks once more when no page comes (a browser that has
+/// just started can miss the address). True: the daemon has taken it. Without
+/// it the browser is started all the same.
+fn tell_opening(runtime: &Runtime, limit: Duration) -> bool {
+    let origin = format!("http://kindle:{}", runtime.port);
+    let Some(path) = runtime
+        .url
+        .strip_prefix(&origin)
+        .and_then(|path| path.strip_suffix("home"))
+    else {
+        return false;
+    };
+    let began = Instant::now();
+    let told = || -> std::io::Result<bool> {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, runtime.port));
+        let mut stream = TcpStream::connect_timeout(&address, limit)?;
+        let left = limit
+            .saturating_sub(began.elapsed())
+            .max(Duration::from_millis(1));
+        stream.set_write_timeout(Some(left))?;
+        stream.set_read_timeout(Some(left))?;
+        let request = format!(
+            "POST {path}opening HTTP/1.1\r\nHost: kindle:{}\r\nOrigin: {origin}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n",
+            runtime.port
+        );
+        stream.write_all(request.as_bytes())?;
+        let mut status = [0u8; 12];
+        stream.read_exact(&mut status)?;
+        Ok(status == *b"HTTP/1.1 204")
+    };
+    told().unwrap_or(false)
+}
+
 /// `kindled home open`: the browser on Folio Home, and the daemon first when
 /// none is running. Says what to do for every refusal, and starts nothing on
 /// a refusal.
@@ -1947,6 +2001,9 @@ pub fn open_home(config: &Config) -> Result<String, String> {
         &|| spawn_daemon(&std::env::current_exe()?, &config.base_dir.join("kindled.log")),
         (START_WAIT, RUNNING_WAIT),
     )?;
+    if full_screen_wanted(config) {
+        tell_opening(&runtime, OPENING_WAIT);
+    }
     if !lipc::open_browser(config, &runtime.url) {
         return Err("the Kindle did not accept the request".to_string());
     }
@@ -3409,6 +3466,7 @@ mod tests {
             fixture.config().lipc = lipc;
             for request in [
                 post(&format!("/{TOKEN}/close"), ""),
+                post(&format!("/{TOKEN}/opening"), ""),
                 post(&format!("/{TOKEN}/bar"), "v=home&p=1"),
                 get(&format!("/{TOKEN}/out?l=1")),
             ] {
@@ -3592,6 +3650,12 @@ mod tests {
         for request in [
             replacing(post(&close, ""), "origin", "http://evil.example.test"),
             replacing(post(&close, ""), "content-type", "text/plain"),
+            replacing(
+                post(&format!("/{TOKEN}/opening"), ""),
+                "origin",
+                "http://evil.example.test",
+            ),
+            get(&format!("/{TOKEN}/opening")),
             replacing(post(&bar, "v=home"), "origin", "http://evil.example.test"),
             replacing(post(&bar, "v=home"), "content-type", "text/plain"),
             get(&close),
@@ -3848,6 +3912,94 @@ mod tests {
         home.shutdown();
         assert_eq!(x.shown(), Some(screen::Bars::Stock));
         assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn home_open_tells_the_daemon_that_folio_is_coming_and_gives_up_on_one_that_does_not_answer() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-opening", &x);
+        let listen = || {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let runtime = Runtime {
+                url: home_url(port, TOKEN),
+                pid: std::process::id(),
+                port,
+            };
+            (listener, runtime)
+        };
+        for fullscreen in [true, false] {
+            let (listener, runtime) = listen();
+            let port = runtime.port;
+            let mut config = fixture.ctx.config.clone();
+            config.fullscreen = fullscreen;
+            let ctx = Ctx {
+                config,
+                token: TOKEN.into(),
+                port,
+                firmware: Some(Some(FIRMWARE.into())),
+                check_userstore: false,
+                catalog: None,
+                bars: Arc::new(BarKeeper::listening()),
+                swap: swap_options(&fixture.root),
+            };
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle(&ctx, stream, FIRST_BYTE, TOTAL);
+                ctx.bars.expects()
+            });
+            assert_eq!(tell_opening(&runtime, Duration::from_secs(10)), fullscreen);
+            assert_eq!(server.join().unwrap(), fullscreen);
+        }
+
+        // A daemon that is busy and does not answer: the wait has an end.
+        let (listener, runtime) = listen();
+        let started = Instant::now();
+        assert!(!tell_opening(&runtime, Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // And none at all.
+        drop(listener);
+        assert!(!tell_opening(&runtime, Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn the_return_after_a_book_makes_the_daemon_expect_a_page_and_asking_again_does_not() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-expect", &x);
+        let mut config = fixture.ctx.config.clone();
+        config.home_port = 0; // any free port
+        let runtime = fixture.root.join("kindled-home.url");
+        let home = start_with(&config, std::slice::from_ref(&runtime)).expect("starts");
+        assert!(lipc::start_browser(&config, "http://kindle:8765/x/home"));
+        assert!(!home.bars.expects());
+        // There are no app events in a test, and a thread that finds none
+        // forgets what was expected: once, right after its start.
+        let told = (0..300).any(|_| {
+            assert!(lipc::open_browser(&config, "http://kindle:8765/x/home"));
+            let told = home.bars.expects();
+            if !told {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            told
+        });
+        assert!(told);
+        home.shutdown();
+    }
+
+    #[test]
+    fn a_catalog_page_that_refreshes_itself_behind_another_app_is_drawn_for_the_stock_window() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-refresh", &x);
+        with_catalog(&mut fixture);
+        assert_eq!(drawn_for(&page(&fixture, "/cat")), Frame::Full);
+        assert_eq!(drawn_for(&page(&fixture, "/cat?w=1")), Frame::Full);
+        fixture.ctx.bars.cover();
+        fixture.ctx.bars.give_back(&fixture.ctx.config);
+        for path in ["/cat?w=1", "/cat?r=2"] {
+            assert_eq!(drawn_for(&page(&fixture, path)), Frame::Stock, "{path}");
+            assert_eq!(x.shown(), Some(screen::Bars::Stock), "{path}");
+        }
+        assert_eq!(drawn_for(&page(&fixture, "/cat")), Frame::Full);
     }
 
     #[test]
