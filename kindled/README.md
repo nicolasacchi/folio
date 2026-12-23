@@ -181,9 +181,10 @@ kindled help                    # version and usage; touches nothing
   page. It never prints the address: that holds the page's secret.
 - `home install-launcher` never overwrites a file at that name that kindled did
   not write, and `remove-launcher` never deletes one.
-- With [full screen](#full-screen) on, `ps` shows a second kindled process with
-  the argument `screen-guard`. The daemon starts it and it ends with the
-  daemon; it is not a command to run by hand.
+- With [full screen](#full-screen) on, `ps` shows two processes more for as long
+  as the daemon runs: a second kindled with the argument `screen-guard`, and one
+  `lipc-wait-event`. The daemon starts both and they end with it; `screen-guard`
+  is not a command to run by hand.
 - `status`, `list`, `doctor` and `--dry-run` never change file permissions;
   `init`, `sync`, `daemon` and `accept-firmware` put the config back to `0600`.
 
@@ -457,34 +458,53 @@ Home when the book is closed. The way back is then direct, without the Kindle's
 library in between, and about two seconds shorter. Where the Kindle does not
 take that, the watch described under [Folio Home](#folio-home) brings Home back.
 
-**Look-ups.** A look-up from inside a book, in Wikipedia for example, can open
-the browser on another site. kindled sees the browser come to the front, and
-when no Folio page is asked for within three seconds it gives the browser its
-bars back.
+While the book is read, the browser stays as it is behind it, so closing the book
+shows a full page at once.
 
-**When the bars come back.** A page without bars whose server is gone would be a
-trap, so the bars belong to whoever is on the screen:
+**Look-ups.** A look-up from inside a book, in Wikipedia for example, can open
+the browser on another site. It has the browser's normal bars a few seconds after
+it appears.
+
+**When the bars come back.** A site without an address bar, or a page whose
+server is gone, would be a trap. One thread of the daemon, the **keeper**,
+decides whether the bars should be away. It follows the Kindle's own events about
+which application is in front, through one `lipc-wait-event` process that runs as
+long as the daemon does:
 
 | When | The browser |
 | --- | --- |
 | a Folio page is about to be drawn | has no bars |
 | the handle was tapped | has the Kindle's status bar over the page's header |
-| *Close*, or a link on More | has its bars back |
-| a look-up opened another site | has its bars back after three seconds |
-| the watch over an open book ends without having seen the return | has its bars back |
+| *Close*, a link on More, or a Folio address that is *Not found* | has its bars back |
+| any application but the browser and the stock reader comes to the front | has its bars back at once |
+| the browser comes to the front and no Folio page is asked for within three seconds | has its bars back |
 | kindled is [paused](#pausing), or the firmware is not accepted | has its bars back with the next page |
-| the daemon starts or stops | has its bars back |
-| the daemon dies, by `kill -9` or for want of memory | has its bars back, by the guard |
-| the browser itself was closed or crashed, or the Kindle was restarted | starts with its bars |
+| the daemon starts, stops or dies | has its bars back |
 
-**The guard** is a second kindled process, `screen-guard`, that does one thing:
-it waits on a pipe the daemon holds open, and when the pipe closes, however the
-daemon ended, it gives the browser its bars back and exits. It takes no lock and
-is not a daemon: `kindled stop` and the KUAL menu do not count it as one. If it
-cannot be started there is no full screen for that run, and the log says so. The
-one case left is that both processes are killed at the same moment; the
-runbook's troubleshooting section says how to get out of a page that does not
-answer.
+A browser that has just been started has its bars, and puts them back once more
+while its first page loads. The keeper looks again during the first five seconds
+and takes them away again, so a cold start can show the bars for a moment. When
+the Kindle lays a view of its own over that first page, the keeper asks for
+Folio once more. When the bars cannot be given back at once, it tries again every
+two seconds. While the Kindle's events cannot be read, pages are drawn with the
+bars.
+
+**The guard** is a second kindled process, `screen-guard`, for the case that the
+daemon dies, by `kill -9` or for want of memory. It waits on a pipe the daemon
+holds open, and when the pipe closes it gives the browser its bars back, trying
+until that works, and exits. It takes no lock and is not a daemon: `kindled stop`
+and the KUAL menu do not count it as one. If it cannot be started, or ends before
+the daemon, there is no full screen until the next start, and the log says so.
+
+**What is not covered.**
+
+- Both processes killed at the same moment leave the bars away until the next
+  start of the daemon. The runbook's troubleshooting section says how to get out
+  of a page that does not answer.
+- A daemon that dies while a book is being read cannot take back the return it
+  asked the Kindle for. Closing the book then shows *Not found*, or that the page
+  cannot be reached, with the browser's bars: the address belonged to the daemon
+  that died. The Folio icon opens Home again.
 
 **What it does to the Kindle.** It rewrites the title of the browser's window,
 through the X server that runs on the Kindle, and nothing else. The Kindle's
@@ -708,9 +728,10 @@ source gains an absolute path or a program that is not accounted for.
 | `lipc-set-prop com.lab126.appmgrd start …` | run | `HOME=1` and `LIPC=1`: open a book, or the browser at Folio Home |
 | `lipc-get-prop com.lab126.appmgrd activeApp` | run | while a book opened from Home is watched, and before a sidecar is swapped |
 | `lipc-wait-event com.lab126.appmgrd` | one process, while a book opened from Home is being read | `HOME_RETURN=1` |
-| `/tmp/.X11-unix/X0` | connect: read the titles and sizes of the windows, rewrite the title of the browser's | `FULLSCREEN=1`: when a Folio page is drawn, when Folio is left, and when the daemon starts, stops or dies. `doctor` only looks whether it is there |
+| the same, once more | one process, while the daemon runs | `FULLSCREEN=1`: which application is in front |
+| `/tmp/.X11-unix/X0` | connect: read the titles and sizes of the windows, rewrite the title of the browser's | `FULLSCREEN=1`: when a Folio page is drawn and in the seconds after, when something else comes to the front, and when the daemon starts, stops or dies. `doctor` only looks whether it is there |
 | `kindled screen-guard`, started from `/proc/self/exe` | one process, waiting | `FULLSCREEN=1`, while the daemon runs |
-| `lipc-set-prop com.lab126.appmgrd saveContextToView …` | run | `FULLSCREEN=1` and `HOME_RETURN=1`: just before a book opens |
+| `lipc-set-prop com.lab126.appmgrd saveContextToView …` | run | `FULLSCREEN=1` and `HOME_RETURN=1`: Folio Home, just before a book opens; the Kindle's library instead, when the Kindle refuses the book or the daemon stops while it is being read |
 | `lipc-set-prop com.lab126.appmgrd startView …` | run | `FULLSCREEN=1`: *Close* shows the Kindle's home screen |
 | SIGTERM to the daemon | signal | `kindled stop` |
 
@@ -838,6 +859,7 @@ Tests do not say what a Kindle does. This does.
 | the launcher, opening a book, and closing it bringing Folio Home back | by hand, and in the log |
 | two readers taking turns in one book, each on their own page | over ssh, checked in the files and in Folio |
 | each reader's highlights and notes staying their own | by hand, checked in what Folio received |
+| full screen: every main page, the handle and the tap that takes the status bar away, *Close* and the way back by the icon, a link on More and the browser's back arrow, a book closed straight onto Folio Home, a look-up from inside a book (bars after about 4 seconds), the keyboard and a search, sleep and wake, `PAUSE`, `kill -9` of the daemon (bars within 2 seconds) | by hand, with a trial build of 0.8.0 that had no keeper yet |
 
 | Not tried on it yet, or not recorded | Runbook |
 | --- | --- |
@@ -846,9 +868,9 @@ Tests do not say what a Kindle does. This does.
 | removing a book from the catalog; the catalog offline | stage 11, C7 and C10 |
 | a reader with no books | stage 12, P5 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
-| full screen: every page, the handle, *Close*, a link on More, a book closed straight onto Folio Home | stage 14, F1 to F7 |
-| full screen: a look-up from inside a book, the keyboard, sleep and wake, a new browser | stage 14, F8 to F10 |
-| full screen: the bars coming back on a pause, a stop and a `kill -9`; switching it off | stage 14, F11 and F12 |
+| full screen: a browser that was not running, after its ✕ and after a restart of the Kindle | stage 14, F10 |
+| full screen: leaving through the Kindle's pull-down | stage 14, F4 |
+| full screen: `kindled stop`, also while a book is open; switching it off | stage 14, F11 and F12 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:
@@ -867,7 +889,11 @@ Tests do not say what a Kindle does. This does.
   bar, 50.5 CSS pixels tall, lies over the top of the page.
 - That title lasts through page changes, the keyboard, a book opened and closed,
   a visit to the Kindle's home screen, sleep and wake. A new browser process
-  starts with its own title.
+  starts with its own title and writes it once more when its first page arrives.
+- The application manager reports which application comes to the front, and says
+  nothing about sleep and wake.
+- A browser started from the Kindle's home screen can have the Kindle's bookmarks
+  laid over its first page.
 - In full screen the browser shortens the page itself while the keyboard is
   open, to about 559 CSS pixels.
 - `saveContextToView`, a property of the application manager set just before a

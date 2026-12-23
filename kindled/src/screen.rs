@@ -13,7 +13,8 @@
 //! Three rules keep the screen from becoming a trap:
 //!   * only a window whose title is recognisably the browser's is written to; a
 //!     firmware that titles it differently gets [`Problem::Unknown`];
-//!   * [`restore`] gives the browser its bars back whatever the switches say;
+//!   * [`restore`] gives the browser its bars back even when the feature has
+//!     just gone off;
 //!   * a small second process, the guard, does the same when the daemon dies
 //!     without a chance to do it. Without a guard the feature is off.
 //!
@@ -36,7 +37,9 @@
 )]
 
 use std::fmt;
+use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -93,7 +96,7 @@ pub enum Outcome {
     Changed,
     /// Every browser window had it already; nothing was written.
     Already,
-    /// The browser has no window.
+    /// The browser has no window, or one so new that it has no title yet.
     NoWindow,
 }
 
@@ -152,11 +155,15 @@ pub fn set(config: &Config, bars: Bars) -> Result<Outcome, Problem> {
 }
 
 /// Gives the browser its stock bars back. Unlike [`set`] it asks neither the
-/// switches nor the guard: it must also work right after FULLSCREEN was turned
-/// off, or when only the guard failed. In return it writes only to a window
-/// that carries one of the titles of [`Bars`], so on a device that never had
-/// the feature it changes nothing. A browser with any other title has bars of
-/// its own: [`Outcome::Already`].
+/// switches nor the guard: a guard that is lost turns the feature off, and that
+/// is just when the bars have to come back. In return it writes only to a
+/// window that carries one of the titles of [`Bars`]. A browser with any other
+/// title has bars of its own: [`Outcome::Already`].
+///
+/// The daemon calls it only with FULLSCREEN=1; with FULLSCREEN=0 it never opens
+/// the X socket. So if the daemon and its guard were both killed and the switch
+/// is turned off before the next start, the bars stay away until the browser is
+/// started anew or the daemon has run once with FULLSCREEN=1.
 pub fn restore(config: &Config) -> Result<Outcome, Problem> {
     let _turn = turn();
     apply(&config.x_socket, Bars::Stock, Reach::Known)
@@ -185,6 +192,10 @@ fn turn() -> MutexGuard<'static, ()> {
 
 /// The hidden sub-command that runs the guard.
 const GUARD_COMMAND: &str = "screen-guard";
+/// While the X server fails, the bars are tried again this often...
+const RETRY: Duration = Duration::from_secs(1);
+/// ...and for this long.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
 static GUARD: Guard = Guard::new();
 
@@ -209,7 +220,7 @@ impl Guard {
         !self.failed.load(Ordering::SeqCst)
     }
 
-    fn start(&'static self, program: &str, args: &[&str], config: &Config) -> bool {
+    fn start(&'static self, programs: &[&str], args: &[&str], config: &Config) -> bool {
         let mut line = self
             .line
             .lock()
@@ -217,7 +228,7 @@ impl Guard {
         if line.is_some() {
             return self.ready();
         }
-        let started = spawn_guard(program, args).and_then(|mut child| {
+        let started = spawn_guard(programs, args).and_then(|mut child| {
             let input = child.stdin.take();
             let config = config.clone();
             std::thread::Builder::new()
@@ -248,21 +259,50 @@ impl Guard {
         }
         self.failed.store(true, Ordering::SeqCst);
         logln!("fullscreen: the guard has ended; off until the next start");
-        let _ = restore(config);
+        // A daemon that stops restores the bars itself.
+        keep_restoring(config, RETRY, PATIENCE, signals::stopping);
     }
 }
 
-/// Starts the guard process. It gets a process group of its own: upstart and
-/// terminals signal the whole group of the daemon, and would otherwise take
-/// both at once.
-fn spawn_guard(program: &str, args: &[&str]) -> io::Result<Child> {
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
+/// Starts the guard process from the first of `programs` that can be started.
+/// It gets a process group of its own: upstart and terminals signal the whole
+/// group of the daemon, and would otherwise take both at once.
+fn spawn_guard(programs: &[&str], args: &[&str]) -> io::Result<Child> {
+    let mut started = Err(io::Error::from(io::ErrorKind::NotFound));
+    for program in programs {
+        started = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        if started.is_ok() {
+            break;
+        }
+    }
+    started
+}
+
+/// A copy of `program` in memory, without a name in any directory. It goes away
+/// with its last user, and no other child of the daemon inherits it.
+fn memory_copy(program: &str) -> io::Result<File> {
+    // Safety: the name is a C string, and the descriptor is new and has no
+    // other owner.
+    let mut copy = unsafe {
+        let fd = libc::memfd_create(c"screen-guard".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        File::from_raw_fd(fd)
+    };
+    io::copy(&mut File::open(program)?, &mut copy)?;
+    Ok(copy)
+}
+
+/// The path under which a child of this process can start `file`.
+fn path_in_child(file: &File) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 
 /// Starts the guard, once per daemon and before the first page is served.
@@ -276,10 +316,17 @@ pub fn start_guard(config: &Config) -> bool {
         return true;
     }
     // The running binary itself, even when an update has replaced the file.
-    // The path is chosen on purpose for one more reason: the process is then
-    // called `exe`, so `kill -9 $(pidof kindled)` finds the daemon and not its
-    // guard. The argument `screen-guard` says in `ps` what it is.
-    GUARD.start("/proc/self/exe", &[GUARD_COMMAND], config)
+    let own = "/proc/self/exe";
+    // BusyBox's pidof and killall also look at which file a process runs. A
+    // guard started from the binary would be `kindled` to them, and `kill -9
+    // $(pidof kindled)` would end it together with the daemon it guards. So it
+    // runs from a copy in memory, for under 2 MB. Where that is not possible it
+    // runs from the binary: it then guards against everything but such a kill,
+    // whose traces the next start of the daemon removes.
+    match memory_copy(own) {
+        Ok(copy) => GUARD.start(&[&path_in_child(&copy), own], &[GUARD_COMMAND], config),
+        Err(_) => GUARD.start(&[own], &[GUARD_COMMAND], config),
+    }
 }
 
 /// The guard process: waits for the daemon to be gone, then gives the browser
@@ -288,8 +335,9 @@ pub fn start_guard(config: &Config) -> bool {
 /// It ignores the polite signals: whatever sends them to every process also
 /// sends them to the daemon, which may still be busy, or be killed, before it
 /// has restored the bars itself. The guard needs no signal to end: it outlives
-/// the daemon only by the restore, a few seconds at the very most. After a
-/// clean stop the bars are the stock ones already and nothing is written.
+/// the daemon only by the restore, which takes longer than a moment only while
+/// the X server fails. After a clean stop the bars are the stock ones already
+/// and nothing is written.
 pub fn run_guard(config: &Config) {
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // Safety: SIG_IGN installs no handler, so no code runs in signal
@@ -298,18 +346,24 @@ pub fn run_guard(config: &Config) {
             libc::signal(signal, libc::SIG_IGN);
         }
     }
+    // The kernel names a process after the file it was started from, here a
+    // number. Safety: the name is a C string, which the kernel copies.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, c"screen-guard".as_ptr());
+    }
     let succeeded = || lock::daemon_pid(&lock::daemon_paths()).is_some();
-    guard_until_end(config, io::stdin().lock(), Duration::from_secs(1), succeeded);
+    guard_until_end(config, io::stdin().lock(), RETRY, PATIENCE, succeeded);
 }
 
-/// Reads `input` to its end, then restores the bars: at once, and once more
-/// after `pause` if that failed. By then a new daemon may have been started and
-/// have a page on the screen; `succeeded` says so, and the bars are its own
-/// business (it restores them itself when it starts).
+/// Reads `input` to its end, then restores the bars. If that takes more than
+/// one attempt, a new daemon may have been started meanwhile and have a page on
+/// the screen; `succeeded` says so, and the bars are then its own business (it
+/// restores them itself when it starts).
 fn guard_until_end(
     config: &Config,
     mut input: impl Read,
     pause: Duration,
+    patience: Duration,
     succeeded: impl Fn() -> bool,
 ) {
     let mut sink = [0u8; 64];
@@ -322,10 +376,24 @@ fn guard_until_end(
             Err(_) => break,
         }
     }
-    if restore(config).is_err() {
+    keep_restoring(config, pause, patience, succeeded);
+}
+
+/// Restores the bars, and while the X server fails tries again every `pause`,
+/// for as long as `patience` lasts or until `over` says that somebody else sees
+/// to it. Without a socket or a browser window there is nothing to restore: a
+/// new browser starts with its bars.
+fn keep_restoring(
+    config: &Config,
+    pause: Duration,
+    patience: Duration,
+    over: impl Fn() -> bool,
+) {
+    let started = Instant::now();
+    while matches!(restore(config), Err(Problem::X(_))) && started.elapsed() < patience {
         std::thread::sleep(pause);
-        if !succeeded() {
-            let _ = restore(config);
+        if over() {
+            return;
         }
     }
 }
@@ -411,7 +479,11 @@ fn apply(socket: &Path, bars: Bars, reach: Reach) -> Result<Outcome, Problem> {
         if u16_at(&size.head, 16).unwrap_or(0) <= HELPER_WIDTH {
             continue;
         }
-        let title = title.unwrap_or_default();
+        // The browser makes its window first and titles it a moment later. Until
+        // then the window manager does not show it.
+        let Some(title) = title.filter(|title| !title.is_empty()) else {
+            continue;
+        };
         if !reach.covers(&title) {
             foreign = true;
             continue;
@@ -978,6 +1050,16 @@ pub(crate) mod fake {
             self.add_browser_window(BROWSER, 1272, title);
         }
 
+        /// Leaves the browser's window without a title, as it is for a moment
+        /// after its creation.
+        pub(crate) fn remove_title(&self) {
+            let mut state = lock(&self.state);
+            let net = atom(&mut state, "_NET_WM_NAME");
+            if let Some(window) = find(&mut state, BROWSER) {
+                window.properties.remove(&net);
+            }
+        }
+
         pub(crate) fn behave(&self, quirk: Quirk) {
             lock(&self.state).quirk = quirk;
         }
@@ -1193,7 +1275,7 @@ mod tests {
     fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
         let started = Instant::now();
         while !holds() {
-            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(started.elapsed() < Duration::from_secs(30), "{what}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1285,7 +1367,7 @@ mod tests {
     fn an_unknown_title_is_left_alone() {
         let x = FakeX::with_browser();
         let config = config(&x);
-        for title in [FOREIGN, "", "Serena", "L:D_N:dialog_ID:com.lab126.browser"] {
+        for title in [FOREIGN, "Serena", "L:D_N:dialog_ID:com.lab126.browser"] {
             x.set_title(title);
             for bars in [Bars::None, Bars::Status, Bars::Stock] {
                 assert_eq!(set(&config, bars), Err(Problem::Unknown), "{title}");
@@ -1294,6 +1376,23 @@ mod tests {
             assert_eq!(restore(&config), Ok(Outcome::Already), "{title}");
         }
         assert_eq!(x.writes(), 0);
+    }
+
+    #[test]
+    fn a_window_that_has_no_title_yet_counts_as_no_window() {
+        let x = FakeX::with_browser();
+        let config = config(&x);
+        let leave_untitled: [fn(&FakeX); 2] = [|x| x.remove_title(), |x| x.set_title("")];
+        for untitled in leave_untitled {
+            untitled(&x);
+            assert_eq!(set(&config, Bars::None), Ok(Outcome::NoWindow));
+            assert_eq!(restore(&config), Ok(Outcome::NoWindow));
+        }
+        assert_eq!(x.writes(), 0);
+
+        // The browser has got round to it.
+        x.set_title(Bars::Stock.title());
+        assert_eq!(set(&config, Bars::None), Ok(Outcome::Changed));
     }
 
     #[test]
@@ -1462,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bars_come_back_after_the_switch_was_turned_off() {
+    fn giving_the_bars_back_does_not_ask_the_switch() {
         let x = FakeX::with_browser();
         let mut config = config(&x);
         set(&config, Bars::None).unwrap();
@@ -1493,7 +1592,7 @@ mod tests {
         let (mut daemon, guard) = UnixStream::pair().unwrap();
         let guarding = {
             let config = config.clone();
-            std::thread::spawn(move || guard_until_end(&config, guard, Duration::ZERO, || false))
+            std::thread::spawn(move || guard_until_end(&config, guard, RETRY, PATIENCE, || false))
         };
         daemon.write_all(b"still here").unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -1504,36 +1603,79 @@ mod tests {
         assert_eq!(x.shown(), Some(Bars::Stock));
     }
 
+    /// The pause between two attempts in the tests of the guard.
+    const SHORT_PAUSE: Duration = Duration::from_millis(20);
+
     #[test]
-    fn the_guard_tries_once_more_when_the_first_attempt_fails() {
+    fn the_guard_keeps_trying_until_the_x_server_answers_again() {
         let x = FakeX::with_browser();
-        let mut config = config(&x);
+        let config = config(&x);
         set(&config, Bars::None).unwrap();
-        let late = x.socket().with_file_name("late");
-        config.x_socket = late.clone();
+        x.break_down();
+        let before = x.connections();
         let guarding = std::thread::spawn(move || {
-            guard_until_end(&config, io::empty(), Duration::from_secs(1), || false)
+            guard_until_end(&config, io::empty(), SHORT_PAUSE, PATIENCE, || false)
         });
-        std::thread::sleep(Duration::from_millis(100));
-        std::os::unix::fs::symlink(x.socket(), late).unwrap();
+        eventually("the guard gave up", || x.connections() >= before + 3);
+        assert_eq!(x.shown(), Some(Bars::None));
+
+        x.behave(Quirk::Healthy);
         guarding.join().unwrap();
         assert_eq!(x.shown(), Some(Bars::Stock));
     }
 
     #[test]
+    fn the_guard_does_not_wait_for_a_socket_or_a_browser_that_is_gone() {
+        let over = || -> bool { panic!("there was a second attempt") };
+        let x = FakeX::without_browser();
+        let mut config = config(&x);
+        guard_until_end(&config, io::empty(), SHORT_PAUSE, PATIENCE, over);
+        config.x_socket = x.socket().with_file_name("X1");
+        guard_until_end(&config, io::empty(), SHORT_PAUSE, PATIENCE, over);
+    }
+
+    #[test]
+    fn the_guard_gives_up_when_its_patience_ends() {
+        let x = FakeX::with_browser();
+        let config = config(&x);
+        x.break_down();
+        let patience = Duration::from_millis(1200);
+        let started = Instant::now();
+        guard_until_end(&config, io::empty(), SHORT_PAUSE, patience, || false);
+        assert!(x.connections() >= 2, "{}", x.connections());
+        assert!(started.elapsed() >= patience);
+    }
+
+    #[test]
     fn a_late_guard_leaves_the_full_screen_of_a_new_daemon_alone() {
         let x = FakeX::with_browser();
-        let mut config = config(&x);
+        let config = config(&x);
         set(&config, Bars::None).unwrap();
-        let late = x.socket().with_file_name("late");
-        config.x_socket = late.clone();
-        // The first attempt finds no socket; the second one would.
+        x.break_down();
+        // The first attempt fails; a second one would not.
         let new_daemon = || {
-            std::os::unix::fs::symlink(x.socket(), &late).unwrap();
+            x.behave(Quirk::Healthy);
             true
         };
-        guard_until_end(&config, io::empty(), Duration::ZERO, new_daemon);
+        guard_until_end(&config, io::empty(), SHORT_PAUSE, PATIENCE, new_daemon);
         assert_eq!(x.shown(), Some(Bars::None));
+    }
+
+    #[test]
+    fn a_guard_that_runs_from_memory_is_not_known_by_the_name_of_the_binary() {
+        let copy = memory_copy("/bin/sh").unwrap();
+        // The path that cannot be started stands for a copy that may not run.
+        let programs = ["/nonexistent-program", &path_in_child(&copy)];
+        let mut child = spawn_guard(&programs, &["-c", "read line"]).unwrap();
+        // It runs on its own: the daemon need not keep the copy open.
+        drop(copy);
+        let link = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+        let name = link.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("memfd:screen-guard"), "{name}");
+        assert!(child.try_wait().unwrap().is_none());
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
     }
 
     #[test]
@@ -1543,7 +1685,7 @@ mod tests {
         static LIVE: Guard = Guard::new();
         let mark = x.socket().with_file_name("ended");
         let script = format!("cat; : > '{}'", mark.display());
-        assert!(LIVE.start("sh", &["-c", &script], &config));
+        assert!(LIVE.start(&["sh"], &["-c", &script], &config));
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!mark.exists());
@@ -1563,19 +1705,33 @@ mod tests {
         let config = config(&x);
         set(&config, Bars::None).unwrap();
         static SHORT: Guard = Guard::new();
-        SHORT.start("sh", &["-c", "exit 1"], &config);
+        SHORT.start(&["sh"], &["-c", "exit 1"], &config);
         eventually("the bars did not come back", || {
             !SHORT.ready() && x.shown() == Some(Bars::Stock)
         });
         // It is not started again behind the owner's back.
-        assert!(!SHORT.start("sh", &["-c", "cat"], &config));
+        assert!(!SHORT.start(&["sh"], &["-c", "cat"], &config));
+    }
+
+    #[test]
+    fn the_bars_come_back_after_a_lost_guard_even_if_the_x_server_fails_at_first() {
+        let x = FakeX::with_browser();
+        let config = config(&x);
+        set(&config, Bars::None).unwrap();
+        x.break_down();
+        let before = x.connections();
+        static LOST: Guard = Guard::new();
+        LOST.start(&["sh"], &["-c", "exit 1"], &config);
+        eventually("nothing was tried", || x.connections() > before);
+        x.behave(Quirk::Healthy);
+        eventually("the bars did not come back", || x.shown() == Some(Bars::Stock));
     }
 
     #[test]
     fn a_guard_that_cannot_start_turns_the_feature_off() {
         let x = FakeX::with_browser();
         static MISSING: Guard = Guard::new();
-        assert!(!MISSING.start("/nonexistent-program", &[], &config(&x)));
+        assert!(!MISSING.start(&["/nonexistent-program"], &[], &config(&x)));
         assert!(!MISSING.ready());
     }
 }

@@ -1,0 +1,1482 @@
+//! Who has the browser's bars right now (`FULLSCREEN=1`): the keeper.
+//!
+//! screen.rs can take the bars away and give them back; this file decides
+//! when. The rule is one sentence: the bars are away only while a Folio page
+//! is what the browser shows. Everything that bears on it is told to one
+//! [`BarKeeper`]:
+//!   * the Home thread, for every page it is about to draw, and before it
+//!     sends the person elsewhere. Its X calls are made at once, because the
+//!     page is drawn for the window it really gets;
+//!   * appmgrd, through one `lipc-wait-event` child that runs for as long as
+//!     the daemon does: which app is in front, and when the browser's process
+//!     starts and ends. Without that child nobody would notice that Folio was
+//!     left, so while it is not there no page takes the whole screen.
+//!
+//! What follows from an event is in [`State::happened`], what follows from
+//! the time that has passed is in [`State::tick`]. Both are plain functions
+//! of the state, the clock and the screen, so the tests play whole evenings
+//! without waiting. Sleep and wake send no event and stop the clock used
+//! here: a Kindle that wakes up shows what it showed.
+//!
+//! Two things a starting browser does are put right here:
+//!   * it writes its own window title once more after kindled has written the
+//!     full-screen one: the title is looked at again a few times after every
+//!     page;
+//!   * started from Amazon Home, it opens Amazon's bookmarks view over the
+//!     page it was asked for: appmgrd is asked for Folio once more.
+//!
+//! See the panic-freedom note in home_http.rs.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::string_slice,
+        clippy::arithmetic_side_effects,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::process::Child;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::config::Config;
+use crate::home_page::Frame;
+use crate::home_watch::{self, App, Event, FdSource, LineBuf, Poll, Source};
+use crate::screen::{self, Bars, Outcome, Problem};
+use crate::{home, lipc};
+
+/// After the X server could not be used, the pages do not ask it again for
+/// this long.
+const SCREEN_REST: Duration = Duration::from_secs(60);
+/// The first page can be asked for while the browser's window is still being
+/// made: look again this often, this many times (600 ms in all).
+const WINDOW_STEP: Duration = Duration::from_millis(100);
+const WINDOW_TRIES: u32 = 6;
+/// A browser that shows Folio asks for a page at most this long after it came
+/// to the front, or this long before: when it starts, either can be first.
+const PAGE_AFTER: Duration = Duration::from_secs(3);
+const PAGE_BEFORE: Duration = Duration::from_millis(1500);
+/// When the title is looked at again after a page has taken the screen.
+const CHECKS: [Duration; 5] = [
+    Duration::from_millis(300),
+    Duration::from_millis(800),
+    Duration::from_millis(1500),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+];
+/// How often bars that could not be given back are tried again.
+const OWED_EVERY: Duration = Duration::from_secs(2);
+/// A new browser process that Amazon's own view covers within this long of
+/// coming to the front did so by itself, not at the person's wish.
+const COVERED_WITHIN: Duration = Duration::from_secs(4);
+/// A child that has ended is started again after this long.
+const LISTEN_AGAIN: Duration = Duration::from_secs(5);
+/// The longest one child runs (`lipc-wait-event -s`). It ends with the daemon
+/// anyway; this only bounds one that somehow does not.
+const CHILD_CAP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The longest wait with nothing to do; events and pages end it early.
+const IDLE: Duration = Duration::from_secs(60 * 60);
+
+/// `at + wait`, never panicking on overflow.
+fn after(at: Instant, wait: Duration) -> Instant {
+    at.checked_add(wait).unwrap_or(at)
+}
+
+// ---- what appmgrd says -----------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Happened {
+    /// An app has come to the front.
+    Front(App),
+    /// A new process of the browser starts.
+    BrowserStarts,
+    /// The browser's process ends, and its window with it.
+    BrowserEnds,
+}
+
+/// One line of `lipc-wait-event -m` output; `None` for everything that does
+/// not bear on the bars. Besides the lines home_watch.rs knows:
+///   `appStateChange "com.lab126.browser" "load" ...`
+///   `appStateChange "com.lab126.browser" "unload" ...`
+///   `processExited "com.lab126.browser" ...`
+fn parse(line: &str) -> Option<Happened> {
+    if let Some(Event::Foreground(app)) = home_watch::parse_line(line) {
+        return Some(Happened::Front(app));
+    }
+    let mut words = line
+        .split_ascii_whitespace()
+        .take(6)
+        .map(|word| word.trim_matches('"'))
+        .skip_while(|word| !matches!(*word, "appStateChange" | "processExited"));
+    let event = words.next()?;
+    if App::from_name(words.next()?) != App::Browser {
+        return None;
+    }
+    match (event, words.next()) {
+        ("processExited", _) | ("appStateChange", Some("unload")) => Some(Happened::BrowserEnds),
+        ("appStateChange", Some("load")) => Some(Happened::BrowserStarts),
+        _ => None,
+    }
+}
+
+// ---- the state -------------------------------------------------------------------------
+
+/// The clock and the screen, injectable for tests.
+trait World {
+    fn now(&self) -> Instant;
+    fn pause(&self, wait: Duration);
+    fn take(&self, bars: Bars) -> Result<Outcome, Problem>;
+    fn give_back(&self) -> Result<Outcome, Problem>;
+}
+
+impl World for Config {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn pause(&self, wait: Duration) {
+        std::thread::sleep(wait);
+    }
+    fn take(&self, bars: Bars) -> Result<Outcome, Problem> {
+        screen::set(self, bars)
+    }
+    fn give_back(&self) -> Result<Outcome, Problem> {
+        screen::restore(self)
+    }
+}
+
+/// A browser process that has just started.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    began: Instant,
+    /// When it came to the front.
+    front: Option<Instant>,
+    /// When Amazon's own view covered it, before any Folio page was asked for.
+    covered: Option<Instant>,
+}
+
+/// The entry `lipc::save_return` leaves in the Kindle's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WayBack {
+    None,
+    /// Left behind for a book that is being opened.
+    Saved,
+    /// That book has been on the screen.
+    Read,
+}
+
+struct State {
+    /// The bars the browser should have. `Stock` unless a page took them.
+    wanted: Bars,
+    /// appmgrd's events are being read.
+    listening: bool,
+    /// The daemon is stopping: nothing takes the bars away any more.
+    stopped: bool,
+    /// When a Folio page was last asked for.
+    asked: Option<Instant>,
+    /// Since when the browser is in front; `None` while another app is.
+    front: Option<Instant>,
+    /// The browser came to the front without a Folio page: until when one is
+    /// waited for.
+    unanswered: Option<Instant>,
+    /// When a page took the screen, and how many of `CHECKS` are done.
+    drawn: Option<Instant>,
+    checked: usize,
+    /// The bars could not be given back: when it is tried again.
+    owed: Option<Instant>,
+    /// When the X server last could not be used.
+    failed_at: Option<Instant>,
+    /// What went wrong the last time, already in the log.
+    trouble: Option<String>,
+    start: Option<Start>,
+    /// Folio is to be asked for once more.
+    open_again: bool,
+    way_back: WayBack,
+}
+
+/// How a try to take the bars away ended.
+enum Taken {
+    Yes,
+    NoWindow,
+    No,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            wanted: Bars::Stock,
+            listening: false,
+            stopped: false,
+            asked: None,
+            front: None,
+            unanswered: None,
+            drawn: None,
+            checked: 0,
+            owed: None,
+            failed_at: None,
+            trouble: None,
+            start: None,
+            open_again: false,
+            way_back: WayBack::None,
+        }
+    }
+
+    /// Logs a trouble once, and its end once.
+    fn note(&mut self, trouble: Option<String>) {
+        if self.trouble == trouble {
+            return;
+        }
+        match &trouble {
+            Some(why) => logln!("home: the browser's bars could not be changed ({why})"),
+            None => logln!("home: the browser's bars can be changed again"),
+        }
+        self.trouble = trouble;
+    }
+
+    fn failed(&mut self, now: Instant, problem: &Problem) {
+        self.failed_at = Some(now);
+        self.note(Some(problem.to_string()));
+    }
+
+    /// The X server could not be used a moment ago: a page does not wait for
+    /// it again.
+    fn resting(&self, now: Instant) -> bool {
+        self.failed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SCREEN_REST)
+    }
+
+    /// Nothing is away any more, or about to be.
+    fn settle(&mut self) {
+        self.wanted = Bars::Stock;
+        self.drawn = None;
+        self.unanswered = None;
+        self.owed = None;
+    }
+
+    /// Gives the browser its bars back. A failure is owed: `tick` tries again.
+    fn give_back(&mut self, world: &dyn World) {
+        self.settle();
+        match world.give_back() {
+            // Only a title that was really written shows that it works again:
+            // `Already` is also what a title unknown to screen.rs gives.
+            Ok(Outcome::Changed) => self.note(None),
+            Ok(Outcome::Already | Outcome::NoWindow) => {}
+            Err(problem) => {
+                let now = world.now();
+                // Without an X server there is no window that lacks its bars.
+                if problem != Problem::NoSocket {
+                    self.owed = Some(after(now, OWED_EVERY));
+                }
+                self.failed(now, &problem);
+            }
+        }
+    }
+
+    /// The same when an event says so: X is not asked when nothing is away.
+    /// Every event comes in two shapes, and the Library passes by often.
+    fn left(&mut self, world: &dyn World) {
+        if self.wanted != Bars::Stock || self.owed.is_some() {
+            self.give_back(world);
+        } else {
+            self.unanswered = None;
+        }
+    }
+
+    /// One try to take the bars away for a page (`Status`: all but the
+    /// Kindle's status bar).
+    fn take(&mut self, world: &dyn World, bars: Bars) -> Taken {
+        match world.take(bars) {
+            Ok(Outcome::Changed | Outcome::Already) => {
+                self.settle();
+                self.wanted = bars;
+                self.drawn = Some(world.now());
+                self.checked = 0;
+                self.note(None);
+                Taken::Yes
+            }
+            Ok(Outcome::NoWindow) => Taken::NoWindow,
+            Err(problem) => {
+                self.lost(world, &problem);
+                Taken::No
+            }
+        }
+    }
+
+    /// The X server failed on the way to a full screen: the page is drawn for
+    /// the stock browser, and what the window has now is not known. (After a
+    /// lost guard screen.rs gives the bars back itself.)
+    fn lost(&mut self, world: &dyn World, problem: &Problem) {
+        let now = world.now();
+        self.settle();
+        if matches!(problem, Problem::X(_)) {
+            self.owed = Some(after(now, OWED_EVERY));
+        }
+        self.failed(now, problem);
+    }
+
+    /// A Folio page is asked for: the browser that came, or is coming, to the
+    /// front shows Folio.
+    fn page_asked(&mut self, now: Instant) {
+        self.asked = Some(now);
+        self.unanswered = None;
+        if self.front.is_some() {
+            self.folio_in_front();
+        }
+        // Amazon's view was faster than the page of the start it covered.
+        if self
+            .start
+            .and_then(|start| start.covered)
+            .is_some_and(|at| now.saturating_duration_since(at) < PAGE_AFTER)
+        {
+            self.start = None;
+            self.open_again = true;
+        }
+    }
+
+    /// The browser is in front and shows Folio. After a book that was the way
+    /// back at work, and the Kindle has used it up.
+    fn folio_in_front(&mut self) {
+        if self.way_back == WayBack::Read {
+            self.way_back = WayBack::None;
+        }
+    }
+
+    /// What follows from an event.
+    fn happened(&mut self, world: &dyn World, event: Happened) {
+        let now = world.now();
+        match event {
+            // The second shape of the same event is not a second arrival.
+            Happened::Front(App::Browser) if self.front.is_some() => {}
+            Happened::Front(App::Browser) => {
+                self.front = Some(now);
+                if let Some(start) = self.start.as_mut() {
+                    start.front.get_or_insert(now);
+                }
+                if self
+                    .asked
+                    .is_some_and(|at| now.saturating_duration_since(at) <= PAGE_BEFORE)
+                {
+                    self.folio_in_front();
+                } else {
+                    self.unanswered = Some(after(now, PAGE_AFTER));
+                }
+            }
+            // A book opened from Folio returns to the page behind it.
+            Happened::Front(App::Reader) => {
+                self.front = None;
+                self.unanswered = None;
+                if self.way_back == WayBack::Saved {
+                    self.way_back = WayBack::Read;
+                }
+            }
+            Happened::Front(app @ (App::Kpp | App::Other)) => {
+                self.front = None;
+                if app == App::Kpp {
+                    self.covered(now);
+                }
+                self.left(world);
+            }
+            // Two lines for one start: the first one counts.
+            Happened::BrowserStarts => {
+                if self.start.is_none_or(|start| start.front.is_some()) {
+                    self.start = Some(Start {
+                        began: now,
+                        front: None,
+                        covered: None,
+                    });
+                }
+                self.front = None;
+                self.unanswered = None;
+            }
+            // The window has gone, whatever bars it had.
+            Happened::BrowserEnds => {
+                self.settle();
+                self.front = None;
+                self.start = None;
+            }
+        }
+    }
+
+    /// Amazon's own app has come to the front. Right after the start of a
+    /// browser that was started for Folio, the browser has done that itself.
+    fn covered(&mut self, now: Instant) {
+        let Some(mut start) = self.start else {
+            return;
+        };
+        let Some(front) = start.front else {
+            return;
+        };
+        self.start = None;
+        if now.saturating_duration_since(front) > COVERED_WITHIN {
+            return;
+        }
+        if self.asked.is_some_and(|at| at >= start.began) {
+            self.open_again = true;
+        } else {
+            start.covered.get_or_insert(now);
+            self.start = Some(start);
+        }
+    }
+
+    /// When the title is looked at next.
+    fn next_check(&self) -> Option<Instant> {
+        let wait = CHECKS.get(self.checked)?;
+        self.drawn.map(|drawn| after(drawn, *wait))
+    }
+
+    /// When `tick` has something to do next.
+    fn next(&self) -> Option<Instant> {
+        [self.unanswered, self.owed, self.next_check()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// What follows from the time that has passed.
+    fn tick(&mut self, world: &dyn World) {
+        let now = world.now();
+        let due = |at: Option<Instant>| at.is_some_and(|at| now >= at);
+        if due(self.unanswered) {
+            self.left(world);
+        }
+        if due(self.owed) {
+            self.give_back(world);
+        }
+        let mut look = false;
+        while due(self.next_check()) {
+            self.checked = self.checked.saturating_add(1);
+            look = true;
+        }
+        if look && self.wanted != Bars::Stock {
+            match world.take(self.wanted) {
+                Ok(Outcome::Changed | Outcome::Already) => self.note(None),
+                Ok(Outcome::NoWindow) => {}
+                Err(problem) => self.lost(world, &problem),
+            }
+        }
+    }
+}
+
+// ---- what the daemon's threads share ----------------------------------------------
+
+/// The keeper as the Home thread and the listening thread share it. Whoever
+/// changes the bars holds the state for as long as that takes, so a page that
+/// is being drawn for the full screen and an event cannot cross.
+pub struct BarKeeper {
+    state: Mutex<State>,
+    /// Ends the wait of the listening thread: a page has given it work.
+    wake: OnceLock<UnixStream>,
+}
+
+impl BarKeeper {
+    pub fn new() -> BarKeeper {
+        BarKeeper {
+            state: Mutex::new(State::new()),
+            wake: OnceLock::new(),
+        }
+    }
+
+    /// A keeper whose events are being read by nobody but the test.
+    #[cfg(test)]
+    pub fn listening() -> BarKeeper {
+        let keeper = BarKeeper::new();
+        keeper.state().listening = true;
+        keeper
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake(&self) {
+        if let Some(mut wake) = self.wake.get() {
+            // A full pipe wakes as well.
+            let _ = wake.write(&[1]);
+        }
+    }
+
+    /// A Folio page is about to be drawn: the window it gets. The bars are
+    /// changed first, and the answer is what the window really is. `bar`: with
+    /// the Kindle's status bar over the header. `stock`: this page is for the
+    /// browser with its bars.
+    pub fn page(&self, config: &Config, bar: bool, stock: bool) -> Frame {
+        if !screen::enabled(config) {
+            return Frame::Stock;
+        }
+        let frame = self.page_on(config, bar, stock);
+        self.wake();
+        frame
+    }
+
+    fn page_on(&self, world: &dyn World, bar: bool, stock: bool) -> Frame {
+        let mut state = self.state();
+        let now = world.now();
+        state.page_asked(now);
+        if state.resting(now) {
+            // Bars that are owed come back through `tick`.
+            return Frame::Stock;
+        }
+        if stock || !state.listening || state.stopped {
+            state.give_back(world);
+            return Frame::Stock;
+        }
+        let (bars, frame) = if bar {
+            (Bars::Status, Frame::Bar)
+        } else {
+            (Bars::None, Frame::Full)
+        };
+        for attempt in 0..=WINDOW_TRIES {
+            if attempt > 0 {
+                world.pause(WINDOW_STEP);
+            }
+            match state.take(world, bars) {
+                Taken::Yes => return frame,
+                Taken::NoWindow => {}
+                Taken::No => return Frame::Stock,
+            }
+        }
+        state.settle();
+        state.note(Some("no browser window".to_string()));
+        Frame::Stock
+    }
+
+    /// The person leaves Folio by a button or a link of ours. A view of
+    /// Amazon's that comes to the front now is what was asked for.
+    pub fn leaving(&self) {
+        self.state().start = None;
+    }
+
+    /// A book is about to be opened; `saved`: the way back to Folio was left
+    /// in the Kindle's history for it. Said before the reader is launched, so
+    /// its events cannot come first.
+    pub fn opening(&self, saved: bool) {
+        let mut state = self.state();
+        state.start = None;
+        if saved {
+            state.way_back = WayBack::Saved;
+        }
+    }
+
+    /// The Kindle did not open it, and the way back has been taken out again.
+    pub fn not_opened(&self) {
+        self.state().way_back = WayBack::None;
+    }
+
+    /// Gives the browser its bars back now.
+    pub fn give_back(&self, config: &Config) {
+        self.state().give_back(config);
+        self.wake();
+    }
+
+    /// The daemon stops: the bars come back for good. True: the Kindle's
+    /// history still holds a way back to the page that ends with the daemon.
+    pub fn stop(&self, config: &Config) -> bool {
+        let mut state = self.state();
+        state.stopped = true;
+        state.give_back(config);
+        let left = state.way_back != WayBack::None;
+        drop(state);
+        self.wake();
+        left
+    }
+
+    fn stopped(&self) -> bool {
+        self.state().stopped
+    }
+
+    fn hears(&self) {
+        let mut state = self.state();
+        state.listening = true;
+        state.front = None;
+    }
+
+    /// The events have ended: nobody would notice that Folio is left.
+    fn deaf(&self, world: &dyn World) {
+        let mut state = self.state();
+        state.listening = false;
+        state.front = None;
+        state.start = None;
+        if !state.stopped {
+            state.left(world);
+        }
+    }
+
+    // ---- the listening thread ----
+
+    /// Starts listening, for the life of the daemon. `address` is Folio Home's.
+    /// Without the thread the pages stay the ones of `FULLSCREEN=0`.
+    pub fn listen(self: &Arc<Self>, config: &Config, address: String) {
+        if !screen::enabled(config) {
+            return;
+        }
+        // What an earlier daemon may have left; when it fails now, it is owed.
+        self.state().give_back(config);
+        let pipe = UnixStream::pair().and_then(|(ours, theirs)| {
+            ours.set_nonblocking(true)?;
+            theirs.set_nonblocking(true)?;
+            Ok((ours, theirs))
+        });
+        let started = pipe.and_then(|(ours, theirs)| {
+            let _ = self.wake.set(ours);
+            let (keeper, config) = (Arc::clone(self), config.clone());
+            std::thread::Builder::new()
+                .name("home-bars".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let spawn = || lipc::wait_browser_events(&config, CHILD_CAP.as_secs());
+                    let again = || open_again(&config, &address);
+                    run(&keeper, &config, &theirs, &spawn, &again, LISTEN_AGAIN);
+                })
+        });
+        if let Err(error) = started {
+            logln!("fullscreen: cannot listen to the Kindle's app events ({error}); the pages keep the browser's bars");
+        }
+    }
+
+    /// Works on what `source` brings until it ends, `until` has come or the
+    /// daemon stops. True: at least one event line came.
+    fn drive(
+        &self,
+        world: &dyn World,
+        source: &mut dyn Source,
+        open_again: &dyn Fn(),
+        until: Option<Instant>,
+    ) -> bool {
+        let mut lines = LineBuf::default();
+        let mut heard = false;
+        loop {
+            let now = world.now();
+            if until.is_some_and(|until| now >= until) {
+                return heard;
+            }
+            let next = {
+                let state = self.state();
+                if state.stopped {
+                    return heard;
+                }
+                [state.next(), until].into_iter().flatten().min()
+            };
+            let wait = next.map_or(IDLE, |at| at.saturating_duration_since(now));
+            let read = match source.poll(wait) {
+                Poll::Data(bytes) => lines.push(&bytes),
+                Poll::Timeout => Vec::new(),
+                Poll::Closed => return heard,
+            };
+            let again = {
+                let mut state = self.state();
+                if state.stopped {
+                    return heard;
+                }
+                for line in &read {
+                    heard = true;
+                    if let Some(event) = parse(line) {
+                        state.happened(world, event);
+                    }
+                }
+                state.tick(world);
+                std::mem::take(&mut state.open_again)
+            };
+            // Without the state: appmgrd may take its time, a page may not.
+            if again {
+                open_again();
+            }
+        }
+    }
+}
+
+/// The listening thread: one child after the other, until the daemon stops.
+fn run(
+    keeper: &BarKeeper,
+    world: &dyn World,
+    wake: &UnixStream,
+    spawn: &dyn Fn() -> Option<Child>,
+    open_again: &dyn Fn(),
+    listen_again: Duration,
+) {
+    let mut said = false;
+    while !keeper.stopped() {
+        if let Some(mut child) = spawn() {
+            if let Some(events) = child.stdout.take() {
+                keeper.hears();
+                let mut ears = Ears {
+                    events: Some(events.as_raw_fd()),
+                    wake,
+                };
+                if keeper.drive(world, &mut ears, open_again, None) {
+                    said = false;
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if keeper.stopped() {
+            return;
+        }
+        // Once, not every few seconds, when the child ends as soon as it has
+        // started.
+        if !said {
+            logln!("fullscreen: the Kindle's app events have ended; the pages keep the browser's bars until they are back");
+            said = true;
+        }
+        keeper.deaf(world);
+        // Bars that are owed are tried again meanwhile.
+        let until = after(world.now(), listen_again);
+        let mut ears = Ears { events: None, wake };
+        keeper.drive(world, &mut ears, open_again, Some(until));
+    }
+}
+
+/// Asks appmgrd for Folio once more, unless nothing may be opened right now.
+fn open_again(config: &Config, address: &str) {
+    if home::lipc_gate(config).is_err() {
+        return;
+    }
+    if lipc::open_browser(config, address) {
+        logln!("home: the starting browser covered Folio with Amazon's bookmarks; asked for Folio again");
+    } else {
+        logln!("home: the starting browser covered Folio, and the Kindle did not accept the request to go back");
+    }
+}
+
+/// The child's output and the wake of the Home thread, in one `poll(2)`.
+struct Ears<'a> {
+    /// `None`: there is no child to listen to at the moment.
+    events: Option<RawFd>,
+    wake: &'a UnixStream,
+}
+
+impl Source for Ears<'_> {
+    fn poll(&mut self, timeout: Duration) -> Poll {
+        let millis = timeout.as_millis().saturating_add(1).min(i32::MAX as u128) as libc::c_int;
+        let watch = |fd: RawFd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // poll(2) passes over a negative descriptor.
+        let mut watched = [watch(self.events.unwrap_or(-1)), watch(self.wake.as_raw_fd())];
+        // Safety: two initialised entries, and the count says two.
+        let ready = unsafe { libc::poll(watched.as_mut_ptr(), 2, millis) };
+        if ready <= 0 {
+            // Time, or a signal: the caller looks at the clock.
+            return Poll::Timeout;
+        }
+        let [events, wake] = watched;
+        if wake.revents != 0 {
+            let mut sink = [0u8; 64];
+            let mut pipe = self.wake;
+            while matches!(pipe.read(&mut sink), Ok(count) if count > 0) {}
+        }
+        if events.revents != 0 {
+            return FdSource::new(events.fd).poll(Duration::ZERO);
+        }
+        Poll::Timeout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    // ---- the lines ----
+
+    #[test]
+    fn the_lines_that_bear_on_the_bars_are_read_and_nothing_else() {
+        for (line, expected) in [
+            (FRONT_BROWSER, Some(Happened::Front(App::Browser))),
+            (r#"appActivating 1 "com.lab126.browser" """#, Some(Happened::Front(App::Browser))),
+            (FRONT_READER, Some(Happened::Front(App::Reader))),
+            (FRONT_LIBRARY, Some(Happened::Front(App::Kpp))),
+            (FRONT_SETTINGS, Some(Happened::Front(App::Other))),
+            (LOAD, Some(Happened::BrowserStarts)),
+            (UNLOAD, Some(Happened::BrowserEnds)),
+            (EXITED, Some(Happened::BrowserEnds)),
+            (
+                r#"1766241120.5 processExited "com.lab126.browser" 4711 0"#,
+                Some(Happened::BrowserEnds),
+            ),
+            (r#"appStateChange "com.lab126.browser" "go" 0 """#, None),
+            (r#"appStateChange "com.lab126.browser" "pause" 1 """#, None),
+            (r#"appStateChange "com.lab126.KPPMainApp" "pause" 1 "KPP_HOME""#, None),
+            (r#"appStateChange "com.lab126.KPPMainApp" "load" 1 """#, None),
+            (r#"appStateChange "com.lab126.booklet.reader" "unload" 1 """#, None),
+            (r#"processExited "com.lab126.something" 4711 0"#, None),
+            (r#"appStarted "com.lab126.browser" """#, None),
+            ("processExited", None),
+            ("appStateChange", None),
+            ("", None),
+        ] {
+            assert_eq!(parse(line), expected, "{line}");
+        }
+    }
+
+    // ---- whole evenings on a clock of their own ----
+
+    const FRONT_BROWSER: &str = r#"appStateChange "com.lab126.browser" "go" 1 """#;
+    const FRONT_READER: &str = r#"appStateChange "com.lab126.booklet.reader" "go" 1 """#;
+    const FRONT_LIBRARY: &str = r#"appStateChange "com.lab126.KPPMainApp" "go" 1 "KPP_LIBRARY""#;
+    const FRONT_SETTINGS: &str = r#"appStateChange "com.lab126.booklet.settings" "go" 1 """#;
+    const LOAD: &str = r#"appStateChange "com.lab126.browser" "load" 1 """#;
+    const UNLOAD: &str = r#"appStateChange "com.lab126.browser" "unload" 0 """#;
+    const EXITED: &str = r#"processExited "com.lab126.browser" 4711 0"#;
+
+    /// Something that happens at a moment of the story.
+    #[derive(Clone, Copy)]
+    enum Now {
+        /// A line of appmgrd's.
+        Says(&'static str),
+        /// A Folio page is asked for, and drawn for this window.
+        Page(Frame),
+        /// The handle of the header: the same with the Kindle's status bar.
+        PageWithBar(Frame),
+        /// A page for the browser with its bars (the device is paused).
+        StockPage,
+        /// Chromium writes its own title.
+        ChromiumTitles,
+        /// The browser's window is there, as a new process makes it.
+        WindowAppears,
+        WindowGoes,
+        /// The X server stops answering, or answers again.
+        XStalls(bool),
+        Opening,
+        Leaving,
+        /// The browser's window has these bars at this moment.
+        Shows(Bars),
+        /// Folio has been asked for again this often so far.
+        AskedAgain(u32),
+        /// The event child ends.
+        Ends,
+    }
+    use Now::*;
+
+    struct Play {
+        keeper: BarKeeper,
+        base: Instant,
+        /// Milliseconds since the story began.
+        clock: Cell<u64>,
+        /// The bars of the browser's window; `None`: there is no window.
+        window: Cell<Option<Bars>>,
+        stalled: Cell<bool>,
+        /// Every X conversation, by its moment.
+        conversations: RefCell<Vec<u64>>,
+        asked_again: Cell<u32>,
+        story: RefCell<VecDeque<(u64, Now)>>,
+    }
+
+    impl World for Play {
+        fn now(&self) -> Instant {
+            self.base + Duration::from_millis(self.clock.get())
+        }
+        fn pause(&self, wait: Duration) {
+            self.clock.set(self.clock.get() + wait.as_millis() as u64);
+        }
+        fn take(&self, bars: Bars) -> Result<Outcome, Problem> {
+            self.write(bars)
+        }
+        fn give_back(&self) -> Result<Outcome, Problem> {
+            self.write(Bars::Stock)
+        }
+    }
+
+    impl Play {
+        fn new(window: Option<Bars>, story: &[(u64, Now)]) -> Play {
+            Play {
+                keeper: BarKeeper::listening(),
+                base: Instant::now(),
+                clock: Cell::new(0),
+                window: Cell::new(window),
+                stalled: Cell::new(false),
+                conversations: RefCell::new(Vec::new()),
+                asked_again: Cell::new(0),
+                story: RefCell::new(story.iter().copied().collect()),
+            }
+        }
+
+        fn write(&self, bars: Bars) -> Result<Outcome, Problem> {
+            self.conversations.borrow_mut().push(self.clock.get());
+            if self.stalled.get() {
+                return Err(Problem::X("it does not answer".into()));
+            }
+            Ok(match self.window.get() {
+                None => Outcome::NoWindow,
+                Some(has) if has == bars => Outcome::Already,
+                Some(_) => {
+                    self.window.set(Some(bars));
+                    Outcome::Changed
+                }
+            })
+        }
+
+        /// The next moment of the story, when it lies within `timeout`.
+        fn step(&self, timeout: Duration) -> Poll {
+            let end = self.clock.get().saturating_add(timeout.as_millis() as u64);
+            let next = self.story.borrow().front().copied();
+            let Some((at, now)) = next.filter(|(at, _)| *at <= end) else {
+                self.clock.set(end);
+                return Poll::Timeout;
+            };
+            self.story.borrow_mut().pop_front();
+            self.clock.set(self.clock.get().max(at));
+            match now {
+                Says(line) => return Poll::Data(format!("{line}\n").into_bytes()),
+                Ends => return Poll::Closed,
+                Page(frame) => {
+                    assert_eq!(self.keeper.page_on(self, false, false), frame, "at {at} ms");
+                }
+                PageWithBar(frame) => {
+                    assert_eq!(self.keeper.page_on(self, true, false), frame, "at {at} ms");
+                }
+                StockPage => {
+                    assert_eq!(self.keeper.page_on(self, false, true), Frame::Stock, "at {at} ms");
+                }
+                ChromiumTitles | WindowAppears => self.window.set(Some(Bars::Stock)),
+                WindowGoes => self.window.set(None),
+                XStalls(stalled) => self.stalled.set(stalled),
+                Opening => self.keeper.opening(true),
+                Leaving => self.keeper.leaving(),
+                Shows(bars) => assert_eq!(self.window.get(), Some(bars), "at {at} ms"),
+                AskedAgain(times) => assert_eq!(self.asked_again.get(), times, "at {at} ms"),
+            }
+            Poll::Timeout
+        }
+    }
+
+    struct Story<'a>(&'a Play);
+
+    impl Source for Story<'_> {
+        fn poll(&mut self, timeout: Duration) -> Poll {
+            self.0.step(timeout)
+        }
+    }
+
+    /// Plays the story to its last moment, with a browser that has been
+    /// running for long.
+    fn play(story: &[(u64, Now)]) -> Play {
+        play_from(Some(Bars::Stock), story)
+    }
+
+    fn play_from(window: Option<Bars>, story: &[(u64, Now)]) -> Play {
+        assert!(story.windows(2).all(|pair| pair[0].0 <= pair[1].0), "out of order");
+        let play = Play::new(window, story);
+        let last = story.last().map_or(0, |(at, _)| *at);
+        let until = play.base + Duration::from_millis(last + 1);
+        let again = || play.asked_again.set(play.asked_again.get() + 1);
+        play.keeper.drive(&play, &mut Story(&play), &again, Some(until));
+        assert!(play.story.borrow().is_empty(), "the story was not played to its end");
+        play
+    }
+
+    const FULL: Now = Page(Frame::Full);
+    const AWAY: Now = Shows(Bars::None);
+    const BACK: Now = Shows(Bars::Stock);
+
+    // ---- the table ----
+
+    #[test]
+    fn another_app_in_front_gives_the_bars_back_at_once() {
+        for app in [FRONT_LIBRARY, FRONT_SETTINGS] {
+            play(&[(0, FULL), (100, AWAY), (20_000, AWAY), (20_001, Says(app)), (20_002, BACK)]);
+        }
+    }
+
+    #[test]
+    fn leaving_through_the_kindles_own_pull_down_gives_the_bars_back() {
+        play(&[
+            (0, FULL),
+            (9_000, PageWithBar(Frame::Bar)),
+            (9_100, Shows(Bars::Status)),
+            // The pull-down itself is no app; its settings are.
+            (20_000, Shows(Bars::Status)),
+            (20_001, Says(FRONT_SETTINGS)),
+            (20_002, BACK),
+            // A look-up from a book of Amazon's own library.
+            (60_000, Says(FRONT_LIBRARY)),
+            (70_000, Says(FRONT_READER)),
+            (90_000, Says(FRONT_BROWSER)),
+            (99_000, BACK),
+        ]);
+    }
+
+    #[test]
+    fn a_book_is_read_over_the_full_page_and_closes_onto_it() {
+        let play = play(&[
+            (0, FULL),
+            (10_000, Opening),
+            (10_050, FULL), // the answer to the tap, behind the reader
+            (11_500, Says(FRONT_READER)),
+            (11_600, AWAY),
+            (3_600_000, AWAY),
+            (3_600_010, Says(FRONT_BROWSER)),
+            (3_600_900, FULL),
+            (3_610_000, AWAY),
+        ]);
+        assert_eq!(play.keeper.state().way_back, WayBack::None, "the Kindle has used it");
+    }
+
+    #[test]
+    fn a_look_up_from_inside_the_book_has_the_browsers_bars_after_three_seconds() {
+        play(&[
+            (0, FULL),
+            (10_050, FULL),
+            (11_500, Says(FRONT_READER)),
+            (600_000, Says(FRONT_BROWSER)),
+            (602_900, AWAY),
+            (603_010, BACK),
+        ]);
+    }
+
+    #[test]
+    fn a_second_tap_while_the_book_opens_does_not_keep_the_bars_from_a_look_up() {
+        play(&[
+            (0, FULL),
+            (10_050, FULL),
+            (10_800, FULL), // the person taps Library on the page still showing
+            (11_500, Says(FRONT_READER)),
+            (600_000, Says(FRONT_BROWSER)),
+            (603_010, BACK),
+        ]);
+    }
+
+    #[test]
+    fn a_page_counts_from_shortly_before_the_browser_is_in_front() {
+        for before in [100, 1_400] {
+            play(&[
+                (0, Says(FRONT_LIBRARY)),
+                (20_000, FULL),
+                (20_000 + before, Says(FRONT_BROWSER)),
+                (30_000, AWAY),
+            ]);
+        }
+        play(&[
+            (0, Says(FRONT_LIBRARY)),
+            (20_000, FULL),
+            (21_700, Says(FRONT_BROWSER)),
+            (24_800, BACK),
+        ]);
+    }
+
+    #[test]
+    fn the_two_shapes_of_one_event_are_one_arrival() {
+        // The second line comes 1.6 s after the page: it must not count as a
+        // browser that came without one.
+        play(&[
+            (0, FULL),
+            (1_400, Says(FRONT_BROWSER)),
+            (1_600, Says(r#"appActivating 1 "com.lab126.browser" """#)),
+            (10_000, AWAY),
+        ]);
+    }
+
+    #[test]
+    fn a_cold_start_ends_in_full_screen_although_chromium_titles_its_window_again() {
+        // After a reboot, or after the browser's own Close.
+        for (page, title) in [(1_000, 1_150), (1_000, 1_700), (1_000, 3_500), (300, 900)] {
+            play_from(
+                None,
+                &[
+                    (0, Says(LOAD)),
+                    (100, Says(LOAD)),
+                    (200, WindowAppears),
+                    (page, FULL),
+                    (page + 1, Says(FRONT_BROWSER)),
+                    (title, ChromiumTitles),
+                    (page + 5_100, AWAY),
+                    (60_000, AWAY),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_that_comes_before_the_window_waits_for_it() {
+        play_from(None, &[(0, Says(LOAD)), (100, Page(Frame::Stock)), (900, WindowAppears)]);
+        // The window is there when the page asks for the third time.
+        let play = Play::new(None, &[]);
+        struct Late<'a>(&'a Play);
+        impl World for Late<'_> {
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn pause(&self, wait: Duration) {
+                self.0.pause(wait);
+                if self.0.clock.get() >= 200 {
+                    self.0.window.set(Some(Bars::Stock));
+                }
+            }
+            fn take(&self, bars: Bars) -> Result<Outcome, Problem> {
+                self.0.take(bars)
+            }
+            fn give_back(&self) -> Result<Outcome, Problem> {
+                self.0.give_back()
+            }
+        }
+        assert_eq!(play.keeper.page_on(&Late(&play), false, false), Frame::Full);
+        assert_eq!(play.window.get(), Some(Bars::None));
+    }
+
+    #[test]
+    fn a_title_that_chromium_writes_after_the_person_has_left_stays() {
+        play(&[
+            (0, FULL),
+            (100, Says(FRONT_LIBRARY)),
+            (200, BACK),
+            (6_000, BACK),
+        ]);
+    }
+
+    #[test]
+    fn a_cold_start_from_amazon_home_asks_for_folio_once_more_and_ends_there() {
+        play_from(
+            None,
+            &[
+                (0, Says(LOAD)),
+                (100, Says(LOAD)),
+                (200, WindowAppears),
+                (900, Says(FRONT_BROWSER)),
+                (1_000, FULL),
+                // The browser opens Amazon's bookmarks over the page.
+                (1_900, AskedAgain(0)),
+                (1_901, Says(FRONT_LIBRARY)),
+                (1_902, BACK),
+                (1_903, AskedAgain(1)),
+                (1_904, Says(r#"appActivating 1 "com.lab126.KPPMainApp" """#)),
+                (2_500, Says(FRONT_BROWSER)),
+                (2_600, FULL),
+                (12_000, AWAY),
+                // Once: what covers it now is the person's own doing.
+                (12_001, Says(FRONT_LIBRARY)),
+                (20_000, AskedAgain(1)),
+                (20_001, BACK),
+            ],
+        );
+        // The bookmarks can be faster than the page.
+        play_from(
+            Some(Bars::Stock),
+            &[
+                (0, Says(LOAD)),
+                (900, Says(FRONT_BROWSER)),
+                (1_000, Says(FRONT_LIBRARY)),
+                (1_100, AskedAgain(0)),
+                (1_300, FULL),
+                (1_400, AskedAgain(1)),
+            ],
+        );
+    }
+
+    #[test]
+    fn folio_is_asked_for_again_only_after_a_start_that_was_for_folio() {
+        // A browser started for something else: no Folio page was asked for.
+        play(&[
+            (0, FULL),
+            (10_000, Says(LOAD)),
+            (11_000, Says(FRONT_BROWSER)),
+            (12_000, Says(FRONT_LIBRARY)),
+            (30_000, AskedAgain(0)),
+        ]);
+        // The same process coming to the front again.
+        play(&[
+            (0, Says(FRONT_BROWSER)),
+            (100, FULL),
+            (1_000, Says(FRONT_LIBRARY)),
+            (30_000, AskedAgain(0)),
+        ]);
+        // More than four seconds later it is the person who leaves.
+        play(&[
+            (0, Says(LOAD)),
+            (1_000, Says(FRONT_BROWSER)),
+            (1_100, FULL),
+            (5_200, Says(FRONT_LIBRARY)),
+            (30_000, AskedAgain(0)),
+        ]);
+        // And sooner too, after Close, a link or a book: the Library passes
+        // by before the reader comes.
+        for tap in [Leaving, Opening] {
+            play(&[
+                (0, Says(LOAD)),
+                (1_000, Says(FRONT_BROWSER)),
+                (1_100, FULL),
+                (3_000, tap),
+                (3_500, Says(FRONT_LIBRARY)),
+                (30_000, AskedAgain(0)),
+            ]);
+        }
+    }
+
+    #[test]
+    fn a_stalled_x_server_gets_no_more_pages_but_gives_the_bars_back_when_it_answers() {
+        // The page before was full; the next one meets the stall.
+        let play = play(&[
+            (0, FULL),
+            (10_000, XStalls(true)),
+            (10_001, Page(Frame::Stock)),
+            (10_002, AWAY),
+            (12_500, AWAY),
+            (15_000, XStalls(false)),
+            (17_100, BACK),
+            // Pages do not try for a minute after the last failure (14 s),
+            // and nothing is owed any more.
+            (30_000, Page(Frame::Stock)),
+            (30_001, BACK),
+            (74_100, FULL),
+            (74_200, AWAY),
+        ]);
+        let asked: Vec<u64> = play
+            .conversations
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|at| (10_001..74_000).contains(at))
+            .collect();
+        assert_eq!(asked, vec![10_001, 12_001, 14_001, 16_001]);
+    }
+
+    #[test]
+    fn bars_that_could_not_be_given_back_are_tried_again_every_two_seconds() {
+        // Another app came to the front while X stood still.
+        play(&[
+            (0, FULL),
+            (20_000, XStalls(true)),
+            (20_001, Says(FRONT_LIBRARY)),
+            (25_000, AWAY),
+            (25_001, XStalls(false)),
+            (27_100, BACK),
+        ]);
+        // The stall meets one of the looks after a page.
+        play(&[
+            (0, FULL),
+            (400, XStalls(true)),
+            (900, AWAY),
+            (901, XStalls(false)),
+            (3_000, BACK),
+        ]);
+    }
+
+    #[test]
+    fn the_end_of_the_browser_leaves_nothing_to_do_and_its_next_start_begins_afresh() {
+        for end in [UNLOAD, EXITED] {
+            let play = play(&[
+                (0, FULL),
+                (9_000, Says(end)),
+                (9_010, WindowGoes),
+                (20_000, Says(LOAD)),
+                (20_100, WindowAppears),
+                (20_900, Says(FRONT_BROWSER)),
+                (30_000, BACK), // it shows some other site
+            ]);
+            assert!(
+                play.conversations.borrow().iter().all(|at| *at < 9_000),
+                "nothing was asked of X: {:?}",
+                play.conversations.borrow()
+            );
+        }
+    }
+
+    #[test]
+    fn a_wake_after_sleep_changes_nothing() {
+        // appmgrd says nothing, and X is not asked for anything either.
+        let play = play(&[(0, FULL), (28_800_000, AWAY)]);
+        assert!(play.conversations.borrow().iter().all(|at| *at <= 5_000));
+    }
+
+    #[test]
+    fn a_device_that_is_paused_gets_the_bars_back_with_its_next_page() {
+        play(&[(0, FULL), (400, StockPage), (401, BACK), (9_000, BACK), (9_001, FULL), (9_002, AWAY)]);
+    }
+
+    #[test]
+    fn while_the_events_are_not_heard_no_page_is_full_and_the_bars_are_back() {
+        let play = play(&[(0, FULL), (20_000, AWAY), (20_001, Ends)]);
+        play.keeper.deaf(&play);
+        assert_eq!(play.window.get(), Some(Bars::Stock));
+        assert_eq!(play.keeper.page_on(&play, false, false), Frame::Stock);
+        play.keeper.hears();
+        assert_eq!(play.keeper.page_on(&play, false, false), Frame::Full);
+    }
+
+    #[test]
+    fn after_the_stop_no_page_takes_the_bars_away_again() {
+        let play = play(&[(0, FULL)]);
+        play.keeper.state().stopped = true;
+        assert_eq!(play.keeper.page_on(&play, false, false), Frame::Stock);
+        assert_eq!(play.window.get(), Some(Bars::Stock));
+    }
+
+    #[test]
+    fn a_title_that_is_not_ours_does_not_count_as_the_end_of_a_trouble() {
+        // `Already` comes from a window with a title screen.rs does not know,
+        // too: only a written title says that it works again.
+        let mut state = State::new();
+        state.trouble = Some("the browser's window has an unknown title".into());
+        let play = play(&[]);
+        state.give_back(&play);
+        assert!(state.trouble.is_some());
+        play.window.set(Some(Bars::None));
+        state.give_back(&play);
+        assert_eq!(state.trouble, None);
+    }
+
+    // ---- the thread and its child ----
+
+    use crate::screen::fake::FakeX;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("not within 5 s: {what}");
+    }
+
+    /// A stand-in for `lipc-wait-event` that prints what is put into `says`
+    /// and ends when `ends` exists.
+    struct FakeChild {
+        dir: PathBuf,
+    }
+
+    impl FakeChild {
+        fn new(tag: &str) -> FakeChild {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("kindled-bars-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let at = dir.display();
+            let script = dir.join("lipc-wait-event");
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho $$ >> '{at}/pids'\nwhile [ ! -e '{at}/ends' ]; do\n\
+                     if mv '{at}/says' '{at}/said' 2>/dev/null; then cat '{at}/said'; fi\n\
+                     sleep 0.02\ndone\nrm '{at}/ends'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            FakeChild { dir }
+        }
+
+        fn spawn(&self) -> Option<Child> {
+            // A just-written script can briefly be "text file busy" when
+            // another test forks at the same moment.
+            (0..40).find_map(|_| {
+                lipc::spawn_wait_event(&self.dir.join("lipc-wait-event").display().to_string(), 60)
+                    .or_else(|| {
+                        std::thread::sleep(Duration::from_millis(25));
+                        None
+                    })
+            })
+        }
+
+        fn says(&self, line: &str) {
+            // Whole or not at all: the script takes the file away by its name.
+            fs::write(self.dir.join("draft"), format!("{line}\n")).unwrap();
+            fs::rename(self.dir.join("draft"), self.dir.join("says")).unwrap();
+        }
+
+        fn ends(&self) {
+            fs::write(self.dir.join("ends"), b"").unwrap();
+        }
+
+        fn started(&self) -> Vec<i32> {
+            fs::read_to_string(self.dir.join("pids"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.parse().ok())
+                .collect()
+        }
+    }
+
+    impl Drop for FakeChild {
+        fn drop(&mut self) {
+            for pid in self.started() {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Ends the thread however the test ends: a scope waits for its threads.
+    struct StopAtEnd<'a>(&'a BarKeeper);
+
+    impl Drop for StopAtEnd<'_> {
+        fn drop(&mut self) {
+            self.0.state().stopped = true;
+            self.0.wake();
+        }
+    }
+
+    #[test]
+    fn the_events_of_the_child_reach_the_screen_and_a_child_that_dies_is_replaced() {
+        let x = FakeX::with_browser();
+        let mut config = Config::defaults(
+            "http://h:1",
+            std::path::Path::new("/x"),
+            std::path::Path::new("/x/d"),
+        );
+        (config.home, config.lipc, config.fullscreen) = (true, true, true);
+        config.x_socket = x.socket();
+        let child = FakeChild::new("thread");
+        let keeper = BarKeeper::new();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        keeper.wake.set(ours).unwrap();
+        // Nobody listens yet: the page is the browser's own size.
+        assert_eq!(keeper.page(&config, false, false), Frame::Stock);
+
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    &keeper,
+                    &config,
+                    &theirs,
+                    &|| child.spawn(),
+                    &|| {},
+                    Duration::from_millis(300),
+                );
+                over.store(true, Ordering::SeqCst);
+            });
+            let _stop = StopAtEnd(&keeper);
+            wait_until("the first child", || keeper.state().listening);
+            assert_eq!(keeper.page(&config, false, false), Frame::Full);
+            // The look after the page needs no event: the page woke the thread.
+            x.set_title("L:A_N:application_PC:TS_ID:com.lab126.browser_WT:true");
+            wait_until("the title is looked at again", || x.shown() == Some(Bars::None));
+            child.says(FRONT_SETTINGS);
+            wait_until("the bars after an event", || x.shown() == Some(Bars::Stock));
+
+            assert_eq!(keeper.page(&config, false, false), Frame::Full);
+            child.ends();
+            wait_until("the bars after the end of the child", || {
+                x.shown() == Some(Bars::Stock)
+            });
+            wait_until("the second child", || {
+                child.started().len() == 2 && keeper.state().listening
+            });
+            assert_eq!(keeper.page(&config, false, false), Frame::Full);
+
+            // The daemon stops: the bars are back, the thread and its child end.
+            assert!(!keeper.stop(&config));
+            assert_eq!(x.shown(), Some(Bars::Stock));
+            wait_until("the end of the thread", || over.load(Ordering::SeqCst));
+            for pid in child.started() {
+                assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "child {pid} lives on");
+            }
+        });
+    }
+}

@@ -258,12 +258,18 @@ impl Params {
         if self.bp > 1 {
             extra.push(format!("bp={}", self.bp));
         }
-        let q = if api::takes_query(&self.k) || !self.b.is_empty() || self.k == "front" {
+        cat_href(token, &self.k, self.p, self.kept_q(), &extra)
+    }
+
+    /// The search words, where this page has a use for them: a search, the
+    /// front (they stay in its field) and a page opened from a list, which
+    /// may be a search.
+    fn kept_q(&self) -> &str {
+        if api::takes_query(&self.k) || !self.b.is_empty() || self.k == "front" {
             self.q.as_str()
         } else {
             ""
-        };
-        cat_href(token, &self.k, self.p, q, &extra)
+        }
     }
 
     /// This page again for the next waiting round: the notice that came with
@@ -662,21 +668,32 @@ fn title_chip(model: &PageModel) -> String {
     }
 }
 
-/// The fields by which the header's handle finds this screen again: its key,
-/// its page and, where the key takes them, the search words (the front keeps
-/// them in its field).
+/// The fields by which the header's handle finds this very screen again:
+/// what `Params::plain_href` says of it, so the list it was opened from and
+/// the remove question come back too.
 fn hidden_screen(params: &Params) -> String {
     let mut out = hidden("k", &params.k);
     out.push_str(&hidden("p", &params.p.to_string()));
-    if !params.q.is_empty() && (api::takes_query(&params.k) || params.k == "front") {
-        out.push_str(&hidden("q", &params.q));
+    let q = params.kept_q();
+    if !q.is_empty() {
+        out.push_str(&hidden("q", q));
+    }
+    if !params.b.is_empty() {
+        out.push_str(&hidden("b", &params.b));
+    }
+    if params.bp > 1 {
+        out.push_str(&hidden("bp", &params.bp.to_string()));
+    }
+    if params.confirm {
+        out.push_str(&hidden("c", "rm"));
     }
     out
 }
 
 /// The whole document around a body, with the band that applies to `params`.
-/// Every address in it is the plain one: the Kindle's status bar is asked for
-/// by the handle and leaves with the next page.
+/// A page under the Kindle's status bar refreshes itself with the bar still
+/// there (`bar=1`): the bar stays until the person taps. Every address they
+/// can tap is the plain one.
 fn document(
     model: &PageModel,
     params: &Params,
@@ -689,8 +706,13 @@ fn document(
     out.push_str("<!doctype html>\n<html lang='en'>\n<head>\n<meta charset='utf-8'>\n");
     out.push_str("<meta name='viewport' content='width=device-width, initial-scale=1'>\n");
     if let Some((secs, url)) = refresh {
+        let bar = match model.frame {
+            Frame::Bar if url.contains('?') => "&amp;bar=1",
+            Frame::Bar => "?bar=1",
+            Frame::Stock | Frame::Full => "",
+        };
         out.push_str(&format!(
-            "<meta http-equiv='refresh' content='{secs};url={url}'>\n"
+            "<meta http-equiv='refresh' content='{secs};url={url}{bar}'>\n"
         ));
     }
     out.push_str("<title>Folio catalog</title>\n<style>");
@@ -843,6 +865,12 @@ fn hidden_origin(id: &str, origin: &Origin) -> String {
     out
 }
 
+/// `Previous` and `Next`, by page number alone. The server counts pages of 9
+/// rows for a page in full screen and of 8 for the stock window, so when the
+/// window changes between two pages of a list (sync paused or resumed in the
+/// middle of it) the next one starts a few rows further on or back: page 3
+/// starts at row 19 instead of 17. That is rare, `Previous` shows the rows
+/// that were passed over, and it is accepted.
 fn pager(token: &str, key: &str, page: usize, pages: usize, q: &str, carry: &[String]) -> String {
     if pages <= 1 {
         return String::new();
@@ -3430,10 +3458,30 @@ mod tests {
         let list = render_screen(&bar, &facts(), &params("k=new&p=3&q=varga"), &nine_rows());
         assert_eq!(handle_screen(&list), params("k=new&p=3"));
         assert_eq!(veil(&list), format!("/{TOKEN}/cat?k=new&amp;p=3"));
-        // The removal question is asked again, not answered or dropped.
+        // A book page comes back with the list it was opened from, so its
+        // Back still leads to that page of it, search words included.
         let open = screen(fixture!("book-on-device.json"));
-        let confirm = render_screen(&bar, &facts(), &params(&format!("k=book:{ID}&c=rm")), &open);
-        assert_eq!(veil(&confirm), format!("/{TOKEN}/cat?k=book:{ID}&amp;c=rm"));
+        let from_search = format!("k=book:{ID}&b=search&bp=2&q={}", api::encode_query(evil));
+        let page = render_screen(&bar, &facts(), &params(&from_search), &open);
+        assert!(!page.contains("<script") && !page.contains('"'), "{page}");
+        assert_eq!(handle_screen(&page), params(&from_search));
+        assert_eq!(
+            veil(&page),
+            format!("/{TOKEN}/cat?k=book:{ID}&amp;q={}&amp;b=search&amp;bp=2", api::encode_query(evil))
+        );
+        let from_library = format!("k=book:{ID}&b=lib:all.title&bp=2");
+        let page = render_screen(&bar, &facts(), &params(&from_library), &open);
+        assert_eq!(handle_screen(&page), params(&from_library));
+        // The removal question is asked again, not answered or dropped.
+        let question = format!("k=book:{ID}&c=rm&b=new&bp=2");
+        let confirm = render_screen(&bar, &facts(), &params(&question), &open);
+        assert!(confirm.contains("from this Kindle?</h1>"));
+        assert_eq!(handle_screen(&confirm), params(&question));
+        assert_eq!(veil(&confirm), format!("/{TOKEN}/cat?k=book:{ID}&amp;c=rm&amp;b=new&amp;bp=2"));
+        // An answer that was read and the count of refreshes stay behind.
+        let page = render_screen(&bar, &facts(), &params(&format!("k=book:{ID}&r=3&n=busy")), &open);
+        assert_eq!(handle_screen(&page), params(&format!("k=book:{ID}")));
+        assert_eq!(veil(&page), format!("/{TOKEN}/cat?k=book:{ID}"));
         // Without the status bar nothing lies over the page.
         let full = in_frame(&snapshot_model(), Frame::Full);
         let page = render_screen(&full, &facts(), &params("k=new"), &nine_rows());
@@ -3441,15 +3489,25 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_refreshes_itself_asks_for_the_plain_page() {
-        let bar = in_frame(&fixture_model(), Frame::Bar);
-        let waiting = render_waiting(&bar, &params("k=new&w=1&bar=1"));
-        assert!(waiting.contains(&format!("content='2;url=/{TOKEN}/cat?k=new&amp;w=2'")), "{waiting}");
+    fn the_status_bar_stays_through_the_refreshes_of_a_page_until_the_person_taps() {
         let queued = screen(fixture!("book-queued.json"));
         let id = queued_id();
-        let page = render_screen(&bar, &facts(), &params(&format!("k=book:{id}&r=3&bar=1")), &queued);
-        assert!(page.contains(&format!("content='20;url=/{TOKEN}/cat?k=book:{id}&amp;r=4'")), "{page}");
-        assert!(!waiting.contains("bar=1") && !page.contains("bar=1"));
+        let waiting_book = params(&format!("k=book:{id}&r=3&bar=1"));
+        let bar = in_frame(&fixture_model(), Frame::Bar);
+        let waiting = render_waiting(&bar, &params("k=new&w=1&bar=1"));
+        assert!(waiting.contains(&format!("content='2;url=/{TOKEN}/cat?k=new&amp;w=2&amp;bar=1'")), "{waiting}");
+        let page = render_screen(&bar, &facts(), &waiting_book, &queued);
+        assert!(page.contains(&format!("content='20;url=/{TOKEN}/cat?k=book:{id}&amp;r=4&amp;bar=1'")), "{page}");
+        let front = render_screen(&bar, &facts(), &params("n=wait"), &screen(fixture!("front.json")));
+        assert!(front.contains(&format!("content='2;url=/{TOKEN}/cat?bar=1'")), "{front}");
+        // Nothing that can be tapped asks for the bar again.
+        for page in [&waiting, &page, &front] {
+            assert_eq!(page.matches("bar=1").count(), 1, "{page}");
+        }
+        // A page without the bar does not ask for it.
+        let full = in_frame(&fixture_model(), Frame::Full);
+        assert!(!render_waiting(&full, &params("k=new&w=1")).contains("bar=1"));
+        assert!(!render_screen(&full, &facts(), &waiting_book, &queued).contains("bar=1"));
     }
 
     #[test]

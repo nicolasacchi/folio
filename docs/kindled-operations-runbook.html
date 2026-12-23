@@ -562,7 +562,9 @@ grep -cE '[0-9a-f]{64}' kindled.log                                         # 0:
   close the book: it returns. Open the dictionary, a footnote or the in-book
   menu: no return while still reading (U11). <code>ps | grep
   lipc-wait-event</code> shows at most one process while reading and none after
-  the return; <code>./kindled stop</code> while reading leaves none.
+  the return; <code>./kindled stop</code> while reading leaves none. (With
+  <a href="#stage-fullscreen">full screen</a> on there is one more, for as long as
+  the daemon runs.)
   <strong>Back:</strong> <code>HOME_RETURN=0</code> and restart.</li>
   <li id="home-r10"><strong>R10 &mdash; the launcher.</strong>
   <code>./kindled home install-launcher</code> (or KUAL). <strong>Check:</strong>
@@ -1094,9 +1096,14 @@ header of its own: the reader's name on the left, a small handle in the middle t
 lays the Kindle's status bar over the header, and <em>Close</em> on the right. It
 is the same browser: kindled rewrites the title of its window through the Kindle's
 local X server, and the window manager lays the window out again. Nothing is
-written to disk. <strong>With <code>FULLSCREEN=0</code> (the default) no socket is
-opened, no helper process runs and every page is the one drawn for the browser
-with its bars.</strong></p>
+written to disk. Two parts give the bars back. The <em>keeper</em>, a thread of the
+daemon, follows the Kindle's application events through a <code>lipc-wait-event</code>
+process of its own: when another application than the browser and the stock reader
+comes to the front, or the browser without a Folio page, the bars return. The
+<em>guard</em>, a small process <code>kindled screen-guard</code>, does it when the
+daemon dies. <strong>With <code>FULLSCREEN=0</code> (the default) no socket is
+opened, neither process runs and every page is the one drawn for the browser with
+its bars.</strong></p>
 <p><strong>What this rests on was measured on the Paperwhite 12 (firmware
 5.18.5.0.1) on 2026-12-23, by hand:</strong> the window manager reads the window's
 title and follows a change at once; the three titles below and the sizes that go
@@ -1105,8 +1112,17 @@ and closed, a visit to the Kindle's home screen, sleep and wake; a new browser
 process starts with the stock title; <code>saveContextToView</code>, set just before
 a book is opened, makes closing it land on the browser directly;
 <code>startView</code> shows the Kindle's home screen and leaves the browser and its
-title as they are. <strong>Steps F0 to F12 have not been run.</strong> Take each
-step once, in order, and stop at the first failed check.
+title as they are. <strong>Seen there the same day with a trial build of
+0.8.0:</strong> every main page (F2, F3); the handle, and the tap that takes the
+status bar away (F4); <em>Close</em> and the way back by the icon, also right after
+<em>Sync now</em> (F5); a link on More and the browser's back arrow (F6); a book
+closed straight onto Folio Home (F7); a look-up from inside a book, with the bars
+back after about 4&nbsp;s (F8); the keyboard and a search (F9); sleep and wake (F10);
+<code>PAUSE</code>, and <code>kill -9</code> of the daemon with the bars back within
+2&nbsp;s (F11 a and b). That build had no keeper yet. <strong>Not seen yet:</strong>
+a browser that was not running (F10), leaving through the Kindle's pull-down (F4),
+<code>kindled stop</code> (F11 c and d), and switching off (F12). Take each step
+once, in order, and stop at the first failed check.
 <strong>Before anything:</strong> <a href="#stage-10">Folio Home</a> works on this
 Kindle with <code>LIPC=1</code> and <code>HOME_RETURN=1</code>, its
 <a href="#home-r10">launcher</a> is installed, <a href="#stage-catalog">the
@@ -1142,7 +1158,7 @@ says more only where there is more to it.</p>
 ./kindled home status | grep 'full screen'
 ps | grep '[s]creen-guard'                               # must print nothing</pre>
   <strong>Pass when:</strong> <code>doctor</code> says that <code>fullscreen</code>
-  is off and <code>home status</code> prints <code>full screen: off</code>; Home,
+  is off and <code>home status</code> prints <code>full screen:   off</code>; Home,
   Library, More and the catalog look exactly like the screenshots from before, with
   bars; one sync pass is clean. <strong>Back:</strong>
   <a href="#rollback">Rollback</a>.</li>
@@ -1152,13 +1168,16 @@ ps | grep '[s]creen-guard'                               # must print nothing</p
   sync</em>).
 <pre>./kindled doctor | grep -i fullscreen
 ./kindled home status | grep 'full screen'
-grep -i 'fullscreen\|full screen' kindled.log | tail -n 3
-ps | grep '[s]creen-guard'</pre>
-  <strong>Pass when:</strong> <code>doctor</code> says that full screen is on and
-  that the X socket is there; <code>home status</code> prints <code>full screen:
-  on</code>; the log has a line with <code>ENABLED</code> for it, and none saying
-  that it is off for this run; <code>ps</code> shows exactly one
-  <code>screen-guard</code>; after one pass the device page in Folio lists
+grep "fullscreen:\|browser's bars" kindled.log | tail -n 5
+ps | grep '[s]creen-guard'
+ps | grep '[l]ipc-wait-event'</pre>
+  <strong>Pass when:</strong> <code>doctor</code> prints <code>on: the X socket is
+  there</code>; <code>home status</code> prints <code>full screen:   on</code>; the log
+  has <code>fullscreen: ENABLED (FULLSCREEN=1)</code> and, since this start, neither
+  <code>off until the next start</code> nor <code>the browser's bars could not be
+  changed (…)</code>; <code>ps</code> shows exactly one <code>screen-guard</code> and,
+  with no book open, exactly one <code>lipc-wait-event</code>; after one pass the
+  device page in Folio lists
   <code>fullscreen</code> among the daemon's features. If <code>doctor</code> names
   something that is needed (<code>HOME=1</code>, <code>LIPC=1</code>) or finds no X
   socket, stop here: the pages stay as they were in F0.</li>
@@ -1168,16 +1187,18 @@ ps | grep '[s]creen-guard'</pre>
   bar or a status bar; its header has the reader's name on the left (with two or more
   readers), the handle in the middle and <em>Close</em> on the right; the bar sits on
   the bottom edge; nothing scrolls and nothing is cut; the state is
-  &ldquo;full&rdquo;. Note whether the page is first seen small and then grows, and
-  take a screenshot.</li>
+  &ldquo;full&rdquo;. When the browser was not running before, the page may be seen
+  with bars for a moment; step F10 is about that. Take a screenshot.</li>
   <li id="fullscreen-f3"><strong>F3 &mdash; every page.</strong> Open each once:
   Library (each tab and page), Who's reading, More, the catalog's front, a grid, a
   list, a book page with a long description, notes, a search. Then turn Wi-Fi off and
   open a catalog screen for the problem page; turn it on again.
   <strong>Pass when:</strong> every page is full and has the same header; the reader's
   name stands only there and not a second time in the page; a list has nine rows, the
-  front up to six books; no text is clipped and nothing scrolls, also with a grey band
-  under the header; the state is &ldquo;full&rdquo; after each. In the server log the
+  front up to six books; no text is clipped and nothing scrolls, also with a black band
+  (a notice) under the header; the state is &ldquo;full&rdquo; after each. A grey band
+  means that kindled is paused or the firmware is not accepted, and such a page always
+  has the browser's bars. In the server log the
   catalog's screen requests carry <code>rows=9</code>. Take a screenshot of
   each.</li>
   <li id="fullscreen-f4"><strong>F4 &mdash; the handle.</strong> On Home tap the handle.
@@ -1187,12 +1208,20 @@ ps | grep '[s]creen-guard'</pre>
   the clock and the battery lies over the header and nothing below it moves
   (<code>PC:TN</code>); the pull-down opens and works; the tap on the page takes the
   bar away and does <em>not</em> open the book; the page is the one it was, with the
-  same tab, page number and search, and full again (<code>PC:N_</code>).</li>
+  same tab, page number and search, and the same way back, and full again
+  (<code>PC:N_</code>). <strong>Then leave through the pull-down</strong> <em>(not seen
+  yet)</em>: tap the handle, pull the menu down, open the Kindle's settings, and go on
+  to its home screen. <strong>Pass when:</strong> <code>xwininfo</code> gives the
+  browser's window the stock size as soon as the settings are in front, and the Folio
+  icon brings Home back, full.</li>
   <li id="fullscreen-f5"><strong>F5 &mdash; Close, and back through the icon.</strong>
   Tap <em>Close</em>. Run the <code>xwininfo</code> command. Then open the Kindle's
   library and tap the Folio icon. <strong>Pass when:</strong> the Kindle's own home
   screen appears; the browser's window behind it is no longer 1272x1696; the icon
-  brings Home back, full. If the page says &ldquo;Could not leave Folio.&rdquo;
+  brings Home back, full. Once more with <em>Sync now</em> first and <em>Close</em>
+  right after it: 20&nbsp;s later the window still has the stock size (the page's own
+  refresh does not take the bars away again). If the page says &ldquo;Could not leave
+  Folio.&rdquo;
   instead, it has the browser's bars: leave with the ✕, and write down what
   <code>kindled.log</code> says. <strong>Back</strong> to the Kindle's home screen from
   the shell, whatever is shown:
@@ -1200,16 +1229,16 @@ ps | grep '[s]creen-guard'</pre>
   <li id="fullscreen-f6"><strong>F6 &mdash; a link on More.</strong> Open More and tap a
   link. Then go back to Folio with the browser's back arrow; once more with the Folio
   icon. <strong>Pass when:</strong> the site opens with the address bar, the back arrow
-  and the ✕ (&ldquo;with bars&rdquo;); the next Folio page is full again. Note what
-  the back arrow shows first: a page the browser kept, or a new one from
-  kindled.</li>
+  and the ✕ (&ldquo;with bars&rdquo;); the back arrow and the icon each lead to a Folio
+  page that is full again.</li>
   <li id="fullscreen-f7"><strong>F7 &mdash; a book opened and closed.</strong> Open a
   book from Home, read a page, run the <code>xwininfo</code> command, close the book.
   Do it once more with a book from the Library and one from the catalog.
 <pre>tail -n 5 kindled.log
-ps | grep '[l]ipc-wait-event'                            # nothing once the book is closed</pre>
+ps | grep '[l]ipc-wait-event'                            # two while the book is open, one once it is closed</pre>
   <strong>Pass when:</strong> the reader looks as it always does; the browser's window
-  behind it is still 1272x1696; closing the book lands on Folio Home, full, without
+  behind it is still 1272x1696, which is intended: the bars stay away behind an open
+  book; closing the book lands on Folio Home, full, without
   the Kindle's library in between; <code>kindled.log</code> says <code>the browser came
   back by itself</code>. If the library does appear first and Folio Home follows, the
   Kindle did not take the direct return and the watcher did it: note it. With
@@ -1219,8 +1248,8 @@ ps | grep '[l]ipc-wait-event'                            # nothing once the book
   <li id="fullscreen-f8"><strong>F8 &mdash; a look-up from inside a book.</strong> In a
   book opened from Folio, press on a word and open its Wikipedia article in the
   browser. Wait five seconds and run the two commands. Go back to the book, turn a
-  page, close it. <strong>Pass when:</strong> the article has the browser's bars within
-  about three seconds (&ldquo;with bars&rdquo;) and can be left like any site; the book
+  page, close it. <strong>Pass when:</strong> the article has the browser's bars after
+  about four seconds (&ldquo;with bars&rdquo;) and can be left like any site; the book
   is where it was. Write down where closing the book lands afterwards: the return
   counts once for each book opened, and the look-up may have used it up. If it lands on the
   Kindle's library, the Folio icon brings Home back, full. A look-up that only shows a
@@ -1232,27 +1261,40 @@ ps | grep '[l]ipc-wait-event'                            # nothing once the book
   the page its full height back.</li>
   <li id="fullscreen-f10"><strong>F10 &mdash; sleep, wake, and a new browser.</strong> With
   Home on the screen press the power button, wait ten minutes, wake the Kindle and tap
-  Library. Then open a link on More, close the browser with its ✕, look at the list of
-  windows and tap the Folio icon.
-<pre>DISPLAY=:0 xwininfo -root -tree | grep chromium-kindle  # after the ✕, and again after the icon</pre>
-  <strong>Pass when:</strong> after waking, the page is full and answers; after the
-  ✕ the browser's window is gone or has the stock size; the icon starts the browser
-  again and Home is full. A short moment with bars, while the new browser starts, is
-  expected.</li>
+  Library. <strong>Pass when:</strong> the page is full and answers.
+  <strong>Then a browser that is not running</strong> <em>(not seen yet)</em>: open a link
+  on More, close the browser with its ✕, and tap the Folio icon. Do the same from the
+  Kindle's home screen with <code>./kindled home open</code>, and once after a restart
+  of the Kindle. Each time touch nothing for ten seconds after Home appears, then:
+<pre>DISPLAY=:0 xwininfo -root -tree | grep chromium-kindle  # after the ✕, and 10 s after Home appears</pre>
+  <strong>Pass when:</strong> after the ✕ the browser's window is gone or has the stock
+  size; ten seconds after the start Home is in front and full, without a tap. A moment
+  with bars is expected, because the starting browser puts them back once and the
+  keeper takes them away again. The Kindle's bookmarks may show for a moment too, but
+  must not stay in front.</li>
   <li id="fullscreen-f11"><strong>F11 &mdash; the bars come back when kindled does not
-  answer.</strong> Three ways, each with Home full on the screen at the start.
+  answer.</strong> Four ways; a to c with Home full on the screen at the start.
   <br><strong>a. Paused.</strong>
 <pre>touch /mnt/us/privatecloud/PAUSE     # then tap Library: the page has the browser's bars and says why
 rm /mnt/us/privatecloud/PAUSE        # then tap Home: full again</pre>
   <strong>b. Killed.</strong>
-<pre>kill -9 "$(cat /var/run/kindled-daemon.lock)"; sleep 2      # the daemon's pid; /tmp/kindled-daemon.lock where /var/run is read-only
+<pre>kill -9 "$(cat /var/run/kindled-daemon.lock)"; sleep 2      # /tmp/kindled-daemon.lock where /var/run cannot be written
 lipc-get-prop com.lab126.winmgr getActiveAppTitle          # PC:TS_
-ps | grep '[s]creen-guard'                                 # nothing: the guard has done its work and ended</pre>
-  <strong>c. Stopped.</strong> Start the daemon again with the Folio icon, then
+ps | grep '[s]creen-guard\|[l]ipc-wait-event'              # nothing: the guard has done its work, and the event reader ends too</pre>
+  Take the pid from that file, which holds the daemon's alone. <code>pidof kindled</code>
+  finds the guard as well on this Kindle, and <code>kill -9</code> of both leaves
+  nobody to give the bars back until the daemon is started again.
+  <br><strong>c. Stopped</strong> <em>(not seen yet)</em><strong>.</strong> Start the
+  daemon again with the Folio icon, then
 <pre>./kindled stop; echo $?                                    # 0
 lipc-get-prop com.lab126.winmgr getActiveAppTitle          # PC:TS_
-ps | grep '[s]creen-guard'                                 # nothing</pre>
-  <strong>Pass when:</strong> each time the browser has its address bar and its ✕
+ps | grep '[s]creen-guard\|[l]ipc-wait-event'              # nothing</pre>
+  <strong>d. Stopped while a book is open</strong> <em>(not seen yet)</em><strong>.</strong>
+  Start the daemon again, open a book from Home, run <code>./kindled stop</code>, close
+  the book: the Kindle's library appears, not a page that cannot be reached. After a
+  <code>kill -9</code> at that moment it cannot: see
+  <a href="#ts-fullscreen-notfound">Troubleshooting</a>.<br>
+  <strong>Pass when:</strong> in a to c the browser has its address bar and its ✕
   back: in a. with the next page, in b. and c. by itself within about two seconds; the
   browser can be left with the ✕; the Folio icon starts the daemon again and Home is
   full. With the <a href="#stage-9">boot job</a> installed the daemon comes back by itself
@@ -1261,8 +1303,9 @@ ps | grep '[s]creen-guard'                                 # nothing</pre>
   and see <a href="#ts-fullscreen-stuck">Troubleshooting</a> for the way out.</li>
   <li id="fullscreen-f12"><strong>F12 &mdash; switch it off.</strong> Set
   <code>FULLSCREEN=0</code> and restart the daemon. <strong>Pass when:</strong> the
-  checks of F0 pass again: <code>full screen: off</code>, no <code>screen-guard</code>,
-  the pages of the screenshots from before, and
+  checks of F0 pass again: <code>full screen:   off</code>, no <code>screen-guard</code>
+  and, with no book open, no <code>lipc-wait-event</code>, the pages of the screenshots
+  from before, and
   <code>getActiveAppTitle</code> with <code>PC:TS_</code> while Folio is shown. Set
   <code>FULLSCREEN=1</code> and restart if it is to stay. Then update the README
   &ldquo;Verified&rdquo; section and this stage with what was observed, and nothing
@@ -1807,7 +1850,9 @@ symptoms may have other causes.</p>
       <li><strong>Over ssh:</strong> <code>cd /mnt/us/privatecloud &amp;&amp; ./kindled
       stop</code> ends the daemon and gives the bars back. If it answers that no daemon
       is running (exit 3), <code>./kindled home open</code> starts one, which gives the
-      browser its bars back first and then opens Folio Home. To leave the browser
+      browser its bars back first and then opens Folio Home. Do this while the config
+      still says <code>FULLSCREEN=1</code>: with <code>0</code> kindled does not touch
+      the title, also not to repair it. To leave the browser
       whatever state it is in, use the <code>startView</code> command of
       <a href="#fullscreen-f5">step F5</a>.</li>
       <li><strong>Without ssh:</strong> restart the Kindle. Hold the power button for
@@ -1819,12 +1864,24 @@ symptoms may have other causes.</p>
     <code>kindled.log</code> from around that time. If a page has no bars but does
     answer, nothing is wrong: the handle at the top brings up the Kindle's status bar,
     <em>Close</em> leaves.</li>
+  <li id="ts-fullscreen-notfound"><strong>Closing a book shows &ldquo;Not found&rdquo;,
+    or a page that cannot be reached, with the browser's bars</strong> — with
+    <code>FULLSCREEN=1</code> kindled asks the Kindle, just before a book opens, to show
+    Folio Home when the book is closed. A daemon that died while the book was being read
+    could not take that back, and the address it left ended with it. Tap the Folio icon:
+    it opens Home at the present address and starts the daemon when none is running. The
+    request is used up by that one return, so the next book is not affected. A daemon
+    that was stopped cleanly leaves the Kindle's library behind instead.</li>
   <li><strong><code>FULLSCREEN=1</code>, and the pages still have the browser's
     bars</strong> — <code>./kindled doctor</code> says what full screen needs
     (<code>HOME=1</code>, <code>LIPC=1</code>, the X socket). With those in place: the
     daemon was not restarted after the change, kindled is paused or the firmware is not
-    accepted, the log says that full screen is off for this run, or the browser's
-    window has a title kindled does not recognise
+    accepted (a grey band says so), or <code>kindled.log</code> has the reason:
+    <code>home: the browser's bars could not be changed (…)</code> names what the X
+    server or the window's title answered, and pages stay with bars for a minute after
+    it; <code>fullscreen: the guard cannot start (…); off until the next start</code>
+    and <code>fullscreen: the guard has ended; off until the next start</code> last until
+    the daemon is restarted. A title kindled does not recognise is left alone
     (<code>getActiveAppTitle</code>, see <a href="#stage-fullscreen">stage
     14</a>).</li>
   <li><strong>Log stops after a <code>downloading …</code> line</strong> —

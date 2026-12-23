@@ -1,8 +1,15 @@
 name: CI
 
+# A branch is tested once, by its pull request; main is tested as merged.
+# A newer push to the same pull request replaces the run before it.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   server:

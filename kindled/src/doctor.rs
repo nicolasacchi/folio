@@ -328,7 +328,13 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
         out.push(match (&found, config.lipc) {
             (Some(path), true) => Check::new("lipc", Level::Ok, format!("{name} at {}", path.display())),
             (None, true) if name == "lipc-wait-event" => {
-                if config.home && config.home_return {
+                if config.home && config.fullscreen {
+                    Check::new(
+                        "lipc",
+                        Level::Warn,
+                        format!("{name} not in PATH: no page will fill the screen, and auto-return will not work"),
+                    )
+                } else if config.home && config.home_return {
                     Check::new(
                         "lipc",
                         Level::Warn,
@@ -338,7 +344,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
                     Check::new(
                         "lipc",
                         Level::Ok,
-                        format!("{name} not in PATH (only auto-return needs it)"),
+                        format!("{name} not in PATH (only auto-return and full screen need it)"),
                     )
                 }
             }
@@ -1005,6 +1011,8 @@ mod tests {
         let found = checks(&config, &machine, None);
         assert_eq!(level(&found, "switch", "FULLSCREEN=0"), Level::Ok);
         assert_eq!(level(&found, "fullscreen", "off (FULLSCREEN=0)"), Level::Ok);
+        // What to do about bars that an earlier run left away.
+        assert_eq!(level(&found, "fullscreen", "one start with FULLSCREEN=1"), Level::Ok);
 
         config.fullscreen = true;
         for (home, lipc, missing) in [
@@ -1021,6 +1029,8 @@ mod tests {
         config.x_socket = root.join("no-such-socket");
         let found = checks(&config, &machine, None);
         assert_eq!(level(&found, "fullscreen", "on: no X socket at "), Level::Warn);
+        // Without the event reader no page may take the whole screen.
+        assert_eq!(level(&found, "lipc", "no page will fill the screen"), Level::Warn);
         let x = crate::screen::fake::FakeX::with_browser();
         config.x_socket = x.socket();
         let found = checks(&config, &machine, None);

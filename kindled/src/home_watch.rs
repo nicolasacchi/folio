@@ -18,13 +18,6 @@
 //! itself was NOT captured on the Paperwhite 12: the staged rollout confirms
 //! it before HOME_RETURN is trusted (runbook, Folio Home stage).
 //!
-//! Full screen (FULLSCREEN=1): while a book opened from Folio Home is being
-//! read, the browser behind it keeps the whole screen, and this thread is the
-//! one that ends that. When the browser comes back by itself and asks for a
-//! Folio page, nothing changes; when it asks for none (a look-up from inside
-//! the book opened another site), or the watch ends without a return, the
-//! browser gets its bars back.
-//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -57,14 +50,6 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(20);
 pub const SETTLE: Duration = Duration::from_millis(1500);
 /// Longest a watch lives: 12 h of awake time.
 pub const READ_CAP: Duration = Duration::from_secs(12 * 60 * 60);
-/// Full screen: how long after the browser came back by itself a Folio page
-/// may take to be asked for.
-#[cfg(not(test))]
-const PAGE_WAIT: Duration = Duration::from_secs(3);
-#[cfg(test)]
-const PAGE_WAIT: Duration = Duration::from_millis(400);
-/// Why a watch stops when the browser is in front again without our doing.
-const CAME_BACK: &str = "the browser came back by itself";
 /// Longest line the parser looks at.
 const MAX_LINE: usize = 512;
 
@@ -181,14 +166,18 @@ pub fn step(state: State, event: &Event) -> (State, Action) {
         // 6-10
         (Reading, Event::Foreground(App::Reader)) => (Reading, Action::None),
         (Reading, Event::Foreground(App::Kpp)) => (Settling, StartTimer(SETTLE)),
-        (Reading, Event::Foreground(App::Browser)) => (Done, Stop(CAME_BACK)),
+        (Reading, Event::Foreground(App::Browser)) => {
+            (Done, Stop("the browser came back by itself"))
+        }
         (Reading, Event::Foreground(App::Other)) => (Done, Stop("another app took over")),
         (Reading, Event::Deadline) => (Done, Stop("12 h cap")),
 
         // 11-15
         (Settling, Event::Foreground(App::Kpp)) => (Settling, Action::None),
         (Settling, Event::Foreground(App::Reader)) => (Reading, StartTimer(READ_CAP)),
-        (Settling, Event::Foreground(App::Browser)) => (Done, Stop(CAME_BACK)),
+        (Settling, Event::Foreground(App::Browser)) => {
+            (Done, Stop("the browser came back by itself"))
+        }
         (Settling, Event::Foreground(App::Other)) => (Done, Stop("another app took over")),
         (Settling, Event::Deadline) => (Confirming, AskActiveApp),
 
@@ -431,6 +420,7 @@ fn terminate(pid: i32) {
 }
 
 /// Is a watch armed right now?
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_armed() -> bool {
     slot().is_some()
 }
@@ -453,7 +443,6 @@ pub fn arm_with(config: &Config, home_url: String, spawn: Spawn) {
     if !config.home_return || !config.lipc {
         return;
     }
-    let opened = home::page_in_front();
     let generation = {
         let mut guard = slot();
         if let Some(old) = guard.take() {
@@ -469,15 +458,17 @@ pub fn arm_with(config: &Config, home_url: String, spawn: Spawn) {
         });
         generation
     };
-    let watched = config.clone();
+    let config = config.clone();
     let spawned = std::thread::Builder::new()
         .name("home-watch".into())
         .stack_size(256 * 1024)
-        .spawn(move || run(&watched, &home_url, generation, opened, spawn));
+        .spawn(move || run(&config, &home_url, generation, spawn));
     if let Err(error) = spawned {
         logln!("home: auto-return unavailable (cannot start the watcher: {error})");
-        release(generation);
-        home::bars_back_unless_asked(config, opened, Duration::ZERO);
+        let mut guard = slot();
+        if guard.is_some_and(|watch| watch.generation == generation) {
+            *guard = None;
+        }
     }
 }
 
@@ -505,36 +496,12 @@ fn current(generation: u64) -> bool {
     slot().is_some_and(|watch| watch.generation == generation)
 }
 
-/// What a watch leaves to be done about the browser's bars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ending {
-    /// The browser was sent to Folio Home: that page keeps the full screen.
-    SentHome,
-    /// The browser is in front and shows Folio, or another site.
-    CameBack,
-    /// Nobody watches any more, and no return was seen.
-    Unseen,
-}
-
-/// The watcher thread. `opened` is what `home::page_in_front` said when the
-/// book was tapped: a Folio page asked for since then (a newer watch begins
-/// with one) decides about the bars, not this watch.
-fn run(config: &Config, home_url: &str, generation: u64, opened: u64, spawn: Spawn) {
-    let wait = match watch(config, home_url, generation, spawn) {
-        Ending::SentHome => return,
-        Ending::CameBack => PAGE_WAIT,
-        Ending::Unseen => Duration::ZERO,
-    };
-    home::bars_back_unless_asked(config, opened, wait);
-}
-
-/// Reads the events of one book until its watch is over; the slot is free
-/// and the child is gone when this returns.
-fn watch(config: &Config, home_url: &str, generation: u64, spawn: Spawn) -> Ending {
+/// The watcher thread.
+fn run(config: &Config, home_url: &str, generation: u64, spawn: Spawn) {
     let Some(mut child) = spawn(config) else {
         logln!("home: auto-return unavailable (lipc-wait-event did not start)");
         release(generation);
-        return Ending::Unseen;
+        return;
     };
     // Publish the pid, unless we were superseded while spawning.
     {
@@ -545,7 +512,7 @@ fn watch(config: &Config, home_url: &str, generation: u64, spawn: Spawn) -> Endi
                 drop(guard);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ending::Unseen;
+                return;
             }
         }
     }
@@ -553,11 +520,10 @@ fn watch(config: &Config, home_url: &str, generation: u64, spawn: Spawn) -> Endi
         release(generation);
         let _ = child.kill();
         let _ = child.wait();
-        return Ending::Unseen;
+        return;
     };
     let mut source = FdSource::new(stdout.as_raw_fd());
     let ask = || lipc::active_app(config).map(|name| App::from_name(&name));
-    let sent_home = std::cell::Cell::new(false);
     let go = || {
         if !current(generation) {
             return;
@@ -565,7 +531,6 @@ fn watch(config: &Config, home_url: &str, generation: u64, spawn: Spawn) -> Endi
         match home::lipc_gate(config) {
             Ok(()) => {
                 if lipc::open_browser(config, home_url) {
-                    sent_home.set(true);
                     logln!("home: book closed \u{2014} back to Folio Home");
                 } else {
                     logln!(
@@ -583,25 +548,15 @@ fn watch(config: &Config, home_url: &str, generation: u64, spawn: Spawn) -> Endi
         cancelled: &cancelled,
     };
     let outcome = drive(&mut source, &hooks, Timers::REAL);
-    let ending = match outcome {
-        // The Kindle may have refused the return, or the device stands still.
-        Outcome::Returned if sent_home.get() => Ending::SentHome,
-        Outcome::Returned | Outcome::Cancelled => Ending::Unseen,
-        Outcome::Stopped(why) => {
-            logln!("home: auto-return off for this book ({why})");
-            if why == CAME_BACK {
-                Ending::CameBack
-            } else {
-                Ending::Unseen
-            }
-        }
-    };
+    match outcome {
+        Outcome::Returned | Outcome::Cancelled => {}
+        Outcome::Stopped(why) => logln!("home: auto-return off for this book ({why})"),
+    }
     // Leave the slot first, then end and reap the child: nobody signals a
     // pid after this point.
     release(generation);
     let _ = child.kill();
     let _ = child.wait();
-    ending
 }
 
 /// Clears the slot when it still belongs to `generation`.
@@ -1386,138 +1341,6 @@ appPaused "com.lab126.booklet.reader""#;
             script_spawn,
         );
         wait_until(|| !is_armed());
-    }
-
-    // ---- the browser's bars (full screen) ----
-
-    use crate::screen::{self, fake::FakeX, Bars};
-
-    const READER_IN_FRONT: &str = r#"echo 'appActivating 1 "com.lab126.booklet.reader" ""'"#;
-    const BROWSER_IN_FRONT: &str = r#"echo 'appActivating 1 "com.lab126.browser" ""'"#;
-
-    /// Full screen on, and a page just drawn for it in the browser of `x`.
-    fn full_config(x: &FakeX) -> Config {
-        home::forget_bars();
-        let mut config = watch_config();
-        config.fullscreen = true;
-        config.x_socket = x.socket();
-        screen::set(&config, Bars::None).unwrap();
-        config
-    }
-
-    /// A book that is read until `close` is called; then the browser is in
-    /// front again.
-    struct Book {
-        fake: Fake,
-        closed: std::path::PathBuf,
-    }
-
-    impl Book {
-        fn new(tag: &str) -> Book {
-            let closed = std::env::temp_dir()
-                .join(format!("kindled-watch-{tag}-{}-closed", std::process::id()));
-            let _ = fs::remove_file(&closed);
-            let body = format!(
-                "{READER_IN_FRONT}\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n{BROWSER_IN_FRONT}\nexec sleep 300",
-                closed.display()
-            );
-            Book {
-                fake: Fake::new(tag, &body),
-                closed,
-            }
-        }
-
-        fn open(&self, config: &Config, count: usize) {
-            arm_with(config, "http://kindle:8765/t/home".into(), script_spawn);
-            self.fake.wait_for_children(count);
-        }
-
-        fn close(&self) {
-            fs::write(&self.closed, b"").unwrap();
-        }
-    }
-
-    impl Drop for Book {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.closed);
-        }
-    }
-
-    #[test]
-    fn a_book_is_read_over_the_full_page_and_a_look_up_from_it_gets_the_browsers_bars() {
-        let _serial = signals::WAKE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let x = FakeX::with_browser();
-        let config = full_config(&x);
-        let book = Book::new("look-up");
-        book.open(&config, 1);
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(x.shown(), Some(Bars::None), "the book is still being read");
-        // The browser comes to the front, and nobody asks for a Folio page.
-        book.close();
-        wait_until(|| x.shown() == Some(Bars::Stock));
-    }
-
-    #[test]
-    fn a_book_closed_onto_a_folio_page_leaves_it_full() {
-        let _serial = signals::WAKE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let x = FakeX::with_browser();
-        let config = full_config(&x);
-        let book = Book::new("closed");
-        book.open(&config, 1);
-        book.close();
-        home::page_in_front(); // what the browser asks for when it comes back
-        wait_until(|| !is_armed());
-        std::thread::sleep(PAGE_WAIT + Duration::from_millis(200));
-        assert_eq!(x.shown(), Some(Bars::None));
-        assert_eq!(x.history(), vec![Bars::None], "and it never flickered");
-    }
-
-    #[test]
-    fn a_watch_that_ends_without_a_return_gives_the_browser_its_bars_back() {
-        let _serial = signals::WAKE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Disarmed: the device was paused, or the daemon stops.
-        let x = FakeX::with_browser();
-        let config = full_config(&x);
-        let book = Book::new("disarmed");
-        book.open(&config, 1);
-        disarm("test");
-        wait_until(|| x.shown() == Some(Bars::Stock));
-        drop(book);
-
-        // The events end, and a watcher that cannot start at all.
-        let x = FakeX::with_browser();
-        let config = full_config(&x);
-        let ended = Fake::new("ended", "exit 0");
-        arm_with(&config, "http://kindle:8765/t/home".into(), script_spawn);
-        wait_until(|| x.shown() == Some(Bars::Stock));
-        drop(ended);
-        screen::set(&config, Bars::None).unwrap();
-        arm_with(&config, "http://kindle:8765/t/home".into(), script_spawn);
-        wait_until(|| x.shown() == Some(Bars::Stock));
-    }
-
-    #[test]
-    fn a_newer_book_keeps_the_full_page_when_the_older_watch_ends() {
-        let _serial = signals::WAKE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let x = FakeX::with_browser();
-        let config = full_config(&x);
-        let book = Book::new("newer");
-        book.open(&config, 1);
-        let first = book.fake.pids()[0];
-        book.open(&config, 2);
-        wait_until(|| gone(first));
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(x.history(), vec![Bars::None]);
-        disarm("test");
-        wait_until(|| x.shown() == Some(Bars::Stock));
     }
 
     #[test]

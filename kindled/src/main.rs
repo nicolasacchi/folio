@@ -32,6 +32,7 @@ mod home;
 #[cfg(not(feature = "hardening"))]
 #[path = "hardening_off.rs"]
 mod hardening;
+mod home_bars;
 mod home_cache;
 mod home_http;
 mod home_page;
@@ -542,7 +543,8 @@ fn startup_notice(config: &Config) -> Vec<String> {
             None => format!(
                 "fullscreen: ENABLED (FULLSCREEN=1) — Folio's pages fill the screen: the title of \
                  the browser's window is rewritten through {}, and written back whenever Folio is \
-                 left and when the daemon ends",
+                 left and when the daemon ends; one lipc-wait-event runs as long as the daemon, \
+                 to see which app is in front",
                 config.x_socket.display()
             ),
             Some(missing) => format!("fullscreen: FULLSCREEN=1 is inactive — it needs {missing}"),
@@ -2018,7 +2020,8 @@ mod tests {
 
     /// Programs that may be spawned. `lipc-*` only from lipc.rs behind the
     /// LIPC switch; `lipc-wait-event` additionally only with HOME=1 and
-    /// HOME_RETURN=1; the rest only from hardening.rs (feature `hardening`).
+    /// HOME_RETURN=1 or FULLSCREEN=1; the rest only from hardening.rs
+    /// (feature `hardening`).
     const ALLOWED_PROGRAMS: &[&str] =
         &["lipc-set-prop", "lipc-get-prop", "lipc-wait-event", "grep", "chattr", "lsattr", "iptables"];
 

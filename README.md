@@ -113,9 +113,9 @@ SHA-256-verified, renamed into place), perform removals, report status.
   the book in the stock reader. The page has no script and works offline.
 - **Full screen** (`FULLSCREEN=1`) gives those pages the whole screen: the
   browser's bars are gone, a small handle at the top brings up the Kindle's
-  own status bar, and *Close* leaves for the Kindle's home screen. Whenever
-  something other than Folio is shown, or kindled has stopped, the browser
-  has its bars back.
+  own status bar, and *Close* leaves for the Kindle's home screen. The bars
+  are back when Folio is left, when the browser shows another site, and when
+  kindled has stopped.
 - **The catalog on the Kindle** (`CATALOG=1`, and the device's *Catalog on
   the Kindle* switch in Folio) lets the same page browse and search the
   whole Folio library, send a book to this Kindle, remove one from it
