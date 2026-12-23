@@ -1355,11 +1355,27 @@ again, the handle, which gives the browser its bars back and takes them away, an
 <em>Close</em>. The site can have an icon of its own in the Kindle's library.
 <strong>Without <code>FULLSCREEN_LINKS</code> (the default) every link opens with the
 browser's bars, as in stage 14.</strong></p>
-<p><strong>Seen on the Kindle with a prototype</strong> (Paperwhite 12, firmware
-5.18.5.0.1, 2026-12-23): the layout, dragging, links inside the site, the keyboard and
-a search field, the bars on and off with the site keeping its place, and a site that is
-down and one that is forbidden, both with the browser's error under the header.
-<strong>With kindled itself none of the steps below has been seen.</strong> Take each
+<p><strong>Seen with 0.9.0</strong> on the Paperwhite 12 (firmware 5.18.5.0.1) on
+2026-12-23, over ssh with simulated taps and drags, comparing screenshots, with a public
+test site that allows the frame:</p>
+<ul>
+  <li>L2: <code>doctor --online</code> says OK for that site and WARN for one that forbids
+  the frame. L7: the forbidden one leaves an empty page under the header.</li>
+  <li>L5, L6: the handle gives the bars back and takes them away; the label starts the site
+  again; <em>&lsaquo; Folio</em> leads to Folio Home; <em>Close</em> leads to the Kindle's
+  home screen, and the icon back.</li>
+  <li>L8: the site by its own icon, in full screen; with no browser running, 5 starts out
+  of 5 ended on the site.</li>
+  <li>L9: after the Kindle's settings the site has the bars and the handle takes them away;
+  with <code>PAUSE</code> the handle only gives them back; sleep and wake.</li>
+  <li>Besides: a book opened after the site closes onto Folio Home; <code>kill -9</code> of
+  the daemon gives the bars back, and the icon starts it again.</li>
+</ul>
+<p><strong>Seen on the Kindle with a prototype only:</strong> dragging a long page, links
+and documents inside the site, the keyboard in a search field, the place kept when the bars
+change (L4, L5), and a site that is down (L7). <strong>Not seen yet:</strong> kb itself in
+the frame, which needs a kb release that knows <code>frame_ancestors</code>; a comment and
+the text size cookie in the frame (L4); Wi-Fi off (L7); a real finger. Take each
 step once, in order, and stop at the first failed check.
 <strong>Before anything:</strong> <a href="#stage-fullscreen">full screen</a> works on
 this Kindle, the site opens as an ordinary link from More, and you can change the

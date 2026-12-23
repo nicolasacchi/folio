@@ -559,9 +559,9 @@ always has kindled's header, whatever the site does.
 Links, forms and the keyboard work inside the frame, and dragging scrolls it. The
 site cannot run scripts there, so one that needs them does not work this way.
 
-**When the site does not come.** A site that is down, or that does not let itself
-be shown in a frame, leaves the browser's own error or an empty page below the
-header. A link inside the site that leads to another site ends in such an error
+**When the site does not come.** Below the header a site that is down leaves the
+browser's own error, and one that does not let itself be shown in a frame an empty
+page. A link inside the site that leads to another site ends in such an error
 too, because only the site of the link may fill the frame; one that wants a new
 window does nothing. A tap on the label starts again.
 
@@ -969,6 +969,7 @@ Tests do not say what a Kindle does. This does.
 | full screen: every main page, the handle and the tap that takes the status bar away, *Close* and the way back by the icon, a link on More and the browser's back arrow, a book closed straight onto Folio Home, the keyboard and a search, sleep and wake | mostly over ssh with simulated taps, comparing screenshots |
 | full screen: a browser that was not running, 4 times from the Kindle's home screen and 10 times through the library icon, always ending on Home in full screen; in some of them another site or Amazon's bookmarks showed first, for two or three seconds | the same |
 | full screen: the bars coming back when the Kindle's settings are opened, after a look-up from inside a book (within about 5 seconds), with `PAUSE`, after `kindled stop`, after `kill -9` (within 3 seconds) and by `kindled screen-guard < /dev/null`; a book closing onto the Kindle's library after a stop; `FULLSCREEN=0` | the same |
+| a site in full screen, with a public test site: its icon (5 starts out of 5 with no browser running), the handle, the label, *‹ Folio*, *Close*, the bars after the Kindle's settings and with `PAUSE`, Folio Home after a book, sleep and wake, `kill -9`; `doctor --online` for a site that allows the frame and one that forbids it | the same |
 
 | Not tried on it yet, or not recorded | Runbook |
 | --- | --- |
@@ -978,15 +979,14 @@ Tests do not say what a Kindle does. This does.
 | a reader with no books | stage 12, P5 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
 | full screen after a restart of the Kindle | stage 14, F10 |
-| a site in full screen, with kindled itself | stage 15 |
+| a site in full screen: kb itself in the frame, a comment and a cookie there, Wi-Fi off, a real finger | stage 15, L4 and L7 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:
 
-- On the Kindle with a prototype, a page with a header and a site in a frame below
-  it fills the screen. Dragging scrolls the frame, links open inside it, the
-  keyboard and a search field work in it, and the browser's bars can come and go
-  while it keeps its place. A site that is down and one the policy forbids show the
+- On the Kindle with a prototype, dragging scrolls a long page in a frame, links and
+  documents open inside it, the keyboard works in a search field, and the site keeps
+  its place when the browser's bars come and go. A site that is down shows the
   browser's error under the header.
 - The userstore ignores file modes, `/tmp` and `/var/run` are tmpfs. A
   modification time set alone becomes the present time; set together with the

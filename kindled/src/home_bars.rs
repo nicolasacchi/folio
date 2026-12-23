@@ -22,8 +22,8 @@
 //!   * it writes its own window title once more after kindled has written the
 //!     full-screen one: the title is looked at again a few times after every
 //!     page;
-//!   * started from Amazon Home, it can open Amazon's bookmarks view over the
-//!     page it was asked for;
+//!   * brought up from Amazon Home, it can open Amazon's bookmarks view over
+//!     the page it was asked for, also when it was running already;
 //!   * it can miss the address it was started with and show another page.
 //!
 //! For the last two appmgrd is asked for Folio once more, once for each of
@@ -89,8 +89,8 @@ const OWED_EVERY: Duration = Duration::from_secs(2);
 /// The browser comes to the front in two lines, a moment apart. A line later
 /// than this is another arrival, also when the browser was in front already.
 const SAME_ARRIVAL: Duration = Duration::from_millis(500);
-/// Bookmarks within this long of a new browser process coming to the front
-/// were opened by the browser, not by the person.
+/// Bookmarks within this long of a new browser process, or of one asked for
+/// Folio, coming to the front were opened by the browser, not by the person.
 const COVERED_WITHIN: Duration = Duration::from_secs(4);
 /// A browser that has not come to the front this long after Folio was asked
 /// for is not coming for Folio any more.
@@ -193,7 +193,8 @@ impl World for Config {
     }
 }
 
-/// A browser process that has just started.
+/// A browser process that has just started, or one that already runs and is
+/// asked for Folio: both can open Amazon's bookmarks by themselves.
 #[derive(Debug, Clone, Copy)]
 struct Start {
     began: Instant,
@@ -429,6 +430,10 @@ impl State {
             target,
             since: now,
             due: None,
+        });
+        self.start = Some(Start {
+            began: now,
+            front: None,
         });
         self.missed_again = false;
         self.covered_again = false;
@@ -1532,6 +1537,32 @@ mod tests {
                     (20_001, AskedAgain(1)),
                 ],
             );
+        }
+    }
+
+    #[test]
+    fn bookmarks_that_a_running_browser_opens_over_folio_are_answered_once() {
+        // The times of a real tap on the icon, some seconds after Close.
+        for page_first in [true, false] {
+            let page = if page_first { FULL } else { AskedAgain(0) };
+            play(&[
+                (0, FULL),
+                (10_000, Leaving),
+                (10_200, Says(FRONT_LIBRARY)),
+                (18_000, Expect),
+                (18_231, Says(FRONT_BROWSER)),
+                (18_400, page),
+                (18_516, Says(BOOKMARKS_COME)),
+                (18_517, BACK),
+                (18_518, AskedAgain(1)),
+                (19_051, Says(BOOKMARKS_COME)),
+                (19_800, Says(FRONT_BROWSER)),
+                (20_100, FULL),
+                (40_000, AWAY),
+                // The person opens them now.
+                (40_001, Says(BOOKMARKS_COME)),
+                (60_000, AskedAgain(1)),
+            ]);
         }
     }
 
