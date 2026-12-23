@@ -484,9 +484,10 @@ long as the daemon does:
 A browser that has just been started has its bars, and puts them back once more
 while its first page loads. The keeper looks again during the first five seconds
 and takes them away again, so a cold start can show the bars for a moment. A
-starting browser can also show something other than Folio: Amazon's bookmarks, or
-the last page it had. `kindled home open` tells the daemon that Folio is being
-opened, and in that case the keeper asks the Kindle for Folio once more.
+starting browser can also show something other than Folio for two or three
+seconds: another site, or Amazon's bookmarks. The keeper is told whenever Folio is
+being opened, by `kindled home open` or on the way back from a book, and then asks
+the Kindle for Folio again, once for each of the two.
 
 When the bars cannot be given back at once, the keeper tries again every two
 seconds. While the Kindle's events cannot be read, pages are drawn with the bars.
@@ -495,11 +496,14 @@ seconds. While the Kindle's events cannot be read, pages are drawn with the bars
 dies, by `kill -9` or for want of memory. It waits on a pipe the daemon holds
 open, and when the pipe closes it gives the browser its bars back and exits. If
 the X server fails it tries again every second, for five minutes at most; without
-an X server it ends at once. It runs from a copy of the binary in memory, about
-0.5 MB of it resident, so `pidof kindled` and `killall kindled` do not find it. It
-takes no lock and is not a daemon: `kindled stop` and the KUAL menu do not count
-it as one. If it cannot be started, or ends before the daemon, there is no full
-screen until the next start, and the log says so.
+an X server it ends at once. It runs from a copy of the binary in memory, so
+`pidof kindled` and `killall kindled` do not find it. It takes no lock and is not a
+daemon: `kindled stop` and the KUAL menu do not count it as one. If it cannot be
+started, or ends before the daemon, there is no full screen until the next start,
+and the log says so.
+
+In daily use the daemon has about 1.9 MB resident, the guard 0.5 MB and the
+`lipc-wait-event` process 1.4 MB.
 
 **What is not covered.**
 
@@ -729,7 +733,7 @@ source gains an absolute path or a program that is not accounted for.
 | `/sys/class/power_supply/*/capacity` | read | battery |
 | `uname`, `statvfs` | system calls, read | `doctor`; free space |
 | `/dev/urandom` | read, 32 bytes | `HOME=1`: the page's secret, once per start |
-| `127.0.0.1:<HOME_PORT>` | listen | `HOME=1`, while the daemon runs |
+| `127.0.0.1:<HOME_PORT>` | listen | `HOME=1`, while the daemon runs. `kindled home open` connects to it |
 | `lipc-set-prop com.lab126.scanner` and `com.lab126.ccat` | run | `LIPC=1`: library rescan after a change |
 | `lipc-get-prop com.lab126.powerd` | run | `LIPC=1`: awake? battery? |
 | `lipc-set-prop com.lab126.appmgrd start …` | run | `HOME=1` and `LIPC=1`: open a book, or the browser at Folio Home |
@@ -820,8 +824,9 @@ only rewrites a title that starts with `L:A_` and names
 left alone. A page without an address bar could be imitated by another site, so
 the bars are put back before a link is followed. The address behind a link on
 More names it by its number among your `HOME_LINK_` entries and never carries
-another address. *Close* and the handle are buttons under rule 3. With
-`FULLSCREEN=0` none of the three addresses exists.
+another address. *Close*, the handle and the word from `kindled home open` that
+Folio is being opened are POSTs under rules 1 to 3. With `FULLSCREEN=0` none of
+these addresses exists.
 
 **The catalog and the readers** add buttons, not listeners. A button can only
 name a book the catalog has just shown or one that is on the Kindle, and a
@@ -866,7 +871,9 @@ Tests do not say what a Kindle does. This does.
 | the launcher, opening a book, and closing it bringing Folio Home back | by hand, and in the log |
 | two readers taking turns in one book, each on their own page | over ssh, checked in the files and in Folio |
 | each reader's highlights and notes staying their own | by hand, checked in what Folio received |
-| full screen: every main page, the handle and the tap that takes the status bar away, *Close* and the way back by the icon, a link on More and the browser's back arrow, a book closed straight onto Folio Home, a look-up from inside a book (bars after about 4 seconds), the keyboard and a search, sleep and wake, `PAUSE`, `kill -9` of the daemon (bars within 2 seconds) | by hand, with a trial build of 0.8.0 that had no keeper yet |
+| full screen: every main page, the handle and the tap that takes the status bar away, *Close* and the way back by the icon, a link on More and the browser's back arrow, a book closed straight onto Folio Home, the keyboard and a search, sleep and wake | mostly over ssh with simulated taps, comparing screenshots |
+| full screen: a browser that was not running, 4 times from the Kindle's home screen and 10 times through the library icon, always ending on Home in full screen; in some of them another site or Amazon's bookmarks showed first, for two or three seconds | the same |
+| full screen: the bars coming back when the Kindle's settings are opened, after a look-up from inside a book (within about 5 seconds), with `PAUSE`, after `kindled stop`, after `kill -9` (within 3 seconds) and by `kindled screen-guard < /dev/null`; a book closing onto the Kindle's library after a stop; `FULLSCREEN=0` | the same |
 
 | Not tried on it yet, or not recorded | Runbook |
 | --- | --- |
@@ -875,9 +882,7 @@ Tests do not say what a Kindle does. This does.
 | removing a book from the catalog; the catalog offline | stage 11, C7 and C10 |
 | a reader with no books | stage 12, P5 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
-| full screen: a browser that was not running, after its ✕ and after a restart of the Kindle | stage 14, F10 |
-| full screen: leaving through the Kindle's pull-down | stage 14, F4 |
-| full screen: `kindled stop`, also while a book is open; switching it off | stage 14, F11 and F12 |
+| full screen after a restart of the Kindle | stage 14, F10 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:

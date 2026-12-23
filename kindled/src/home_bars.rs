@@ -27,9 +27,11 @@
 //!   * it can miss the address it was started with and show another page.
 //!
 //! For the last two appmgrd is asked for Folio once more, once for each of
-//! them at most: the keeper is told whenever Folio is asked for (`kindled
-//! home open`, the return after a book), so it knows that a page is due. A
-//! browser that the person starts for something else is left alone.
+//! them at most: the keeper is told whenever kindled asks for Folio (`kindled
+//! home open`, the watcher's return after a book), so it knows that a page is
+//! due. A browser that the person starts for something else is left alone, and
+//! so is one that appmgrd itself starts when a book is closed: in the events
+//! it looks just like a look-up.
 //!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
@@ -531,15 +533,14 @@ impl State {
                 self.front = None;
                 self.unanswered = None;
             }
-            // The window has gone, whatever bars it had. A page that is
-            // expected comes from the next process, if at all.
+            // The window has gone, whatever bars it had. An old process may
+            // make way for the one that was asked for Folio; one that had
+            // already come for it was closed by the person.
             Happened::BrowserEnds => {
                 self.settle();
                 self.front = None;
                 self.start = None;
-                if let Some(expected) = self.expected.as_mut() {
-                    expected.due = None;
-                }
+                self.expected = self.expected.filter(|expected| expected.due.is_none());
             }
         }
     }
@@ -813,9 +814,10 @@ impl BarKeeper {
         // What an earlier daemon may have left; when it fails now, it is owed.
         self.state().give_back(config);
         // The return after a book asks for Folio through lipc.rs.
-        let keeper = Arc::downgrade(self);
+        let (keeper, switches) = (Arc::downgrade(self), config.clone());
         lipc::before_the_browser_opens(Box::new(move || {
-            if let Some(keeper) = keeper.upgrade() {
+            // Without the guard no page tells the keeper that it has come.
+            if let Some(keeper) = keeper.upgrade().filter(|_| screen::enabled(&switches)) {
                 keeper.expect();
             }
         }));
@@ -1477,6 +1479,29 @@ mod tests {
         // The second request brings no page either: the browser is left as
         // it is.
         with(&[(8_100, BACK), (60_000, AskedAgain(1)), (60_001, BACK)]);
+    }
+
+    #[test]
+    fn a_browser_closed_before_folio_came_is_not_followed_by_folio_later() {
+        play_from(
+            None,
+            &[
+                (0, Expect),
+                (200, Says(LOAD)),
+                (600, WindowAppears),
+                (700, Says(FRONT_BROWSER)),
+                // The person closes the browser's own first page, and opens
+                // the browser again for something else.
+                (2_000, Says(UNLOAD)),
+                (2_100, Says(EXITED)),
+                (2_100, WindowGoes),
+                (12_000, Says(LOAD)),
+                (12_400, WindowAppears),
+                (12_500, Says(FRONT_BROWSER)),
+                (40_000, AskedAgain(0)),
+                (40_001, BACK),
+            ],
+        );
     }
 
     #[test]
