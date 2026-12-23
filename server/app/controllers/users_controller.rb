@@ -71,10 +71,6 @@ class UsersController < ApplicationController
 
   private
 
-  def require_admin!
-    redirect_to root_path, alert: "Admins only." unless Current.user&.admin?
-  end
-
   def set_user
     @user = User.find(params[:id])
   end

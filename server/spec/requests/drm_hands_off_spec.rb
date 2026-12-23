@@ -174,19 +174,8 @@ RSpec.describe "DRM hands-off", type: :request do
   describe "library scan page" do
     before do
       sign_in
-      # The queue DB is not loaded in test (see library_scan_progress_spec):
-      # pre-seed the cached counts, taking the DRM numbers from the real query.
-      @previous_cache = Rails.cache
-      Rails.cache = ActiveSupport::Cache::MemoryStore.new
-      Rails.cache.write("catalog_counts", {
-        books: 1, to_convert: 0, fulltext_pending: 0, duplicate_groups: 0, to_enrich: 0, embedded: nil,
-        queued: 0, failed_conversions: 0, drm_protected: BookFile.drm_protected.count, drm_unchecked: 0
-      })
+      allow(Library::Scan).to receive(:roots).and_return([ Pathname.new("/books") ])
     end
-
-    after { Rails.cache = @previous_cache }
-
-    before { allow(Library::Scan).to receive(:roots).and_return([ Pathname.new("/books") ]) }
 
     it "counts protected files and links to the filter" do
       get library_scan_path

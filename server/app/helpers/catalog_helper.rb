@@ -10,6 +10,31 @@ module CatalogHelper
     "embed_chunks_all" => "Chunk-level semantic reindex"
   }.freeze
 
+  # What the everyday background jobs do, for the Catalog page's "Failed
+  # jobs". Any other job is shown by its class name in words.
+  JOB_LABELS = {
+    "ActionMailer::MailDeliveryJob" => "E-mail",
+    "ConvertBookJob" => "Conversion",
+    "EmbedBookChunksJob" => "Meaning search inside a book",
+    "EmbedBookJob" => "Meaning search and similar books",
+    "EnrichBookJob" => "Metadata enrichment",
+    "EnsureKindleFormatJob" => "Check for a Kindle format",
+    "IndexBookJob" => "Search index",
+    "IngestUploadJob" => "Upload",
+    "KindleWritebackJob" => "Web reader's position for the Kindle",
+    "OcrBookJob" => "OCR of a scanned PDF",
+    "ParseSidecarJob" => "Reading state from a Kindle",
+    "PrepareKindleFileJob" => "Copy for a Kindle",
+    "RefreshReaderPicksJob" => "Picks for a reader on the Kindle",
+    "ScanLibraryJob" => "Library scan",
+    "SolidQueue::RecurringJob" => "Clean-up of the job queue",
+    "TextCompanionJob" => "Text version of a PDF"
+  }.freeze
+
+  def job_label(job_class)
+    JOB_LABELS.fetch(job_class) { job_class.demodulize.delete_suffix("Job").underscore.humanize }
+  end
+
   def catalog_operation_label(operation)
     CATALOG_OPERATION_LABELS.fetch(operation.to_s, operation.to_s.tr("_", " "))
   end

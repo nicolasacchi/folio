@@ -5,18 +5,9 @@ RSpec.describe "Library scan progress", type: :request do
 
   before do
     post session_path, params: { email_address: user.email_address, password: "password" }
-    # The show action's @catalog block queries SolidQueue::Job, but the
-    # test database has no queue database configured (see
-    # config/database.yml) and merely stubbing an ActiveRecord class makes
-    # rspec-rails eagerly load its schema — so pre-seed the (:null_store
-    # in test, otherwise a no-op) cache key with a real store instead,
-    # which short-circuits Rails.cache.fetch before the block ever runs.
+    # The progress of a batch operation lives in the cache (:null_store in test).
     @previous_cache = Rails.cache
     Rails.cache = ActiveSupport::Cache::MemoryStore.new
-    Rails.cache.write("catalog_counts", {
-      books: 0, to_convert: 0, fulltext_pending: 0, duplicate_groups: 0,
-      to_enrich: 0, embedded: nil, queued: 0, failed_conversions: 0
-    })
     # The view's "Last scan" section only renders once SCAN_ROOTS is
     # configured (unset in test).
     allow(Library::Scan).to receive(:roots).and_return([ Pathname.new("/books") ])
@@ -58,18 +49,6 @@ RSpec.describe "Library scan progress", type: :request do
   end
 
   describe "catalog counts" do
-    before do
-      # Let the @catalog block in #show actually run instead of the
-      # pre-seeded stub above.
-      Rails.cache.delete("catalog_counts")
-      # queued: SolidQueue::Job.where(...).count hits the same
-      # no-queue-database-in-test wall as cancel_queued (see catalog_spec.rb) —
-      # same verify_partial_doubles dance to stub it out.
-      RSpec::Mocks.configuration.verify_partial_doubles = false
-      allow(SolidQueue::Job).to receive(:where).and_return(double(count: 0))
-      RSpec::Mocks.configuration.verify_partial_doubles = true
-    end
-
     it "counts fulltext_pending off opted-in books missing has_fulltext, not the whole catalog" do
       create(:book, fulltext_enabled: true, has_fulltext: true)
       create(:book, fulltext_enabled: true, has_fulltext: false)

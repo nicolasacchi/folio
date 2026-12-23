@@ -10,6 +10,10 @@ class ApplicationController < ActionController::Base
 
   private
 
+  def require_admin!
+    redirect_to root_path, alert: "Admins only." unless Current.user&.admin?
+  end
+
   # Everyone who reads here, by name: the profiles of the header menu and the
   # people a book on a Kindle can belong to.
   def readers

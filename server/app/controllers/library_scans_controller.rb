@@ -41,6 +41,7 @@ class LibraryScansController < ApplicationController
       }
     end
     @catalog_progress = CatalogOperationJob.progress
+    @failed_jobs = Current.user.admin? ? FailedJobs.groups : []
   end
 
   def create

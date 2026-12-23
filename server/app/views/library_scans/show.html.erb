@@ -3,6 +3,8 @@
 <p class="kicker">Accessions & housekeeping</p>
 <h1 class="page-title">Catalog</h1>
 
+<%= render "failed_jobs", groups: @failed_jobs if @failed_jobs.any? %>
+
 <% if @roots.empty? %>
   <p class="muted">No scan roots configured. Set <code>SCAN_ROOTS</code> to a comma-separated
   list of folders and restart the server.</p>
