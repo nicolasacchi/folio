@@ -3,10 +3,12 @@ module KindleCatalog
   # says which (`front`, `new`, `authors:m`, `book:<id>`, ...), see the table in
   # DESIGN's section 7.2 and docs/folio-architecture.html. Everything is read
   # for `device` alone; nothing here writes. `reader` is the user the Kindle
-  # says is using it (nil: nobody), which changes three screens: the front
-  # page's first section, `foryou`, and what a book page says about whose the
-  # book is. `size` (PageSize) is how much a list, the front page and a book's
-  # description hold; grids and notes are the same in every size.
+  # says is using it (nil: nobody), which changes four screens: the front
+  # page's first section, `foryou`, what a book page says about whose the
+  # book is, and whose notes the household's list starts with. `size`
+  # (PageSize) is how much a list, the front page and a book's description
+  # hold; grids and notes are the same in every size. `choosing`: the Kindle
+  # can draw the choice of whose notes are listed (see Notes).
   #
   #   KindleCatalog::Screen.call(device: device, key: "new", page: "2", query: nil)
   #
@@ -17,7 +19,7 @@ module KindleCatalog
 
     module_function
 
-    def call(device:, key: nil, page: nil, query: nil, reader: nil, size: PageSize::STANDARD)
+    def call(device:, key: nil, page: nil, query: nil, reader: nil, size: PageSize::STANDARD, choosing: false)
       key = key.is_a?(String) && key.present? ? key : "front"
       name, arg = Keys.parse(key)
       raise NotFound unless name
@@ -29,7 +31,7 @@ module KindleCatalog
       when "front" then front(device, arg, reader, size)
       when "book" then BookScreen.call(device, public_id(arg), reader, size)
       when "foryou" then for_you(device, arg, reader, page, size)
-      when "notes" then Notes.call(device, arg && public_id(arg), page)
+      when "notes" then Notes.call(device, arg, page, reader: reader, choosing: choosing)
       when "authors", "series", "all"
         arg ? Listing.call(device, name, arg, page, nil, size) : Grid.call(name)
       else Listing.call(device, name, arg, page, Text.query(query), size)

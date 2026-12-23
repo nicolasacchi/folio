@@ -60,7 +60,8 @@ deliveries and reading progress update live.
   estimates built from "the position changed" events, not a stopwatch.
 - **Notes.** One page with the highlights and notes of the whole library,
   filtered by kind and by reader and searchable; each book page lists its
-  own. See [Highlights and notes](#highlights-and-notes).
+  own. Both save what they list as Markdown or CSV. See
+  [Highlights and notes](#highlights-and-notes).
 - **Books held elsewhere.** A book owned in a store's own reader can be
   listed without a file, by hand or from a CSV. A DRM-protected file is
   detected and labelled; Folio never converts, opens, delivers or decrypts
@@ -200,7 +201,19 @@ positions each reader's own, otherwise the reader the book belongs to. A
 highlight that no reader's sidecar holds is shown without a name. The
 in-browser reader draws the Kindle's highlights of a book next to its own.
 With a device's *Show notes and highlights on the Kindle* switch on, the
-Kindle's catalog shows them too, read-only, with the same names.
+Kindle's catalog shows them too, read-only, with the same names. When there
+is more than one reader's to tell apart, its Notes page has a tab for
+everybody's and one for each reader who made any. It opens on those of
+whoever is reading; a book's notes open on everybody's.
+
+*Export Markdown* and *Export CSV* on the Notes page save everything it lists
+with the filters it has, so a reader's notes are that reader's chip and then
+the export; a book page exports the notes of the book. A file goes book by
+book: title and author, then each highlight in reading order with its note,
+its location, the date and the reader. A highlight made in the in-browser
+reader has no Kindle location and says which section of the book it is in.
+In the CSV a cell that a spreadsheet would run as a formula starts with an
+apostrophe.
 
 ### Reading progress between devices and the web reader
 

@@ -47,6 +47,14 @@
     <% end %>
   </div>
 <% else %>
+  <%# The files hold what is listed here, all pages of it. %>
+  <p class="actions">
+    <% [ [ "md", "Export Markdown" ], [ "csv", "Export CSV" ] ].each do |format, label| %>
+      <%= link_to label, export_annotations_path(format: format, kind: @kind, q: @query.presence, reader: @reader&.id),
+            class: "btn btn--quiet", data: { turbo: false } %>
+    <% end %>
+  </p>
+
   <% @annotations.each do |annotation| %>
     <blockquote class="annotation">
       <p class="annotation-content"><%= annotation.content %></p>

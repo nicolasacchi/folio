@@ -67,6 +67,7 @@ Rails.application.routes.draw do
   get "reading", to: "reading#index", as: :reading
 
   get "notes", to: "annotations#index", as: :annotations
+  get "notes/export", to: "annotations#export", as: :export_annotations # .md (the default) or .csv
 
   get "duplicates", to: "duplicates#index"
   post "duplicates/merge", to: "duplicates#merge", as: :merge_duplicates
@@ -79,6 +80,11 @@ Rails.application.routes.draw do
   post "catalog/embed_all", to: "catalog#embed_all", as: :catalog_embed_all
   post "catalog/embed_chunks_all", to: "catalog#embed_chunks_all", as: :catalog_embed_chunks_all
   post "catalog/cancel_queued", to: "catalog#cancel_queued", as: :catalog_cancel_queued
+
+  # The background jobs that failed, one kind at a time (admins, on the
+  # Catalog page).
+  post "failed_jobs/try_again", to: "failed_jobs#try_again", as: :try_again_failed_jobs
+  post "failed_jobs/dismiss", to: "failed_jobs#dismiss", as: :dismiss_failed_jobs
 
   # Folder scanning (Komga-style: reference books in place from SCAN_ROOTS).
   resource :library_scan, only: [ :show, :create ] do

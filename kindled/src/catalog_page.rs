@@ -12,7 +12,9 @@
 //! With reader profiles on (the model carries `People`) the front and the
 //! book page name the reader in their header, and the book page says whose
 //! the book is, how far it was read on this Kindle, and offers `Make it
-//! mine` when the server allows it. Without them every page is 0.5.0's.
+//! mine` when the server allows it. A notes page has a tab for everybody's
+//! notes and one for each reader who made any. Without readers every page is
+//! 0.5.0's.
 //!
 //! In full screen (`PageModel.frame`) a page has 108 px more to fill, a
 //! header of its own above everything (home_page.rs draws it, the reader's
@@ -1215,6 +1217,37 @@ fn note_item(model: &PageModel, item: &NoteItem, origin: &Origin) -> String {
     }
 }
 
+/// Whose notes the page lists, as tabs like the Library's. What was chosen is
+/// in the key of the page, so the pager, a book's way back and the header's
+/// handle keep it like any other list.
+fn choice_tabs(model: &PageModel, text: &Text) -> String {
+    let Some(people) = model.people.as_ref().filter(|_| !text.choice.is_empty()) else {
+        return String::new();
+    };
+    // As in the Library: narrower from the tab of a fifth reader on.
+    let mut out = String::from(if text.choice.len() >= 6 {
+        "<div class='lt many'>"
+    } else {
+        "<div class='lt'>"
+    });
+    for tab in &text.choice {
+        let label = people
+            .readers
+            .iter()
+            .find(|reader| reader.name == tab.label)
+            .map_or_else(|| tab.label.clone(), |reader| home_page::short_name(people, reader));
+        out.push_str(&format!(
+            "<a{} href='{}'><span>{}</span><u>{}</u></a>",
+            if tab.on { " class='on'" } else { "" },
+            cat_href(&model.token, &tab.k, 1, "", &[]),
+            esc(&label),
+            tab.count
+        ));
+    }
+    out.push_str("</div>\n");
+    out
+}
+
 fn text_body(model: &PageModel, text: &Text, params: &Params) -> String {
     let token = model.token.as_str();
     let right = if text.pages > 1 {
@@ -1223,6 +1256,7 @@ fn text_body(model: &PageModel, text: &Text, params: &Params) -> String {
         text.head.meta.clone().unwrap_or_default()
     };
     let mut out = header(up_link(token, &text.head), &text.head.title, &right, "");
+    out.push_str(&choice_tabs(model, text));
     if text.items.is_empty() {
         let sentence = text.empty.as_deref().unwrap_or("Nothing here.");
         out.push_str(&format!("<p class='em'>{}</p>\n", esc(sentence)));
@@ -2143,6 +2177,7 @@ mod tests {
             ("text-notes", screen(fixture!("text-notes.json"))),
             ("text-notes-book", screen(fixture!("text-notes-book.json"))),
             ("text-notes-empty", screen(fixture!("text-notes-empty.json"))),
+            ("text-notes-choice", screen(fixture!("text-notes-choice.json"))),
             ("book-none", screen(fixture!("book-none.json"))),
             ("book-none-conversion", screen(fixture!("book-none-needs-conversion.json"))),
             ("book-converting", screen(fixture!("book-converting.json"))),
@@ -2346,6 +2381,68 @@ mod tests {
     }
 
     #[test]
+    fn the_choice_of_whose_notes_is_a_tab_each_and_holds_through_the_pages_and_a_book_and_back() {
+        let m = people_model();
+        let notes = screen(fixture!("text-notes-choice.json"));
+        // Opened without a choice: the server started with Nicola's.
+        let page = render_screen(&m, &facts(), &params("k=notes"), &notes);
+        let tabs = format!(
+            "<div class='lt'>\
+             <a href='/{TOKEN}/cat?k=notes:all'><span>Everybody</span><u>312</u></a>\
+             <a class='on' href='/{TOKEN}/cat?k=notes:1'><span>Nicola</span><u>214</u></a>\
+             <a href='/{TOKEN}/cat?k=notes:2'><span>Serena</span><u>96</u></a></div>\n<a class='nt'"
+        );
+        assert!(page.contains(&tabs), "{page}");
+        assert!(page.contains(&format!("<a href='/{TOKEN}/cat?k=notes:1&amp;p=2'>Next \u{203a}</a>")), "{page}");
+
+        // From its second page into a book, and back to that page of it.
+        let Screen::Text(mut second) = notes.clone() else { panic!() };
+        second.page = 2;
+        let page = render_screen(&m, &facts(), &params("k=notes:1&p=2"), &Screen::Text(second));
+        let into = format!("cat?k=book:{ID}&amp;b=notes:1&amp;bp=2'");
+        assert!(page.contains(&into), "{page}");
+        assert!(page.contains(&format!("<a href='/{TOKEN}/cat?k=notes:1'>\u{2039} Previous</a>")), "{page}");
+        let open = screen(fixture!("book-on-device.json"));
+        let book = render_screen(&m, &facts(), &params(&format!("k=book:{ID}&b=notes:1&bp=2")), &open);
+        assert!(book.contains(&format!("class='up' href='/{TOKEN}/cat?k=notes:1&amp;p=2'")), "{book}");
+        // The header's handle brings the same notes back.
+        let page = render_screen(&in_frame(&m, Frame::Bar), &facts(), &params("k=notes:2&p=3"), &notes);
+        assert_eq!(handle_screen(&page), params("k=notes:2&p=3"));
+
+        // An older server offers nothing, and neither does a Kindle without
+        // readers: the page is the one without the tabs.
+        let old = render_screen(&m, &facts(), &params("k=notes"), &screen(fixture!("text-notes.json")));
+        assert!(!old.contains("<div class='lt"));
+        assert!(!render_screen(&fixture_model(), &facts(), &params("k=notes"), &notes).contains("<div class='lt"));
+    }
+
+    #[test]
+    fn six_readers_with_notes_have_narrower_tabs_with_their_first_names() {
+        let mut m = people_model();
+        let names = ["Nicola Bianchi", "Serena Bianchi", "Elmer Quayle", "Egon Quayle", "Ada", "Ada Moss"];
+        let readers: Vec<Reader> = (1..).zip(names).map(|(id, name)| reader(&format!("{id}"), name)).collect();
+        m.people = Some(People { readers, active: 0 });
+        let Screen::Text(mut text) = screen(fixture!("text-notes-choice.json")) else { panic!() };
+        let everybody = text.choice[0].clone();
+        text.choice = std::iter::once(everybody.clone())
+            .chain((1..).zip(names).map(|(id, name)| api::Choice {
+                k: format!("notes:{id}"),
+                label: name.into(),
+                ..everybody.clone()
+            }))
+            .collect();
+        let page = render_screen(&m, &facts(), &params("k=notes"), &Screen::Text(text));
+        let tabs = page.split("<div class='lt many'>").nth(1).unwrap().split("</div>").next().unwrap();
+        let labels: Vec<&str> = tabs
+            .split("<span>")
+            .skip(1)
+            .map(|rest| rest.split("</span>").next().unwrap())
+            .collect();
+        // Two who would read the same keep their whole names.
+        assert_eq!(labels, ["Everybody", "Nicola", "Serena", "Elmer", "Egon", "Ada", "Ada Moss"]);
+    }
+
+    #[test]
     fn the_book_page_draws_the_cover_only_when_it_is_in_ram() {
         let m = fixture_model();
         let b = screen(fixture!("book-on-device.json"));
@@ -2505,7 +2602,9 @@ mod tests {
         text.items[0].note = Some(evil.into());
         text.items[0].source = Some(evil.into());
         text.items[0].who = Some(evil.into());
-        let page = render_screen(&m, &facts(), &params("k=notes"), &Screen::Text(text));
+        text.choice = vec![api::Choice { k: "notes:all".into(), label: evil.into(), count: 1, on: true }];
+        let page = render_screen(&people_model(), &facts(), &params("k=notes"), &Screen::Text(text));
+        assert!(page.contains("<div class='lt'>"));
         assert!(!page.contains("<script") && !page.contains('"'));
         let page = render_problem(&m, &params(&format!("q={}", api::encode_query(evil))), Problem::Busy);
         assert!(!page.contains("<script"));
@@ -2564,6 +2663,25 @@ mod tests {
         let grid = 44 + 4 + 5 * 96;
         let book = 44 + 4 + 168 + 8 + 64 + 70 + 8 + 132 + 8 + 56 + 44;
         let text = 44 + 4 + 4 * 128 + 4 + 48;
+        // The tabs of a notes page take 44; under a band its items give
+        // 6 px each and a line of the quote.
+        let notes = |item: i32| 44 + 4 + 44 + 4 * item + 4 + 48;
+        assert!(16 + notes(128) <= 680 && 48 + notes(122) <= 680);
+        for (name, item) in [
+            ("a quote", 2 + 18 + 1 + 3 * 21 + 18 + 1),
+            ("a quote with a note", 2 + 18 + 1 + 2 * 21 + 2 + 2 * 19 + 18 + 1),
+            ("a note alone", 2 + 18 + 2 + 4 * 19 + 18 + 1),
+            ("the same without a source", 2 + 2 + 5 * 19 + 18 + 1),
+        ] {
+            assert!(item <= 122, "{name}: {item}");
+        }
+        for rule in [
+            ".ct.b .lt~.nt{height:122px;padding-top:2px}",
+            ".ct.b .lt~.nt .q{-webkit-line-clamp:3}",
+            ".ct.b .lt~.nt.hn .q{-webkit-line-clamp:2}",
+        ] {
+            assert!(CSS.contains(rule), "{rule}");
+        }
         // "This Kindle" with a pager: the free space is in the header, so
         // nothing below the pager (a `.fs` line would add 2 + 20 and break
         // the 680 with the band).
@@ -2783,6 +2901,13 @@ mod tests {
         put("full-problem-offline", render_problem(&full, &params(""), Problem::Offline));
         let bar = in_frame(&m, Frame::Bar);
         put("full-front-status-bar", render_screen(&bar, &f, &params(""), &six_front_rows()));
+        // A notes page with its tabs, in both windows, with and without a band.
+        let notes = screen(fixture!("text-notes-choice.json"));
+        for (name, frame) in [("notes-tabs", Frame::Stock), ("full-notes-tabs", Frame::Full)] {
+            let shared = in_frame(&people_model(), frame);
+            put(name, render_screen(&shared, &f, &params("k=notes"), &notes));
+            put(&format!("{name}-band"), render_screen(&shared, &f, &params("k=notes&n=busy"), &notes));
+        }
     }
 
     // ---- the review fixes ----
@@ -3530,6 +3655,7 @@ mod tests {
             ("grid", grid, grid),
             ("book", book(9 * 22), book(9 * 21)),
             ("text", text(152), text(147)),
+            ("text with tabs", 44 + text(144), 44 + text(136)),
             ("confirm", confirm, confirm),
             ("problem", problem, problem),
         ] {
@@ -3551,6 +3677,18 @@ mod tests {
         ] {
             assert!(height <= room, "{name}: {height} in {room}");
         }
+        // The same under the tabs of a notes page, without a band and with
+        // one: what is added is the row's own space above and below the text.
+        for (name, plain, banded) in [
+            ("a quote", 18 + 1 + 5 * 21, 18 + 1 + 4 * 21),
+            ("a quote with a note", 18 + 1 + 3 * 21 + 2 + 2 * 19, 18 + 1 + 2 * 21 + 2 + 2 * 19),
+            ("the same without a source", 1 + 3 * 21 + 2 + 3 * 19, 1 + 2 * 21 + 2 + 3 * 19),
+            ("a note alone", 18 + 2 + 5 * 19, 18 + 2 + 4 * 19),
+            ("the same without a source", 2 + 6 * 19, 2 + 4 * 19),
+        ] {
+            assert!(plain + 20 <= 144, "{name}: {plain} without a band");
+            assert!(banded + 23 <= 136, "{name}: {banded} with a band");
+        }
         // The sums hold for these rules.
         for rule in [
             ".ct.full .lr{height:65px}",
@@ -3561,6 +3699,11 @@ mod tests {
             ".ct.full.b .bl{max-height:189px;line-height:21px}",
             ".ct.full .nt{height:147px;",
             ".ct.full:not(.b) .nt{height:152px;",
+            ".ct.full .lt~.nt{height:144px;padding-top:1px}",
+            ".ct.full.b .lt~.nt{height:136px;padding-top:4px}",
+            ".ct.full.b .lt~.nt .q{-webkit-line-clamp:4}",
+            ".ct.full.b .lt~.nt.hn .q{-webkit-line-clamp:2}",
+            ".ct.full.b .lt~.nt.na .n{-webkit-line-clamp:4}",
             ".ct.full .pb2{margin-top:140px}",
         ] {
             assert!(FULL_CATALOG_CSS.contains(rule), "{rule}");

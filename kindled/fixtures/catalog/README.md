@@ -9,7 +9,7 @@ These files are the contract between the two pull requests of `../DESIGN.md` (se
   `server/spec/fixtures/files/catalog_api/` and `kindled/fixtures/catalog/`.
 - `SHA256SUMS` lists every `*.json` file. The SHA-256 of `SHA256SUMS` itself is the contract's
   identity; both test suites pin it (DESIGN.md 12.3). This README is not in `SHA256SUMS`.
-  For this version: `f5ae90c29f6eb9b8c22e1ae5b0b75af5abf15225e66d55d35e829281b83e1349`.
+  For this version: `c4315db629a0750452564c6eb60648f72c0ab845a04d1ef3734ebfceab79ad4e`.
 - A change is made in the canonical directory first; then `SHA256SUMS` is regenerated
   (`sha256sum *.json > SHA256SUMS`, C locale order) and both PRs take the new copy and constant.
 - Every book, author, series and quotation here is invented.
@@ -22,7 +22,9 @@ These files are the contract between the two pull requests of `../DESIGN.md` (se
    profile keys (`reader`, `delivery.can_claim`) were added that way: kindled 0.5.0 ignores them,
    and kindled 0.6.0 reads an answer without them as "no reader, nothing to claim". So was
    `items[].who`: kindled up to 0.7.1 ignores it, and kindled 0.7.2 reads an item without it as
-   made by nobody it can name.
+   made by nobody it can name. And `choice` of a `text` screen: it is only ever filled for a
+   request with `choice=1`, which a kindled that cannot draw it never sends, and an answer without
+   it is drawn without a choice.
 3. Every string is plain text. No HTML crosses. kindled escapes everything it draws.
 4. Book ids are `public_id`: exactly 20 lowercase hex characters. `author:`, `ser:` and `shelf:`
    keys end in the first 16 hex characters of SHA-256 over `"author\0" + name`
@@ -34,6 +36,9 @@ These files are the contract between the two pull requests of `../DESIGN.md` (se
 7. Any request may carry `u=<reader id>` in the query string (`^[0-9]{1,9}$`, a Folio user id):
    the reader who is using the Kindle. Absent, malformed or unknown: the answer is exactly the
    one without it. kindled 0.5.0 never sends it.
+8. A request for a `notes` key may carry `choice=1`: this kindled can draw the choice of whose
+   notes are listed. Without it the answer lists everybody's, `choice` is `[]` and the key is the
+   one asked for without its reader. kindled sends it together with `u`.
 
 ## Field reference
 
@@ -74,6 +79,7 @@ These files are the contract between the two pull requests of `../DESIGN.md` (se
 | | `device.removals` | bool or null | The daemon's last reported `removals` feature; null: never reported |
 | | `links[]` | `{k,label}` | 3 at most |
 | text | `page`, `pages`, `total`, `empty` | as in list | 4 items a page |
+| | `choice[]` | `{k,label,count,on}` | Whose notes can be listed: everybody's, then each reader's who made any, with how many. `on` is the one shown. `[]`: no `choice=1`, or nothing to tell apart |
 | | `items[].kind` | `highlight` `note` | |
 | | `items[].quote` | string or null | The highlighted passage; null for kind `note` |
 | | `items[].note` | string or null | The owner's note |
@@ -108,6 +114,7 @@ kindled URL that leads to it (`/<token>/cat?…`).
 | `search-empty.json` | `k=search&q=zzyzx` | `/cat?k=search&q=zzyzx` | `list` with no rows: the `empty` sentence, no pager |
 | `text-notes.json` | `k=notes&p=1` (needs `catalog_notes`) | `/cat?k=notes` | `text`: four items of two readers; the last matches no book and is nobody's |
 | `text-notes-book.json` | `k=notes:e7b5786676cad3a14fd9&p=1` | `/cat?k=notes:e7b5…` | `text` without the source line; a `note` item; an item without reader, place or date |
+| `text-notes-choice.json` | `k=notes&p=1&u=1&choice=1` | `/cat?k=notes` | `text` with the choice over it. A list of the whole library starts with the notes of reader `u` when they have any; `key` says so (`notes:1`), and everybody's are `notes:all`. For one book the keys are `notes:<id>.1` and `notes:<id>.all`, and it starts with everybody's |
 | `text-notes-empty.json` | `k=notes` with no annotations | `/cat?k=notes` | `text` with the `empty` sentence |
 
 ## Book: `GET /api/v1/catalog/screen?k=book:<id>`

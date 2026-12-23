@@ -78,6 +78,9 @@ body.ct .gap{flex-shrink:1}
 .nt.na.ns .n{-webkit-line-clamp:5}
 .nt .wh{display:block;height:18px;overflow:hidden;white-space:nowrap;font:13px/18px sans-serif;color:#555}
 .nt .wh b{color:#000}
+.ct.b .lt~.nt{height:122px;padding-top:2px}
+.ct.b .lt~.nt .q{-webkit-line-clamp:3}
+.ct.b .lt~.nt.hn .q{-webkit-line-clamp:2}
 .pb2{margin-top:72px;text-align:center}
 .pb2 h1{font:bold 30px/1.15 serif}
 .pb2 p{width:480px;margin:14px auto 0;font:18px/1.4 serif}

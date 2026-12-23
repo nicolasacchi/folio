@@ -1331,7 +1331,7 @@ fn first_name(name: &str) -> String {
 }
 
 /// `first_name`, unless two readers would then read the same: the whole name.
-fn short_name(people: &People, reader: &Reader) -> String {
+pub fn short_name(people: &People, reader: &Reader) -> String {
     let short = first_name(&reader.name);
     let same = people
         .readers

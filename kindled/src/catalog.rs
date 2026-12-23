@@ -506,10 +506,7 @@ impl Shared {
         if let Some(problem) = self.gate_call() {
             return Err(problem);
         }
-        let path = capi::with_reader(
-            capi::screen_path(&req.key, req.page, &req.q, req.tall),
-            &req.u,
-        );
+        let path = capi::screen_path_as(&req.key, req.page, &req.q, req.tall, &req.u);
         let answer = fetcher
             .get(&path, CALL_TIMEOUT_SECS, capi::MAX_ANSWER)
             .map_err(|_| Problem::Offline)?;
@@ -1329,6 +1326,31 @@ mod tests {
         assert_eq!(front(Some("1")), nicola);
         assert_eq!(front(None), nobody);
         assert_eq!(rig.paths().len(), 3);
+    }
+
+    #[test]
+    fn a_reader_asks_for_notes_with_the_choice_of_whose_and_each_choice_is_a_screen_of_its_own() {
+        let rig = Rig::new();
+        rig.queue(ok(fixture!("text-notes-choice.json")));
+        rig.queue(ok(fixture!("text-notes.json")));
+        rig.queue(ok(fixture!("text-notes.json")));
+        let ask = |key: &str, reader: Option<&str>| {
+            let req = Req::new(key, 1, "").for_reader(reader);
+            assert!(matches!(rig.catalog.screen(&req, LONG), Fetched::Ready(_)));
+        };
+        ask("notes", Some("1"));
+        ask("notes:all", Some("1"));
+        ask("notes", None);
+        // All three are in RAM now.
+        ask("notes:all", Some("1"));
+        assert_eq!(
+            rig.paths(),
+            vec![
+                "/api/v1/catalog/screen?k=notes&p=1&u=1&choice=1".to_string(),
+                "/api/v1/catalog/screen?k=notes%3Aall&p=1&u=1&choice=1".to_string(),
+                "/api/v1/catalog/screen?k=notes&p=1".to_string(),
+            ]
+        );
     }
 
     #[test]

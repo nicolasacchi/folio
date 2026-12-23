@@ -306,7 +306,9 @@
 <% if @annotations.any? %>
   <p class="section-label">
     Highlights &amp; notes (<%= @annotations.size %>)
-    <span class="muted small">· <%= link_to "all notes", annotations_path %></span>
+    <span class="muted small">· <%= link_to "all notes", annotations_path %>
+      · export <%= link_to "Markdown", export_annotations_path(format: "md", book_id: @book.id), data: { turbo: false } %>
+      or <%= link_to "CSV", export_annotations_path(format: "csv", book_id: @book.id), data: { turbo: false } %></span>
   </p>
   <% @annotations.each do |annotation| %>
     <blockquote class="annotation">

@@ -619,8 +619,13 @@ Kindle* switch in Folio must be on too.
   hour.
 - **Notes** lists highlights and notes, four to a page, of the whole library or
   of one book. When Folio knows two or more readers, the last line of each
-  starts with the name of who made it. The device's *Show notes and highlights
-  on the Kindle* switch in Folio turns this on.
+  starts with the name of who made it, and tabs over the list choose whose are
+  shown: *Everybody*, or one of the readers who made any. The list of the whole
+  library starts with those of whoever is reading, like Home and the Library; a
+  book's starts with everybody's, because its link counts them all. The choice
+  holds while paging and into a book and back. The tabs need a Folio that
+  offers them. The device's *Show notes and highlights on the Kindle* switch in
+  Folio turns the notes on.
 
 One thread talks to Folio for all of this: one request at a time, none
 repeated, at most 30 a minute, and it waits when Folio says so. When the answer

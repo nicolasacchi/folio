@@ -72,6 +72,13 @@ with `LIBRARY_ROOT`).
   reference is dropped, ledger-remembered, and its file never touched).
   Fan-out runs on the scan queue, per-book work serializes on the
   conversion queue, and queued work is cancellable.
+- **Failed jobs** (`FailedJobs`, top of the Catalog page, admins only):
+  the background jobs that stopped with an error, grouped by kind of job,
+  with the last error and the books concerned; the navigation counts them.
+  "Try again" queues a group once more at a lower priority, so that new
+  work goes first and the queue's single thread takes the retried jobs one
+  by one when it has nothing else; "Dismiss" forgets the group. A failed
+  job stays until one of the two is chosen.
 - **Enrichment** (`Library::Enrich`): fills only-blank descriptions,
   years and covers from Open Library (primary) and Google Books
   (fallback) behind a title/author plausibility check, throttled to
@@ -90,6 +97,11 @@ with `LIBRARY_ROOT`).
   reading-state summaries, file download by format, `.sdr` bundle
   GET/PUT with latest-mtime-wins. Consumed by `../kindled`. Only
   available (non-missing) files are offered.
+- **Notes export** (`Annotations::Export`, `/notes/export.md` or `.csv`):
+  the Notes page's scope (`kind`, `reader`, `q`), or one book's with
+  `book_id`, as a file for anyone signed in, like the pages that show them.
+  The response body reads the rows in batches, so a reader's thousands of
+  notes take no more memory than a few.
 - **Reader profiles**: every user is a reader with a display name
   (`users.name`; the email is only for signing in). Once signed in,
   anyone switches to any other reader from the header menu, with no

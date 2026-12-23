@@ -144,7 +144,10 @@ the other daemon features. Smart shelves stay household-wide (the newest state o
 it).</p>
 <p><strong>Whose a highlight is.</strong> An annotation has a reader (<code>annotations.user_id</code>), and
 the Notes page, the book page and the web reader name them beside each highlight and note when Folio has two
-or more users; the Notes page also filters by reader (<code>?reader=&lt;user id&gt;</code>). On a Kindle the
+or more users; the Notes page also filters by reader (<code>?reader=&lt;user id&gt;</code>).
+<code>GET /notes/export.md</code> or <code>.csv</code> is the same list with the same parameters, all pages of it, or
+one book's with <code>book_id</code>, for whoever may see the page: <code>Annotations::Export</code> orders it by book
+and location, holds only the ids and reads the rows in batches while the response is written. On a Kindle the
 reader is written nowhere but in which sidecar holds the annotation: a bundle is one reader's, and its
 <code>.azw3r</code> member lists that reader's <code>annotation.personal.highlight|note|bookmark</code>
 objects (on the Paperwhite 12, firmware 5.18.5: start and end as plain text offsets, then the created and
@@ -182,7 +185,7 @@ screen (five templates: front, grid, list, book, text), so a new list is a serve
 daemon binary. The daemon's single <code>catalog</code> worker thread is the only new caller; it makes
 one call at a time with an 8&nbsp;s timeout, keeps a small RAM cache (never a file), and never takes
 the sync pass lock.</p>
-<pre>GET  /catalog/screen?k=&amp;p=&amp;q=&amp;u=&amp;rows=        → one screen (k defaults to front)
+<pre>GET  /catalog/screen?k=&amp;p=&amp;q=&amp;u=&amp;rows=&amp;choice= → one screen (k defaults to front)
 GET  /catalog/books/:public_id/cover             → small grayscale JPEG, any catalog book
 POST /catalog/books/:public_id/delivery[?u=]     → send to the calling device
 POST /catalog/books/:public_id/eviction          → ask for removal from the calling device
@@ -202,8 +205,9 @@ the JSON in <code>server/spec/fixtures/files/catalog_api/</code>, shared byte fo
 query string (also on a POST): the reader who is using the Kindle, as chosen on its People screen. Absent,
 malformed (anything but <code>^[0-9]{1,9}$</code>), unknown, or sent by a device whose <code>reader_profiles</code>
 switch is off, it names nobody and the answer is exactly the one without it; kindled 0.5.0 never sends it.
-A reader changes three screens (the front page's first section, <code>foryou</code>, the book page's
-<code>reader</code> and <code>delivery.can_claim</code>), whose book a send makes, and is required by
+A reader changes four screens (the front page's first section, <code>foryou</code>, the book page's
+<code>reader</code> and <code>delivery.can_claim</code>, and with <code>choice=1</code> whose notes
+<code>notes</code> starts with), whose book a send makes, and is required by
 <em>make it mine</em>.</p>
 <table>
   <tr><th><code>screen</code></th><th>Keys (<code>k</code>)</th><th>Content</th></tr>
@@ -211,7 +215,7 @@ A reader changes three screens (the front page's first section, <code>foryou</co
   <tr><td><code>grid</code></td><td><code>all</code>, <code>authors</code>, <code>series</code></td><td>Always 27 cells, A to Z then #; <code>k</code> null for an empty letter</td></tr>
   <tr><td><code>list</code></td><td><code>new</code>, <code>all:&lt;l&gt;</code>, <code>authors:&lt;l&gt;</code>, <code>author:&lt;h&gt;</code>, <code>series:&lt;l&gt;</code>, <code>ser:&lt;h&gt;</code>, <code>shelves</code>, <code>cat:&lt;root&gt;</code>, <code>cat:&lt;root&gt;.&lt;sub&gt;</code>, <code>catall:&lt;root&gt;</code>, <code>uncat</code>, <code>shelf:&lt;h&gt;</code>, <code>search</code>, <code>fulltext</code>, <code>device</code>, <code>foryou</code></td><td>8 rows a page (9 in full screen): book rows (<code>t:"book"</code>) or navigation rows (<code>t:"nav"</code>); <code>page</code>, <code>pages</code>, <code>total</code>, <code>empty</code>. <code>foryou</code> is the reader's picks (up to 24), an empty list for nobody</td></tr>
   <tr><td><code>book</code></td><td><code>book:&lt;id&gt;</code></td><td>Title, author, size of the file this device would download, blurb, cover hash, <code>delivery</code> state and flags, <code>device</code> (<code>paused</code>, <code>removals</code>), <code>reader</code>, up to 3 links</td></tr>
-  <tr><td><code>text</code></td><td><code>notes</code>, <code>notes:&lt;id&gt;</code></td><td>4 highlights or notes a page, read-only; needs <code>catalog_notes</code>. Each item's <code>who</code> is the name of the reader who made it, for a device told about two or more readers; null otherwise and for an item nobody is known to have made</td></tr>
+  <tr><td><code>text</code></td><td><code>notes</code>, <code>notes:&lt;id&gt;</code>; with <code>choice=1</code> also <code>notes:&lt;who&gt;</code>, <code>notes:&lt;id&gt;.&lt;who&gt;</code></td><td>4 highlights or notes a page, read-only; needs <code>catalog_notes</code>. Each item's <code>who</code> is the name of the reader who made it, for a device told about two or more readers; null otherwise and for an item nobody is known to have made. <code>choice</code>: whose can be listed</td></tr>
 </table>
 <p><code>&lt;l&gt;</code> is <code>a</code> to <code>z</code> or <code>0</code>; <code>&lt;h&gt;</code> is the first
 16 hex characters of SHA-256 over <code>"author\0"+name</code> (<code>series\0</code>,
@@ -227,6 +231,17 @@ and <code>pages</code> count by that; the <code>front</code> has 6 book rows, th
 "New in Folio"; and the <code>book</code> screen's blurb may have 900 characters instead of 600. The other screens
 do not change. Any other value, or none, means 8 rows, and the answer is exactly the one without
 <code>rows</code>.</p>
+<p><strong>Whose notes, <code>choice</code>.</strong> kindled adds <code>choice=1</code> to a <code>notes</code>
+request made for a reader: it can draw the choice of whose notes are listed. The answer's <code>choice</code> is then
+a list of <code>{k, label, count, on}</code>, everybody's and one for each reader who made any (nobody's are only in
+everybody's), or <code>[]</code> where all the notes are of one maker or the device is told about fewer than two
+readers. <code>&lt;who&gt;</code> in a key is <code>all</code> or a reader id, and the answer's <code>key</code>
+says whose are shown, so kindled keeps the choice by keeping the key. <code>notes</code> alone starts with the notes
+of <code>u</code>, or with everybody's when <code>u</code> has none; <code>notes:&lt;id&gt;</code> starts with
+everybody's, the number its link on the book page says. A reader without notes, or one Folio does not have, gives
+everybody's. Any other value of <code>choice</code>, or none, lists everybody's under the plain key with
+<code>choice</code> <code>[]</code>, for a kindled that cannot draw it; a server that does not know the parameter
+does the same, and kindled then draws no tabs.</p>
 <p><strong>Delivery state</strong> comes from <code>KindleCatalog::BookStatus</code>, in this order:
 <code>unsendable</code> (reason <code>external</code>); <code>removing</code> (active delivery with a removal
 requested); <code>on_device</code>; <code>unsendable</code> (reason <code>drm</code>); <code>converting</code> (queued,
@@ -355,7 +370,13 @@ syncing.</p>
       progress bars per device and, with two or more readers, per reader (the book page, the Reading
       page and the device page name whose each Kindle bookmark is), highlights &amp; notes section,
       /notes browser (both name who made each highlight and note with two or more readers; /notes
-      filters by reader).</li>
+      filters by reader, and what it or a book page lists can be saved as Markdown or CSV).</li>
+  <li>Catalog page: library scan, catalog operations and, for admins, the background jobs that
+      failed (nothing is shown while there are none). They are grouped by kind of job with the
+      count, the time and first line of the last error, and links to the books. <em>Try again</em>
+      puts a group back in its queue with priority 10, after all ordinary work (0), so the queue's
+      one thread runs the jobs singly and new books do not wait for them; <em>Dismiss</em> deletes
+      them. The navigation shows the number as "Catalog (n)", on phones too.</li>
   <li>Reader profiles: the header names who is reading and switches reader in one tap
       (a <code>&lt;details&gt;</code> menu, no JavaScript, on phones too). With two or more
       readers, the book page, the queue and the device page show whose each book on a Kindle

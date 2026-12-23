@@ -579,6 +579,100 @@ RSpec.describe "Kindle catalog screens", type: :request do
       expect(json["items"].first).to include("quote" => "His.", "who" => nil)
     end
 
+    describe "the choice of whose notes are listed" do
+      let!(:nicola) { create(:user, email_address: "nik@example.com", name: "Nicola") }
+      let!(:serena) { create(:user, email_address: "serena@example.com", name: "Serena") }
+      let!(:elmer) { create(:user, email_address: "elmer@example.com", name: "Elmer") }
+
+      before do
+        5.times { |n| create(:annotation, book: book, device: device, user: nicola, content: "His #{n}.", added_at: n.days.ago) }
+        create(:annotation, book: book, device: device, user: serena, content: "Hers.", added_at: 1.hour.ago)
+        create(:annotation, book: nil, device: device, raw_title: "Loose", content: "Nobody's.", added_at: 2.hours.ago)
+      end
+
+      def choose(key, reader: nicola, **params)
+        screen(key, u: reader.id.to_s, choice: "1", **params)
+      end
+
+      def tabs = json["choice"].map { |tab| tab.values_at("k", "label", "count", "on") }
+
+      def quotes = json["items"].map { |item| item["quote"] }
+
+      it "starts with the notes of whoever is reading, and offers everybody's and each reader's who made any" do
+        choose("notes")
+
+        expect(json).to include("key" => "notes:#{nicola.id}", "total" => 5, "pages" => 2, "meta" => "5 notes")
+        expect(quotes).to eq([ "His 0.", "His 1.", "His 2.", "His 3." ])
+        expect(tabs).to eq([ [ "notes:all", "Everybody", 7, false ], [ "notes:#{nicola.id}", "Nicola", 5, true ],
+                             [ "notes:#{serena.id}", "Serena", 1, false ] ])
+      end
+
+      it "lists whose was chosen, whoever is reading, on every page" do
+        choose("notes:#{serena.id}")
+        expect(json).to include("key" => "notes:#{serena.id}", "total" => 1, "pages" => 1)
+        expect(quotes).to eq([ "Hers." ])
+
+        choose("notes:#{nicola.id}", reader: serena, p: "2")
+        expect(json).to include("key" => "notes:#{nicola.id}", "page" => 2)
+        expect(quotes).to eq([ "His 4." ])
+
+        choose("notes:all", p: "2")
+        expect(json).to include("key" => "notes:all", "total" => 7, "page" => 2)
+        expect(tabs.first).to eq([ "notes:all", "Everybody", 7, true ])
+      end
+
+      it "starts with everybody's for a reader who has none, and for one who is gone" do
+        choose("notes", reader: elmer)
+        expect(json).to include("key" => "notes:all", "total" => 7)
+
+        [ elmer.id, 999_999 ].each do |id|
+          choose("notes:#{id}")
+          expect(json).to include("key" => "notes:all", "total" => 7), id.to_s
+        end
+      end
+
+      it "starts a book's notes with everybody's, as many as its page says, and narrows them to a reader" do
+        choose("notes:#{book.public_id}")
+        expect(json).to include("key" => "notes:#{book.public_id}.all", "total" => 6, "title" => book.title)
+        expect(tabs.map(&:first)).to eq([ "all", nicola.id, serena.id ].map { |who| "notes:#{book.public_id}.#{who}" })
+
+        choose("notes:#{book.public_id}.#{serena.id}")
+        expect(json).to include("total" => 1, "up" => { "k" => "book:#{book.public_id}", "label" => "Book" })
+        expect(quotes).to eq([ "Hers." ])
+      end
+
+      it "offers nothing to choose where all the notes are one reader's" do
+        only = kindle_book(title: "The Weir")
+        create(:annotation, book: only, device: device, user: serena, content: "Hers.")
+
+        choose("notes:#{only.public_id}")
+
+        expect(json).to include("key" => "notes:#{only.public_id}", "total" => 1, "choice" => [])
+      end
+
+      it "lists everybody's under the plain key for a kindled that does not ask for the choice" do
+        screen("notes", u: nicola.id.to_s)
+
+        expect(json).to include("key" => "notes", "total" => 7, "choice" => [])
+      end
+
+      it "lists everybody's while the device's reader profiles are off" do
+        device.update!(reader_profiles: false)
+
+        choose("notes")
+
+        expect(json).to include("key" => "notes", "total" => 7, "choice" => [])
+      end
+
+      it "is 404 not_found for a malformed choice" do
+        [ "notes:nobody", "notes:#{book.public_id}.", "notes:#{book.public_id}.x", "notes:12.all" ].each do |key|
+          choose(key)
+
+          expect(response).to have_http_status(:not_found), key
+        end
+      end
+    end
+
     it "gives a unix time for a dated row" do
       time = Time.zone.parse("2026-12-10 10:00:00")
       create(:annotation, book: book, device: device, added_at: time)
