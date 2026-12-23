@@ -29,6 +29,15 @@
 //! book has one value for everybody and every page is byte for byte the page
 //! 0.6.1 sent (`positions.css` is only appended while they are in force).
 //!
+//! A page can also fill the whole screen, 636x848 ([`Frame::Full`]). It then
+//! draws what the browser's bars were there for: a header with the reader's
+//! chip, a handle that lays the Kindle's own status bar over it, and a way
+//! out of Folio. The catalog's pages take the same header from here. With
+//! the status bar laid over the page ([`Frame::Bar`]) one link covers
+//! everything below it, and a tap takes the bar away again. A page in the
+//! stock window carries none of it (`full.css` is only appended to a page
+//! that fills the screen).
+//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -64,6 +73,11 @@ pub const PEOPLE_CSS: &str = include_str!("people.css");
 /// reader the active one has started); appended to a page only while reader
 /// positions are in force.
 pub const POSITIONS_CSS: &str = include_str!("positions.css");
+/// The rules of a page that fills the screen: the body, the header (`fh`)
+/// with its handle (`fg`) and its way out (`fc`), the link over the page
+/// (`ov`), and the taller covers of Home and the Library. Appended after
+/// every other sheet, and only to such a page.
+pub const FULL_CSS: &str = include_str!("full.css");
 
 /// Covers per Library page (5 x 3).
 pub const PAGE_SIZE: usize = 15;
@@ -134,10 +148,13 @@ pub enum Notice {
     /// Reader positions: the book was not opened because the active reader's
     /// sidecar could not be put in place.
     NoSwap,
+    /// Full screen: the Kindle did not accept leaving Folio. The page that
+    /// says so has the browser's bars back, and with them its own way out.
+    NoClose,
 }
 
 impl Notice {
-    pub const ALL: [Notice; 11] = [
+    pub const ALL: [Notice; 12] = [
         Notice::Sync,
         Notice::Busy,
         Notice::Paused,
@@ -149,6 +166,7 @@ impl Notice {
         Notice::NoReader,
         Notice::Saving,
         Notice::NoSwap,
+        Notice::NoClose,
     ];
 
     pub fn code(self) -> &'static str {
@@ -164,6 +182,7 @@ impl Notice {
             Notice::NoReader => "noreader",
             Notice::Saving => "saving",
             Notice::NoSwap => "noswap",
+            Notice::NoClose => "noclose",
         }
     }
 
@@ -198,6 +217,11 @@ impl Notice {
             Notice::NoSwap => Some((
                 "Your bookmark of this book could not be put in place.",
                 "The book was not opened. See kindled.log.",
+                "OK",
+            )),
+            Notice::NoClose => Some((
+                "Could not leave Folio.",
+                "Use the \u{2715} of the browser.",
                 "OK",
             )),
             Notice::Sync | Notice::Paused | Notice::NoLipc | Notice::Frozen => None,
@@ -1001,11 +1025,59 @@ pub fn catalog_bar(model: &PageModel) -> String {
     layout(model).catalog_bar()
 }
 
-/// The name chip for the header of a catalog page; empty without People.
+/// The name chip for the header of a catalog page; empty without People, and
+/// on a page that fills the screen, which has it in [`full_header`].
 pub fn chip(model: &PageModel) -> String {
+    if model.frame != Frame::Stock {
+        return String::new();
+    }
     people_of(model)
         .map(|people| chip_html(token_of(model), people, false))
         .unwrap_or_default()
+}
+
+/// What the window adds to the class of the body: `full` for a page that
+/// fills the screen, `over` as well while the Kindle's status bar lies over
+/// it.
+pub fn frame_class(frame: Frame) -> &'static str {
+    match frame {
+        Frame::Stock => "",
+        Frame::Full => " full",
+        Frame::Bar => " full over",
+    }
+}
+
+/// The header of a page that fills the screen, the first thing in its body:
+/// the reader's chip, the handle that lays the Kindle's status bar over it,
+/// and Close. It is as tall as that bar, so the bar hides the header and
+/// nothing else. `hidden`: the hidden fields that bring the same page back.
+/// Empty in the stock window.
+pub fn full_header(model: &PageModel, hidden: &str) -> String {
+    if model.frame == Frame::Stock {
+        return String::new();
+    }
+    let token = token_of(model);
+    let chip = people_of(model)
+        .map(|people| chip_html(token, people, false))
+        .unwrap_or_default();
+    format!(
+        "<div class='fh'>\n{chip}\
+         <form class='fg' method='post' action='/{token}/bar'>{hidden}\
+         <button type='submit' aria-label='Show the status bar'><i></i></button></form>\n\
+         <form class='fc' method='post' action='/{token}/close'>\
+         <button type='submit'>Close<i></i></button></form>\n</div>\n"
+    )
+}
+
+/// The link over the whole page while the Kindle's status bar is laid over
+/// its header: any tap takes the bar away and does nothing else. `href`: the
+/// same page without the bar, already escaped for an attribute. Empty in
+/// every other window.
+pub fn veil(model: &PageModel, href: &str) -> String {
+    if model.frame != Frame::Bar {
+        return String::new();
+    }
+    format!("<a class='ov' href='{href}' aria-label='Hide the status bar'></a>\n")
 }
 
 /// The reader whose Home this is; `None` without People.
@@ -1276,6 +1348,11 @@ impl Layout<'_> {
         self.items.len()
     }
 
+    /// The page fills the screen and has a header of its own.
+    fn full(&self) -> bool {
+        self.model.frame != Frame::Stock
+    }
+
     /// The reader whose Home this is, with People on.
     fn active(&self) -> Option<&Reader> {
         self.people
@@ -1314,6 +1391,19 @@ impl Layout<'_> {
 
     fn here(&self) -> String {
         self.href(self.view, self.page)
+    }
+
+    /// Where a link of the owner leads, for an attribute. From a page that
+    /// fills the screen it goes through the daemon, which gives the browser
+    /// its bars back first: the site has no header of ours and no way back.
+    /// `index`: the link's place in the configuration, which is how the
+    /// daemon finds it; the request never carries a URL.
+    fn link_href(&self, index: usize, link: &HomeLink) -> String {
+        if self.full() {
+            format!("/{}/out?l={}", self.token, index.saturating_add(1))
+        } else {
+            escape_html(&link.url)
+        }
     }
 
     /// The hidden fields every form carries so the answer returns here.
@@ -1372,6 +1462,9 @@ impl Layout<'_> {
         if self.positions() {
             out.push_str(POSITIONS_CSS);
         }
+        if self.full() {
+            out.push_str(FULL_CSS);
+        }
         out.push_str("</style>\n</head>\n");
         let readers = self.people.map_or(0, |people| people.readers.len());
         let class = match self.view {
@@ -1382,9 +1475,13 @@ impl Layout<'_> {
             View::Who => format!("ppl n{readers}"),
         };
         out.push_str(&format!(
-            "<body class='{class}{}'>\n",
-            if band.is_some() { " b" } else { "" }
+            "<body class='{class}{}{}'>\n",
+            if band.is_some() { " b" } else { "" },
+            frame_class(model.frame)
         ));
+        if self.full() {
+            out.push_str(&full_header(model, &self.hidden(None)));
+        }
         let banded = band.is_some();
         if let Some(band) = band {
             out.push_str(&self.band_html(&band));
@@ -1396,6 +1493,9 @@ impl Layout<'_> {
             View::Who => self.who(&mut out),
         }
         out.push_str(&self.bar());
+        if self.full() {
+            out.push_str(&veil(model, &self.here()));
+        }
         out.push_str("</body>\n</html>\n");
         out
     }
@@ -1460,7 +1560,7 @@ impl Layout<'_> {
             out.push_str("<div class='gap'></div>\n");
             return;
         }
-        if let Some(people) = self.people {
+        if let Some(people) = self.people.filter(|_| !self.full()) {
             out.push_str(&chip_html(self.token, people, true));
         }
         let Some(first) = self.items.first().filter(|item| item.kind != Kind::Missing) else {
@@ -2345,8 +2445,10 @@ impl Layout<'_> {
         }
         // With People on the header's right-hand side is the name chip (the
         // way to the People screen), and the version rides in the heading of
-        // the facts below, so More is no taller than it was.
-        match self.people {
+        // the facts below, so More is no taller than it was. A page that
+        // fills the screen has the chip in its own header.
+        let chipped = self.people.filter(|_| !self.full());
+        match chipped {
             Some(people) => out.push_str(&format!(
                 "<div class='pt'><h1>Folio</h1>{}</div>\n",
                 chip_html(self.token, people, false).trim_end()
@@ -2362,15 +2464,16 @@ impl Layout<'_> {
             .any(|link| link.url.starts_with("https://"))
         {
             out.push_str("<div class='sec'><b>Links</b>\n");
-            for link in model
+            for (index, link) in model
                 .links
                 .iter()
-                .filter(|link| link.url.starts_with("https://"))
+                .enumerate()
+                .filter(|(_, link)| link.url.starts_with("https://"))
                 .take(MAX_LINKS)
             {
                 out.push_str(&format!(
                     "<a class='lk' href='{}' rel='noreferrer noopener'>{}<span>{}</span></a>\n",
-                    escape_html(&link.url),
+                    self.link_href(index, link),
                     escape_html(&link.label),
                     escape_html(&host_of(&link.url))
                 ));
@@ -2380,7 +2483,8 @@ impl Layout<'_> {
         let total = self.pending.len();
         // A band takes 48 px: with one, the list shows one title, so More
         // (six links, the facts) still ends above the bar without scrolling.
-        let shown = if banded { 1 } else { 2 };
+        // A page that fills the screen has the room for both.
+        let shown = if banded && !self.full() { 1 } else { 2 };
         if total > 0 {
             let note = if total <= shown {
                 "at the next sync".to_string()
@@ -2407,7 +2511,7 @@ impl Layout<'_> {
         if total > 0 {
             books.push_str(&format!(" \u{b7} {total} on the way"));
         }
-        if self.people.is_some() {
+        if chipped.is_some() {
             out.push_str(&format!(
                 "<div class='sec'><b>This Kindle<span>{}</span></b>\n",
                 escape_html(&version)
@@ -2429,7 +2533,13 @@ impl Layout<'_> {
                 escape_html(&value)
             ));
         }
-        out.push_str("</div>\n<div class='gap'></div>\n");
+        out.push_str("</div>\n");
+        if self.full() {
+            out.push_str(
+                "<p class='tip'>Tap the mark at the top for the clock, the battery and the Kindle&#39;s settings.</p>\n",
+            );
+        }
+        out.push_str("<div class='gap'></div>\n");
     }
 
     // -- the bar --
@@ -2552,7 +2662,8 @@ impl Layout<'_> {
         };
         format!(
             "<a class='c ow' href='{}' rel='noreferrer noopener'>{}</a>\n",
-            escape_html(&link.url),
+            // The first link of the configuration (see `owner_link`).
+            self.link_href(0, link),
             escape_html(&link.label)
         )
     }
@@ -4288,7 +4399,7 @@ mod tests {
         for bad in ["", "OPENING", "opening ", "<script>", "sync&x=1", "../x"] {
             assert_eq!(Notice::from_code(bad), None, "{bad:?}");
         }
-        assert_eq!(Notice::ALL.len(), 11);
+        assert_eq!(Notice::ALL.len(), 12);
         // A successful open has no answer: the old code is just a plain page.
         assert_eq!(Notice::from_code("opening"), None);
         let mut m = model(vec![book("a", "A", Some(5))]);
@@ -5591,7 +5702,7 @@ mod tests {
 
     #[test]
     fn the_people_stylesheet_keeps_the_rules_of_the_others() {
-        for sheet in [PEOPLE_CSS, POSITIONS_CSS] {
+        for sheet in [PEOPLE_CSS, POSITIONS_CSS, FULL_CSS] {
             assert!(!sheet.contains('"'));
             for forbidden in ["url(", "@import", "@font-face", "animation", "transition", "opacity", "rgb", "gray", "grey"] {
                 assert!(!sheet.contains(forbidden), "{forbidden}");
@@ -5760,6 +5871,412 @@ mod tests {
         m.shelf = Shelf::All;
         m.sort = Sort::Title;
         snapshot("people_library", &render(&m));
+    }
+
+    // ---- full screen ----
+
+    fn framed(mut m: PageModel, frame: Frame) -> PageModel {
+        m.frame = frame;
+        m
+    }
+
+    /// Every view of a Kindle with nine books, two owner links and one title
+    /// on its way, without reader profiles and with them.
+    fn every_view() -> Vec<PageModel> {
+        let mut out = Vec::new();
+        for people in [None, Some(two())] {
+            for view in [View::Home, View::Library, View::Who, View::More] {
+                let mut m = model(unread(9));
+                m.people = people.clone();
+                m.view = view;
+                m.pending = vec!["Soon".into()];
+                m.links = vec![
+                    link("KB", "https://kb.example.org/a?b=1"),
+                    link("Second", "https://two.example.org/"),
+                ];
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// The pixels `sheet` gives `property` for exactly `selector` (the last
+    /// number of the value).
+    fn px(sheet: &str, selector: &str, property: &str) -> i32 {
+        sheet
+            .split('}')
+            .filter_map(|rule| rule.split_once('{'))
+            .filter(|(selectors, _)| selectors.split(',').any(|one| one.trim() == selector))
+            .flat_map(|(_, body)| body.split(';'))
+            .filter_map(|decl| decl.split_once(':'))
+            .filter(|(name, _)| name.trim() == property)
+            .find_map(|(_, value)| {
+                let last = value.split_whitespace().next_back()?;
+                last.trim_end_matches("px").parse::<i32>().ok()
+            })
+            .unwrap_or_else(|| panic!("{selector} has no {property}"))
+    }
+
+    #[test]
+    fn a_page_in_the_stock_window_carries_nothing_of_the_full_screen() {
+        for m in every_view() {
+            let page = render(&m);
+            assert!(!page.contains(FULL_CSS), "{:?}", m.view);
+            for markup in ["class='fh'", "class='ov'", "class='tip'", "/bar'", "/close'", "/out?"] {
+                assert!(!page.contains(markup), "{:?}: {markup}", m.view);
+            }
+            assert_eq!(full_header(&m, "<input>"), "");
+            assert_eq!(veil(&m, "/x"), "");
+        }
+        assert_eq!(frame_class(Frame::Stock), "");
+    }
+
+    #[test]
+    fn a_full_page_starts_with_the_header_and_names_the_reader_only_there() {
+        for m in every_view() {
+            let m = framed(m, Frame::Full);
+            let page = render(&m);
+            assert!(page.contains(FULL_CSS));
+            let body = page.split("<body class='").nth(1).unwrap();
+            let (class, body) = body.split_once("'>\n").unwrap();
+            assert!(class.ends_with(" full"), "{class}");
+            assert!(body.starts_with("<div class='fh'>\n"), "{body}");
+            let header = body.split("</div>").next().unwrap();
+            let chip = format!(
+                "<a class='chip' href='/{TOKEN}/home?v=who'><b>N</b><span>Nicola</span></a>"
+            );
+            let chips = usize::from(m.people.is_some());
+            assert_eq!(header.matches(&chip).count(), chips, "{:?}", m.view);
+            assert_eq!(page.matches("class='chip").count(), chips, "{:?}", m.view);
+            assert!(!page.contains("class='ov'"));
+            assert!(!page.contains("<script") && !page.contains('"'));
+        }
+        // The first-run page and the one of a busy storage have it too.
+        let empty = framed(with_people(model(vec![]), two()), Frame::Full);
+        let mut busy = empty.clone();
+        busy.storage_ok = false;
+        for m in [empty, busy] {
+            let page = render(&m);
+            assert!(page.contains("<form class='fc'"), "{page}");
+            assert_eq!(page.matches("class='chip").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_band_lies_under_the_header_of_a_full_page() {
+        let mut m = framed(model(unread(9)), Frame::Full);
+        m.notice = Some(Notice::Busy);
+        let page = render(&m);
+        assert!(page.contains("<body class='home b full'>\n<div class='fh'>"), "{page}");
+        assert!(page.contains("</form>\n</div>\n<a class='band'"), "{page}");
+    }
+
+    #[test]
+    fn the_handle_and_close_are_forms_that_name_the_page_they_are_on() {
+        for m in every_view() {
+            let m = framed(m, Frame::Full);
+            let page = render(&m);
+            for form in page.split("<form ").skip(1) {
+                let head = form.split('>').next().unwrap();
+                assert!(
+                    head.contains(&format!("method='post' action='/{TOKEN}/")),
+                    "{head}"
+                );
+            }
+            // The handle returns to the very page Sync now returns to.
+            let fields = |class: &str| {
+                let form = page.split(&format!("<form class='{class}'")).nth(1).unwrap();
+                form.split_once('>').unwrap().1.split("<button").next().unwrap().to_string()
+            };
+            assert_eq!(fields("fg"), fields("sy"), "{:?}", m.view);
+            assert!(fields("fg").contains("name='v'") && fields("fg").contains("name='p'"));
+            // Close needs to know nothing but the token.
+            assert_eq!(fields("fc"), "");
+            assert!(page.contains(&format!("action='/{TOKEN}/bar'>")));
+            assert!(page.contains(&format!("action='/{TOKEN}/close'>")));
+        }
+        // A tab of the Library, its order and its page travel too.
+        let mut m = lib(with_people(model(unread(20)), two()), 2);
+        m.shelf = Shelf::Reader("2".into());
+        m.sort = Sort::Title;
+        assert!(render(&framed(m, Frame::Full)).contains(&format!(
+            "action='/{TOKEN}/bar'><input type='hidden' name='v' value='lib'>\
+             <input type='hidden' name='p' value='2'><input type='hidden' name='t' value='2'>\
+             <input type='hidden' name='s' value='title'><button"
+        )));
+    }
+
+    #[test]
+    fn under_the_status_bar_lies_the_same_page_with_one_link_over_it() {
+        for m in every_view() {
+            let full = render(&framed(m.clone(), Frame::Full));
+            let page = render(&framed(m.clone(), Frame::Bar));
+            assert_eq!(page.matches("class='ov'").count(), 1, "{:?}", m.view);
+            let link = page.split("<a class='ov'").nth(1).unwrap().split("</a>\n").next().unwrap();
+            let without = page
+                .replace(&format!("<a class='ov'{link}</a>\n"), "")
+                .replace(" full over'>", " full'>");
+            assert_eq!(without, full, "{:?}", m.view);
+        }
+        // It leads to the same page: tab, order and page number, and neither
+        // the bar nor the answer to a button.
+        let mut m = lib(with_people(model(unread(20)), two()), 2);
+        m.shelf = Shelf::All;
+        m.sort = Sort::Title;
+        m.notice = Some(Notice::Busy);
+        let page = render(&framed(m, Frame::Bar));
+        assert!(page.contains(&format!(
+            "<a class='ov' href='/{TOKEN}/home?v=lib&amp;t=all&amp;s=title&amp;p=2' "
+        )), "{page}");
+    }
+
+    #[test]
+    fn a_full_page_reaches_the_owners_links_through_the_daemon_only() {
+        for frame in [Frame::Full, Frame::Bar] {
+            for m in every_view() {
+                let page = render(&framed(m, frame));
+                assert!(!page.contains("href='http"), "{page}");
+            }
+        }
+        // More numbers them in their order.
+        let mut m = more(model(vec![]));
+        m.links = (1..=6)
+            .map(|n| link(&format!("L{n}"), &format!("https://h{n}.example.org/secret")))
+            .collect();
+        let page = render(&framed(m.clone(), Frame::Full));
+        for n in 1..=6 {
+            assert!(page.contains(&format!(
+                "<a class='lk' href='/{TOKEN}/out?l={n}' rel='noreferrer noopener'>L{n}<span>h{n}.example.org</span></a>"
+            )), "{page}");
+        }
+        assert!(!page.contains("secret"));
+        // The cell on Home's bar is the first of them.
+        m.view = View::Home;
+        assert!(bar_of(&framed(m, Frame::Full)).contains(&format!(
+            "<a class='c ow' href='/{TOKEN}/out?l=1' rel='noreferrer noopener'>L1</a>"
+        )));
+    }
+
+    #[test]
+    fn more_in_full_explains_the_handle_and_lists_two_titles_under_a_band_too() {
+        let mut m = more(with_people(model(unread(3)), two()));
+        m.pending = vec!["Aa".into(), "Bb".into(), "Cc".into()];
+        m.notice = Some(Notice::Busy);
+        let page = render(&framed(m, Frame::Full));
+        assert!(page.contains(
+            "<p class='tip'>Tap the mark at the top for the clock, the battery and the Kindle&#39;s settings.</p>"
+        ), "{page}");
+        assert!(page.contains("<span class='li'>Bb</span>") && page.contains("and 1 more"));
+        // The chip left the title line, so the version is back in it.
+        assert!(page.contains("<h1>Folio</h1><span>kindled 0.4.1+abc1234</span></div>"));
+        assert_eq!(page.matches("0.4.1+abc1234").count(), 1);
+    }
+
+    #[test]
+    fn a_folio_that_could_not_be_left_says_so_and_leads_back_to_home() {
+        let mut m = model(unread(9));
+        m.notice = Notice::from_code("noclose");
+        let page = render(&m);
+        assert!(page.contains(&format!(
+            "<a class='band' href='/{TOKEN}/home'><span><b>Could not leave Folio.</b> \
+             Use the \u{2715} of the browser.</span><i>OK</i></a>"
+        )), "{page}");
+        assert!(!page.contains("class='fh'"), "the browser has its own bars");
+    }
+
+    #[test]
+    fn every_full_page_fits_the_738_px_under_the_header_and_690_with_a_band() {
+        let full = |selector: &str, property: &str| px(FULL_CSS, selector, property);
+        let home = |selector: &str, property: &str| px(CSS, selector, property);
+        let people = |selector: &str, property: &str| px(PEOPLE_CSS, selector, property);
+        let room = 848 - full(".fh", "height") - home(".bar", "height");
+        // The band and the 8 px under it.
+        let banded = room - home(".band", "flex") - 8;
+        assert_eq!((room, banded), (738, 690));
+
+        // Home. A band takes the place of the 26 px label.
+        let label = home(".lab", "height");
+        let hero = full(".full .hero", "height");
+        let row = home(".rw", "height");
+        let shelf = home(".shelf", "height");
+        // The frames of the empty shelf, the title, three lines, two buttons.
+        let empty = 140 + 36 + 38 + 12 + 72 + 28 + 56 + 14 + 56;
+        // Cover, the owner's name, two lines of title, author, percent, bar,
+        // button.
+        let solo = full(".full .hcv img", "height") + 34 + 18 + 77 + 27 + 34 + 14 + 70;
+        // Library: three rows; the second and the third have a gap above.
+        let covers = 3 * full(".lib.full .shelf", "height") + 2 * 8;
+        let tabbed = people(".lt", "height")
+            + people(".ls", "height")
+            + 3 * full(".pp.full .shelf", "height")
+            + 2 * 6;
+        // More: title, six links, two titles on the way, three facts, the
+        // line about the handle; every section has 16 px under it.
+        let on_more = 44
+            + (24 + 6 * home(".lk", "height") + 16)
+            + (24 + 2 * home(".li", "height") + 16)
+            + (24 + 4 + 3 * home(".kv", "height") + 16)
+            + full(".tip", "height");
+        let mut pages = vec![
+            ("no books".to_string(), empty, empty),
+            ("1 book".to_string(), solo, solo),
+            ("2 books".to_string(), hero + label + 2 + row, hero + 2 + row),
+            ("4 books".to_string(), hero + label + 2 + 3 * row, hero + 2 + 3 * row),
+            ("5 books and more".to_string(), hero + label + shelf, hero + shelf),
+            ("Library".to_string(), label + covers, covers),
+            ("Library by reader".to_string(), tabbed, tabbed),
+            ("More".to_string(), on_more, on_more),
+        ];
+        // Who's reading: the title, a card and its line per reader, and the
+        // highlight: its heading, its lines and the book.
+        for (readers, card, lines, line) in [
+            (2, people(".pcr", "height"), 5, 26),
+            (3, people(".n3 .pcr", "height"), 5, 26),
+            (4, people(".n4 .pcr", "height"), 4, 26),
+            (5, people(".n5 .pcr", "height"), 4, 22),
+            (6, people(".n6 .pcr", "height"), full(".n6.full .pq p", "-webkit-line-clamp"), 22),
+        ] {
+            let height = 44 + 2 + readers * (card + 1) + 14 + 22 + lines * line + 4 + 18;
+            pages.push((format!("{readers} readers"), height, height));
+        }
+        for (name, plain, with_band) in pages {
+            assert!(plain <= room, "{name}: {plain} without a band");
+            assert!(with_band <= banded, "{name}: {with_band} with a band");
+        }
+
+        // A row of the Library is its cover and the caption under it.
+        assert_eq!(full(".lib.full .cv", "height") + 8 + 32 + 2 + 16, full(".lib.full .shelf", "height"));
+        assert_eq!(full(".pp.full .cv", "height") + people(".dt", "height"), full(".pp.full .shelf", "height"));
+        // The header's three targets are wide enough for a finger, and the
+        // widest chip ends before the handle begins.
+        assert!(full(".fh button", "height") >= 44 && full(".fh .chip", "height") >= 44);
+        assert!(full(".fg", "width") >= 120 && full(".fc button", "min-width") >= 90);
+        assert!(full(".fh .chip", "min-width") >= 60);
+        let widest = 20 + 24 + 7 + people(".chip span", "max-width") + 14 + 14;
+        assert!(widest <= 636 / 2 - full(".fg", "width") / 2, "{widest}");
+    }
+
+    #[test]
+    fn a_hero_title_keeps_to_its_lines_beside_the_larger_cover() {
+        // A 2:3 cover fills its box: 269 x 404.
+        let width = px(FULL_CSS, ".full .hcv img", "max-width");
+        assert_eq!((width * 3 + 1) / 2, px(FULL_CSS, ".full .hcv img", "height"));
+        let column = 636 - 2 * 20 - px(FULL_CSS, ".full .hcv", "flex-basis");
+        assert_eq!(column, 311);
+        for title in [
+            "Wharf",
+            "Exactly 14 chr",
+            "Fifteen chars!!",
+            "Il nome della rosa",
+            "Longestwordof12",
+            "Varga Ilse - 1957 - Riflessioni sulle maree di luglio",
+            &"x".repeat(16),
+            &"word ".repeat(15),
+            &"y".repeat(90),
+        ] {
+            let (size, clamp) = match title_class(title) {
+                " xl" => (46, px(CSS, ".ht.xl", "-webkit-line-clamp")),
+                "" => (34, px(CSS, ".ht", "-webkit-line-clamp")),
+                " md" => (26, px(CSS, ".ht.md", "-webkit-line-clamp")),
+                _ => (21, px(FULL_CSS, ".full .ht.sm", "-webkit-line-clamp")),
+            };
+            // A letter of the bold serif is about half its size wide; 0.56
+            // leaves room for a wide one.
+            let per_line = column * 100 / (size * 56);
+            let (mut lines, mut used) = (1, 0);
+            for word in title.split_whitespace() {
+                let letters = word.chars().count() as i32;
+                if used > 0 && used + 1 + letters > per_line {
+                    lines += 1;
+                    used = letters;
+                } else {
+                    used += letters + i32::from(used > 0);
+                }
+                // A word longer than a line is broken.
+                while used > per_line {
+                    lines += 1;
+                    used -= per_line;
+                }
+            }
+            assert!(lines <= clamp, "{title:?}: {lines} lines of {per_line} letters");
+        }
+        // The kicker, the longest title, the author, and the block with the
+        // button at the foot.
+        let lines = px(FULL_CSS, ".full .ht.sm", "-webkit-line-clamp");
+        assert!(16 + 10 + lines * 26 + 31 + 104 <= px(FULL_CSS, ".full .hero", "height"));
+    }
+
+    #[test]
+    fn a_full_home_matches_the_checked_in_snapshot() {
+        snapshot("full_home", &render(&framed(people_model(), Frame::Full)));
+    }
+
+    /// The Library of `people_model` as `people_library` has it.
+    fn all_by_title() -> PageModel {
+        let mut m = people_model();
+        m.view = View::Library;
+        m.shelf = Shelf::All;
+        m.sort = Sort::Title;
+        m
+    }
+
+    #[test]
+    fn a_full_library_matches_the_checked_in_snapshot() {
+        snapshot("full_library", &render(&framed(all_by_title(), Frame::Full)));
+    }
+
+    #[test]
+    fn a_library_under_the_status_bar_matches_the_checked_in_snapshot() {
+        snapshot("full_bar", &render(&framed(all_by_title(), Frame::Bar)));
+    }
+
+    #[test]
+    fn a_full_people_screen_matches_the_checked_in_snapshot() {
+        let mut m = people_model();
+        m.view = View::Who;
+        snapshot("full_people", &render(&framed(m, Frame::Full)));
+    }
+
+    #[test]
+    fn a_full_more_matches_the_checked_in_snapshot() {
+        let mut m = more(people_model());
+        m.links = vec![
+            link("Knowledge base", "https://kb.example.org/"),
+            link("Folio", "https://folio.example.org/shelf"),
+        ];
+        snapshot("full_more", &render(&framed(m, Frame::Full)));
+    }
+
+    /// Writes Home in full for every number of books that has a layout of
+    /// its own, and Who's reading for every number of readers, next to the
+    /// catalog's pages in `$CATALOG_PAGES_DIR`: to be looked at in a window
+    /// of 636 x 848.
+    #[test]
+    fn write_the_full_pages_for_the_screenshots() {
+        let Some(dir) = std::env::var_os("CATALOG_PAGES_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: String, m: PageModel| {
+            for (suffix, notice) in [("", None), ("-band", Some(Notice::Busy))] {
+                let mut m = framed(m.clone(), Frame::Full);
+                m.notice = notice;
+                std::fs::write(dir.join(format!("{name}{suffix}.html")), render(&m)).unwrap();
+            }
+        };
+        for count in [0, 1, 2, 4, 5, 9] {
+            put(format!("full-home-{count}-books"), model(unread(count)));
+        }
+        for count in 2..=6 {
+            let mut m = people_model();
+            m.view = View::Who;
+            let readers = &mut m.people.as_mut().unwrap().readers;
+            for id in readers.len() + 1..=count {
+                readers.push(reader(&id.to_string(), &format!("Reader {id}")));
+            }
+            put(format!("full-who-{count}-readers"), m);
+        }
     }
 
     /// The whole common-case page, character for character. A change to the

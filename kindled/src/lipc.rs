@@ -21,6 +21,11 @@
 //!   com.lab126.appmgrd activeApp                                    (lipc-get-prop)
 //! and one long-lived reader of its events, `lipc-wait-event -m`, which runs
 //! only while a book opened from Folio Home is being read (HOME_RETURN=1).
+//! Full screen (FULLSCREEN=1) adds two more, with `-s` (a string value):
+//!   com.lab126.appmgrd saveContextToView FOLIO:0:app://com.lab126.browser?url=<url>
+//!     (closing the book just opened shows Folio Home, without the Library in between)
+//!   com.lab126.appmgrd startView KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME
+//!     (leave Folio for the Kindle's own home screen)
 //! Reader positions (POSITIONS=1) ask `activeApp` once more, before the
 //! sidecar of a book is swapped: not while the reader application is in front.
 //! Verified on a Paperwhite 12 (firmware 5.18.5.0.1) by hand on 2026-12-20,
@@ -41,6 +46,10 @@ use crate::config::Config;
 thread_local! {
     /// How many lipc processes this thread WOULD have spawned (tests).
     pub static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The arguments of every checked `lipc-set-prop` among them, in order.
+    pub static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The property the Kindle refuses to set (a test's choice).
+    pub static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 #[cfg(not(test))]
 thread_local! {
@@ -129,6 +138,36 @@ pub fn open_browser(config: &Config, url: &str) -> bool {
     ])
 }
 
+/// `lipc-set-prop -s com.lab126.appmgrd saveContextToView FOLIO:0:app://com.lab126.browser?url=<home_url>`:
+/// closing the book that is opened next shows the browser on `home_url`. The
+/// Kindle uses the entry up on that return, so it is set again for each book.
+/// The address carries the path token: the caller never logs it.
+pub fn save_return(config: &Config, home_url: &str) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    set_prop_checked(&[
+        "-s",
+        "com.lab126.appmgrd",
+        "saveContextToView",
+        &format!("FOLIO:0:app://{APP_BROWSER}?url={home_url}"),
+    ])
+}
+
+/// `lipc-set-prop -s com.lab126.appmgrd startView KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME`:
+/// shows the Kindle's own home screen. The browser keeps running behind it.
+pub fn leave_to_home(config: &Config) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    set_prop_checked(&[
+        "-s",
+        "com.lab126.appmgrd",
+        "startView",
+        &format!("KPP_HOME:0:app://{APP_KPP}?view=KPP_HOME"),
+    ])
+}
+
 /// `lipc-get-prop com.lab126.appmgrd activeApp`.
 /// Bounded like `set_prop_checked` (5 s): a hung `lipc-get-prop` must not
 /// park the watcher thread and its `lipc-wait-event` child for good.
@@ -205,10 +244,18 @@ const BOUND: Duration = Duration::from_secs(5);
 
 /// `lipc-set-prop` with an exit status and a hard bound of 5 s (spawn, poll
 /// `try_wait` every 50 ms, kill): the Home thread must never hang on it.
-/// In tests: counted, and "it worked".
+/// In tests: counted, noted, and "it worked" unless the test refuses the
+/// property.
 fn set_prop_checked(args: &[&str]) -> bool {
     if cfg!(test) {
         SPAWNS.with(|n| n.set(n.get() + 1));
+        #[cfg(test)]
+        {
+            CALLS.with(|calls| calls.borrow_mut().push(args.join(" ")));
+            if REFUSED.with(|refused| refused.get()).is_some_and(|name| args.contains(&name)) {
+                return false;
+            }
+        }
         return true;
     }
     run_bounded("lipc-set-prop", args, BOUND, false).0
@@ -301,6 +348,8 @@ mod tests {
         let before = spawns();
         assert!(!open_book(&off, "/mnt/us/documents/PrivateCloud/A.mobi"));
         assert!(!open_browser(&off, "http://kindle:8765/x/home"));
+        assert!(!save_return(&off, "http://kindle:8765/x/home"));
+        assert!(!leave_to_home(&off));
         assert_eq!(active_app(&off), None);
         assert!(wait_app_events(&off, 60).is_none());
         assert_eq!(spawns(), before);
@@ -318,6 +367,23 @@ mod tests {
         assert_eq!(spawns(), before + 3);
         assert!(wait_app_events(&on, 60).is_none());
         assert_eq!(spawns(), before + 4);
+    }
+
+    #[test]
+    fn the_return_and_the_way_out_ask_appmgrd_in_the_form_the_kindle_understands() {
+        let on = config(true);
+        CALLS.with(|calls| calls.borrow_mut().clear());
+        assert!(save_return(&on, "http://kindle:8765/x/home"));
+        assert!(leave_to_home(&on));
+        assert_eq!(
+            CALLS.with(|calls| calls.borrow().clone()),
+            vec![
+                "-s com.lab126.appmgrd saveContextToView \
+                 FOLIO:0:app://com.lab126.browser?url=http://kindle:8765/x/home",
+                "-s com.lab126.appmgrd startView \
+                 KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME",
+            ]
+        );
     }
 
     #[test]

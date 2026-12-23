@@ -1847,6 +1847,7 @@ pub fn features(config: &Config) -> serde_json::Value {
         "home": config.home,
         "catalog": config.catalog,
         "positions": config.positions,
+        "fullscreen": config.fullscreen,
     })
 }
 
@@ -4800,7 +4801,7 @@ mod tests {
         let features = status["features"].as_object().unwrap();
         for key in [
             "sdr_push", "sdr_apply", "removals", "thumbnails", "lipc", "clippings",
-            "auto_download", "hardening", "catalog",
+            "auto_download", "hardening", "catalog", "fullscreen",
         ] {
             assert!(features[key].is_boolean(), "features.{key}");
         }
@@ -7076,6 +7077,14 @@ mod tests {
         assert_eq!(features(&config)["positions"], false);
         config.positions = true;
         assert_eq!(features(&config)["positions"], true);
+    }
+
+    #[test]
+    fn the_status_report_says_whether_full_screen_is_switched_on() {
+        let mut config = Config::defaults("http://h:1", Path::new("/x"), Path::new("/x/d"));
+        assert_eq!(features(&config)["fullscreen"], false);
+        config.fullscreen = true;
+        assert_eq!(features(&config)["fullscreen"], true);
     }
 
     /// Writes the slot of book `id`.

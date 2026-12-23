@@ -96,6 +96,14 @@ pub struct Config {
     /// (`POSITIONS`, default off; needs `HOME=1`, `LIPC=1` and reader
     /// profiles). See positions.rs.
     pub positions: bool,
+
+    // ---- Full screen (0.8.0) ---------------------------------------------
+    /// Folio's pages fill the whole screen (`FULLSCREEN`, default off; needs
+    /// `HOME=1` and `LIPC=1`). See screen.rs.
+    pub fullscreen: bool,
+    /// The socket of the Kindle's X server. Not a config key: only tests
+    /// point it anywhere else.
+    pub x_socket: PathBuf,
 }
 
 pub const DEFAULT_MIN_FREE_MB: u64 = 200;
@@ -200,6 +208,8 @@ impl Config {
             home_rejected: Vec::new(),
             catalog: false,
             positions: false,
+            fullscreen: false,
+            x_socket: PathBuf::from(crate::screen::SOCKET),
         }
     }
 
@@ -281,6 +291,7 @@ impl Config {
         config.home_return = enabled_unless_off(values.get("HOME_RETURN"));
         config.catalog = values.get("CATALOG").is_some_and(|s| is_enabled(s));
         config.positions = values.get("POSITIONS").is_some_and(|s| is_enabled(s));
+        config.fullscreen = values.get("FULLSCREEN").is_some_and(|s| is_enabled(s));
         if let Some(value) = values.get("HOME_PORT") {
             match parse_home_port(value) {
                 Some(port) => config.home_port = port,
@@ -365,7 +376,9 @@ fn initial_body(server_url: &str, api_token: &str) -> String {
          # CATALOG=0\n\
          # Reader positions: with reader profiles, each reader gets their own bookmark, highlights and notes\n\
          # in a book opened from Folio Home (needs HOME=1 and LIPC=1; see README).\n\
-         # POSITIONS=0\n",
+         # POSITIONS=0\n\
+         # Full screen: Folio's pages fill the whole screen of the Kindle (needs HOME=1 and LIPC=1; see README).\n\
+         # FULLSCREEN=0\n",
         server_url.trim_end_matches('/'),
         api_token,
         DEFAULT_DOCUMENT_DIR,
@@ -925,6 +938,21 @@ mod tests {
         let body = initial_body("http://h:1", "tok");
         assert!(body.lines().any(|l| l == "# POSITIONS=0"));
         assert!(!body.lines().any(|l| l.starts_with("POSITIONS=")));
+    }
+
+    #[test]
+    fn full_screen_is_off_by_default_and_reads_like_the_other_switches() {
+        assert!(!load_text("full-default", "").fullscreen);
+        for on in ["1", "true", "yes", "on"] {
+            assert!(load_text("full-on", &format!("FULLSCREEN={on}")).fullscreen, "{on}");
+        }
+        for off in ["0", "false", "no", "off", "", "2"] {
+            assert!(!load_text("full-off", &format!("FULLSCREEN={off}")).fullscreen, "{off}");
+        }
+        // The file `kindled init` writes names the switch without setting it.
+        let body = initial_body("http://h:1", "tok");
+        assert!(body.lines().any(|l| l == "# FULLSCREEN=0"));
+        assert!(!body.lines().any(|l| l.starts_with("FULLSCREEN=")));
     }
 
     #[test]

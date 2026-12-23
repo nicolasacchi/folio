@@ -461,6 +461,16 @@ impl Response {
         }
     }
 
+    /// "Done, and stay on the page you have": the browser keeps what it shows.
+    pub fn no_content() -> Response {
+        Response {
+            status: 204,
+            content_type: "",
+            location: None,
+            body: Vec::new(),
+        }
+    }
+
     /// The one answer to everything that is not a valid, authorised request:
     /// wrong host, wrong token, unknown route, foreign origin. Identical
     /// bytes for every cause, so a probing page learns nothing.
@@ -476,6 +486,7 @@ impl Response {
     pub fn to_bytes(&self) -> Vec<u8> {
         let reason = match self.status {
             200 => "OK",
+            204 => "No Content",
             303 => "See Other",
             _ => "Not Found",
         };
@@ -488,8 +499,12 @@ impl Response {
         head.push_str("X-Content-Type-Options: nosniff\r\n");
         head.push_str("Cache-Control: no-store\r\n");
         head.push_str("Connection: close\r\n");
-        head.push_str(&format!("Content-Type: {}\r\n", self.content_type));
-        head.push_str(&format!("Content-Length: {}\r\n\r\n", self.body.len()));
+        // A 204 has no body, so it must not describe one.
+        if self.status != 204 {
+            head.push_str(&format!("Content-Type: {}\r\n", self.content_type));
+            head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
+        head.push_str("\r\n");
         let mut bytes = head.into_bytes();
         bytes.extend_from_slice(&self.body);
         bytes
@@ -868,6 +883,15 @@ mod tests {
             String::from_utf8(Response::see_other("/t/home?p=1".into()).to_bytes()).unwrap();
         assert!(redirect.starts_with("HTTP/1.1 303 See Other\r\nLocation: /t/home?p=1\r\n"));
         assert!(CSP.contains("default-src 'none'") && CSP.contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn a_204_ends_after_its_headers_and_describes_no_body() {
+        let answer = String::from_utf8(Response::no_content().to_bytes()).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 204 No Content\r\n"), "{answer}");
+        assert!(answer.ends_with("Connection: close\r\n\r\n"), "{answer}");
+        assert!(answer.contains(&format!("Content-Security-Policy: {CSP}\r\n")));
+        assert!(!answer.contains("Content-Length") && !answer.contains("Content-Type:"));
     }
 
     #[test]

@@ -366,6 +366,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
         ("HOME", config.home),
         ("CATALOG", config.catalog),
         ("POSITIONS", config.positions),
+        ("FULLSCREEN", config.fullscreen),
     ] {
         out.push(Check::new("switch", Level::Ok, format!("{name}={}", u8::from(on))));
     }
@@ -501,6 +502,14 @@ fn home_checks(config: &Config, env: &Env) -> Vec<Check> {
             ),
         ));
     }
+    // Full screen: what it needs, and whether the X server is where it is
+    // looked for. Nothing is said to it.
+    let (screen_warn, screen) = crate::home::full_screen_text(config);
+    out.push(Check::new(
+        "fullscreen",
+        if screen_warn { Level::Warn } else { Level::Ok },
+        screen,
+    ));
     // HOME=0: no stat of the launcher file either.
     if config.home {
         out.push(
@@ -986,6 +995,37 @@ mod tests {
         (config.home, config.lipc) = (true, true);
         let found = checks(&config, &machine, None);
         assert_eq!(level(&found, "positions", "on but not in force: needs two readers"), Level::Ok);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn full_screen_names_the_switch_it_lacks_and_says_whether_the_x_socket_is_there() {
+        let (root, mut config) = fixture("fullscreen");
+        let machine = env(&root, true);
+        let found = checks(&config, &machine, None);
+        assert_eq!(level(&found, "switch", "FULLSCREEN=0"), Level::Ok);
+        assert_eq!(level(&found, "fullscreen", "off (FULLSCREEN=0)"), Level::Ok);
+
+        config.fullscreen = true;
+        for (home, lipc, missing) in [
+            (false, false, "on: needs HOME=1 and LIPC=1"),
+            (false, true, "on: needs HOME=1"),
+            (true, false, "on: needs LIPC=1"),
+        ] {
+            (config.home, config.lipc) = (home, lipc);
+            let found = checks(&config, &machine, None);
+            assert_eq!(level(&found, "fullscreen", missing), Level::Warn);
+        }
+
+        (config.home, config.lipc) = (true, true);
+        config.x_socket = root.join("no-such-socket");
+        let found = checks(&config, &machine, None);
+        assert_eq!(level(&found, "fullscreen", "on: no X socket at "), Level::Warn);
+        let x = crate::screen::fake::FakeX::with_browser();
+        config.x_socket = x.socket();
+        let found = checks(&config, &machine, None);
+        assert_eq!(level(&found, "fullscreen", "on: the X socket is there"), Level::Ok);
+        assert_eq!(x.connections(), 0, "doctor only looks at the socket");
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -20,8 +20,9 @@ certificates built in, so the Kindle's own certificate store never matters.
 Three rules shape everything below:
 
 1. **It stays in the userstore.** kindled works inside `/mnt/us`. Outside it
-   there are a few lock files on tmpfs and some read-only looks at the system,
-   all of them [listed](#touched-outside-the-userstore). Nothing on the root
+   there are a few lock files on tmpfs, some read-only looks at the system and,
+   with [full screen](#full-screen) on, the title of the browser's window, all
+   of them [listed](#touched-outside-the-userstore). Nothing on the root
    filesystem is written.
 2. **What can lose something is off until you switch it on.** Deleting books,
    writing reading state, touching the firmware's cover cache and running
@@ -39,6 +40,7 @@ Three rules shape everything below:
 - [Config](#config): [when a pass runs](#when-a-pass-runs)
 - [What a pass does](#what-a-pass-does)
 - [Folio Home](#folio-home)
+- [Full screen](#full-screen)
 - [The catalog](#the-catalog)
 - [Readers](#readers)
 - [Reader positions](#reader-positions)
@@ -158,11 +160,11 @@ kindled list                    # print the manifest
 kindled status                  # config, switches, pause, books, the last pass
 kindled doctor [--online]       # read-only checks; exit 1 on any BLOCK line
 kindled accept-firmware         # trust the current firmware string
-kindled home [status]           # Folio Home: switches, port, links, readers, positions, cache, launcher
+kindled home [status]           # Folio Home: switches, port, links, readers, positions, full screen, cache, launcher
 kindled home open               # show Folio Home in the browser
 kindled home install-launcher   # write /mnt/us/documents/Folio.sh
 kindled home remove-launcher    # delete it again
-kindled version                 # e.g. kindled 0.7.3+abc1234
+kindled version                 # e.g. kindled 0.8.0+abc1234
 kindled help                    # version and usage; touches nothing
 ```
 
@@ -179,6 +181,9 @@ kindled help                    # version and usage; touches nothing
   page. It never prints the address: that holds the page's secret.
 - `home install-launcher` never overwrites a file at that name that kindled did
   not write, and `remove-launcher` never deletes one.
+- With [full screen](#full-screen) on, `ps` shows a second kindled process with
+  the argument `screen-guard`. The daemon starts it and it ends with the
+  daemon; it is not a command to run by hand.
 - `status`, `list`, `doctor` and `--dry-run` never change file permissions;
   `init`, `sync`, `daemon` and `accept-firmware` put the config back to `0600`.
 
@@ -210,6 +215,7 @@ The daemon reads it when it starts, so restart it after a change.
 | `HOME_LINK_1` … `HOME_LINK_6` | none | `Label\|https://host/path`, a button on the More page. The label has 1 to 24 characters; the address is `https://`, plain ASCII, at most 300 bytes. A bad value is ignored and named by `doctor` |
 | `CATALOG` | `0` | the Folio library inside Folio Home (needs `HOME=1`) |
 | `POSITIONS` | `0` | each reader their own bookmark, highlights and notes (needs `HOME=1`, `LIPC=1` and two or more readers) |
+| `FULLSCREEN` | `0` | Folio's pages on the [whole screen](#full-screen), without the browser's bars (needs `HOME=1` and `LIPC=1`) |
 | `POLL_INTERVAL` | `300` | seconds between passes |
 | `FAST_POLL` | `30` | while awake: seconds between looks at the local reading state, and the first gap between questions to the server. `0` switches the fast path off. Needs `LIPC=1` |
 | `PROBE_MAX` | `300` | the longest gap between questions to the server. `0` keeps it at `FAST_POLL` |
@@ -360,8 +366,8 @@ The stock Home and Library of a Kindle that is not registered show an error or
 nothing. Folio Home takes their place without replacing them: it is a page in
 the Kindle's own browser, served by kindled on `127.0.0.1`. A tap on a book
 opens it in the stock reader. It has no script and nothing from outside, works
-offline, and is sized for the Paperwhite 12's browser (636 x 740 CSS pixels) so
-that nothing scrolls.
+offline, and is sized for the Paperwhite 12's browser (636 x 740 CSS pixels, or
+636 x 848 in [full screen](#full-screen)) so that nothing scrolls.
 
 `HOME=1` serves it. Opening books and the browser goes through `lipc`, so it
 also needs `LIPC=1`; without that the page can be read but its books cannot be
@@ -411,6 +417,85 @@ instead of acting, and Home is then one tap on the launcher away.
 
 **When it only reads.** While kindled is [paused](#pausing) or the firmware is
 not accepted, Folio Home shows a banner, opens nothing and brings nothing back.
+
+## Full screen
+
+With `FULLSCREEN=1` every page of Folio Home and of the catalog fills the
+Kindle's screen: the browser's address bar and the Kindle's status bar are gone,
+and the page has 636 x 848 CSS pixels instead of 636 x 740. It is still the
+Kindle's own browser. `HOME=1` and `LIPC=1` are needed as well; `kindled doctor`
+says which one is missing.
+
+**The header.** Every page starts with a header as tall as the Kindle's status
+bar:
+
+- on the left the name of the [reader](#readers), when there are readers;
+- in the middle a small **handle**. A tap on it lays the Kindle's own status bar
+  over the header: the clock, Wi-Fi, the battery, and the pull-down with the
+  brightness and the settings. A tap anywhere on the page takes it away again
+  and does nothing else;
+- on the right **Close**, which leaves Folio for the Kindle's own home screen.
+  The Folio icon in the Kindle's library brings it back. If the Kindle does not
+  let go, the page says *Could not leave Folio.* and has the browser's bars, with
+  their ✕.
+
+Folio shows no clock or battery of its own: a page without scripts would show an
+old time, and the Kindle's bar is live.
+
+**The room gained** goes to a larger cover on Home, larger covers in the
+Library, nine rows instead of eight in the catalog's lists, six books instead of
+five on its front, and up to nine lines of a book's description. The rows and
+the longer descriptions come from Folio; a Folio that does not know the request
+sends what it always did, and the pages are right with that too.
+
+**Links.** A link on More opens with the browser's normal bars: address, back
+and ✕. The next Folio page is full again.
+
+**Books.** The stock reader looks as it always does. Just before a book opens,
+and with `HOME_RETURN=1`, kindled tells the Kindle to show the browser at Folio
+Home when the book is closed. The way back is then direct, without the Kindle's
+library in between, and about two seconds shorter. Where the Kindle does not
+take that, the watch described under [Folio Home](#folio-home) brings Home back.
+
+**Look-ups.** A look-up from inside a book, in Wikipedia for example, can open
+the browser on another site. kindled sees the browser come to the front, and
+when no Folio page is asked for within three seconds it gives the browser its
+bars back.
+
+**When the bars come back.** A page without bars whose server is gone would be a
+trap, so the bars belong to whoever is on the screen:
+
+| When | The browser |
+| --- | --- |
+| a Folio page is about to be drawn | has no bars |
+| the handle was tapped | has the Kindle's status bar over the page's header |
+| *Close*, or a link on More | has its bars back |
+| a look-up opened another site | has its bars back after three seconds |
+| the watch over an open book ends without having seen the return | has its bars back |
+| kindled is [paused](#pausing), or the firmware is not accepted | has its bars back with the next page |
+| the daemon starts or stops | has its bars back |
+| the daemon dies, by `kill -9` or for want of memory | has its bars back, by the guard |
+| the browser itself was closed or crashed, or the Kindle was restarted | starts with its bars |
+
+**The guard** is a second kindled process, `screen-guard`, that does one thing:
+it waits on a pipe the daemon holds open, and when the pipe closes, however the
+daemon ended, it gives the browser its bars back and exits. It takes no lock and
+is not a daemon: `kindled stop` and the KUAL menu do not count it as one. If it
+cannot be started there is no full screen for that run, and the log says so. The
+one case left is that both processes are killed at the same moment; the
+runbook's troubleshooting section says how to get out of a page that does not
+answer.
+
+**What it does to the Kindle.** It rewrites the title of the browser's window,
+through the X server that runs on the Kindle, and nothing else. The Kindle's
+window manager reads from that title which bars a window gets and lays the
+window out again at once. Nothing is written to disk, and a new browser starts
+with its own title. kindled looks at the title first and only changes one it
+recognises; with any other title, without the X server or without a browser
+window the page is drawn for the browser with its bars, as with `FULLSCREEN=0`.
+
+**Switching it off**: `FULLSCREEN=0` and a restart of the daemon. The bars are
+back when the daemon stops, and there is nothing else to undo.
 
 ## The catalog
 
@@ -571,8 +656,9 @@ Three independent ways, each leaving the books as they are:
 - **`kindled stop`**, or *Stop background sync* in KUAL.
 
 Folio Home only reads while kindled is paused, and is gone when it is stopped.
-`HOME_RETURN=0` switches off only the way back from a book, `HOME=0` all of
-Folio Home.
+With [full screen](#full-screen) on, the browser has its bars in both cases.
+`HOME_RETURN=0` switches off only the way back from a book, `FULLSCREEN=0` only
+full screen, `HOME=0` all of Folio Home.
 
 ## Firmware fingerprint
 
@@ -622,6 +708,10 @@ source gains an absolute path or a program that is not accounted for.
 | `lipc-set-prop com.lab126.appmgrd start …` | run | `HOME=1` and `LIPC=1`: open a book, or the browser at Folio Home |
 | `lipc-get-prop com.lab126.appmgrd activeApp` | run | while a book opened from Home is watched, and before a sidecar is swapped |
 | `lipc-wait-event com.lab126.appmgrd` | one process, while a book opened from Home is being read | `HOME_RETURN=1` |
+| `/tmp/.X11-unix/X0` | connect: read the titles and sizes of the windows, rewrite the title of the browser's | `FULLSCREEN=1`: when a Folio page is drawn, when Folio is left, and when the daemon starts, stops or dies. `doctor` only looks whether it is there |
+| `kindled screen-guard`, started from `/proc/self/exe` | one process, waiting | `FULLSCREEN=1`, while the daemon runs |
+| `lipc-set-prop com.lab126.appmgrd saveContextToView …` | run | `FULLSCREEN=1` and `HOME_RETURN=1`: just before a book opens |
+| `lipc-set-prop com.lab126.appmgrd startView …` | run | `FULLSCREEN=1`: *Close* shows the Kindle's home screen |
 | SIGTERM to the daemon | signal | `kindled stop` |
 
 The files under `/var/run` are on tmpfs; where that cannot be written they are
@@ -689,8 +779,21 @@ same browser, or another process, that tries to read it or press its buttons:
    time.
 
 The page's address, and with it the secret, can be seen in the browser's
-history and for a moment in the process list. It is never logged by kindled;
-whether the firmware's own log keeps it is not known.
+history and for a moment in the process list. With full screen on, the Kindle's
+application manager also holds it while a book opened from Folio Home is open.
+It is never logged by kindled; whether the firmware's own log keeps it is not
+known.
+
+**Full screen** talks to the Kindle's X server through its local socket. On the
+Kindle that socket asks nobody who they are: any program on the device can use
+it, with or without kindled, and kindled neither opens nor closes that door. It
+only rewrites a title that starts with `L:A_` and names
+`ID:com.lab126.browser`, so a firmware that names its windows differently is
+left alone. A page without an address bar could be imitated by another site, so
+the bars are put back before a link is followed. The address behind a link on
+More names it by its number among your `HOME_LINK_` entries and never carries
+another address. *Close* and the handle are buttons under rule 3. With
+`FULLSCREEN=0` none of the three addresses exists.
 
 **The catalog and the readers** add buttons, not listeners. A button can only
 name a book the catalog has just shown or one that is on the Kindle, and a
@@ -717,7 +820,8 @@ a book being opened and closed is a real capture.
   failing test leaves the new one in the temporary directory; look at it, then
   copy it over.
 - `CATALOG_PAGES_DIR=/tmp/pages cargo test --locked` writes the pages out, to be
-  looked at in a browser window of 636 x 740.
+  looked at in a browser window of 636 x 740, and the full-screen ones in one of
+  636 x 848.
 
 ## Verified
 
@@ -742,6 +846,9 @@ Tests do not say what a Kindle does. This does.
 | removing a book from the catalog; the catalog offline | stage 11, C7 and C10 |
 | a reader with no books | stage 12, P5 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
+| full screen: every page, the handle, *Close*, a link on More, a book closed straight onto Folio Home | stage 14, F1 to F7 |
+| full screen: a look-up from inside a book, the keyboard, sleep and wake, a new browser | stage 14, F8 to F10 |
+| full screen: the bars coming back on a pause, a stop and a `kill -9`; switching it off | stage 14, F11 and F12 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:
@@ -751,6 +858,23 @@ Tests do not say what a Kindle does. This does.
   access time it stays, so kindled always sets both.
 - The browser is Chromium 75 with a viewport of 636 x 740 CSS pixels and 16
   grays. It reaches a server on the device only as `http://kindle:<port>/`.
+- The window manager reads the title of a window, `_NET_WM_NAME`, and lays the
+  window out again as soon as any program changes it. The browser's own title,
+  `L:A_N:application_PC:TS_ID:com.lab126.browser_WT:true`, keeps 216 pixels for
+  the status bar and the address bar and leaves the window 1272 x 1480. With
+  `PC:N` (and `O:U`) in it the window is 1272 x 1696, which is a viewport of
+  636 x 848 CSS pixels. With `PC:TN` it stays that large and the Kindle's status
+  bar, 50.5 CSS pixels tall, lies over the top of the page.
+- That title lasts through page changes, the keyboard, a book opened and closed,
+  a visit to the Kindle's home screen, sleep and wake. A new browser process
+  starts with its own title.
+- In full screen the browser shortens the page itself while the keyboard is
+  open, to about 559 CSS pixels.
+- `saveContextToView`, a property of the application manager set just before a
+  book is opened, makes closing the book land on the browser directly, about two
+  seconds sooner than through the Kindle's library. One return uses it up.
+- `startView` shows the Kindle's home screen; the browser and its title stay as
+  they are behind it.
 - A sidecar is `<name>.azw3f` (the page) and `<name>.azw3r` (highlights and
   notes). The reader honours one that was swapped while the book was closed. It
   writes the sidecar in the second the book is closed, and nothing in the

@@ -40,6 +40,16 @@
 //! since the active reader now decides whose bookmark moves, a new choice on
 //! `POST /who` wakes the sync loop, so a pass stores it at once.
 //!
+//! Full screen (0.8.0, `FULLSCREEN=1` with `HOME=1` and `LIPC=1`): before a
+//! page is drawn the browser's bars are taken away (screen.rs), and the page
+//! is drawn for the whole screen only when that worked. The bars come back
+//! whenever Folio is not what the browser shows: the device stands still,
+//! `POST /close` leaves for the Kindle's own home screen, `GET /out` opens
+//! one of the configured links, a book was opened with nobody watching for
+//! its end, a watch ends without a Folio page, the daemon starts or stops.
+//! Switched off, none of these routes exists and the X server is never asked
+//! for anything.
+//!
 //! See the panic-freedom note in home_http.rs: the profile aborts on panic,
 //! so this code is written not to.
 #![cfg_attr(
@@ -66,7 +76,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::api::{self, ApiError, Reader};
@@ -76,14 +86,14 @@ use crate::catalog_page::{self as cpage, CatNotice, Facts, Params};
 use crate::config::{Config, LAUNCHER_PATH, USERSTORE_ROOT};
 use crate::home_http::{self, Form, Method, Reject, Request, Response};
 use crate::home_page::{
-    self, BookView, Gate, Notice, PageModel, PassOutcome, Pending, People, Place, Shelf, Sort,
-    SyncStatus, View,
+    self, BookView, Frame, Gate, Notice, PageModel, PassOutcome, Pending, People, Place, Shelf,
+    Sort, SyncStatus, View,
 };
 use crate::positions::{self, Held, Refusal, SwapOptions};
 use crate::state::State;
 use crate::sync::SyncReport;
 use crate::{
-    device, guard, home_cache, home_watch, lastsync, launcher, lipc, lock, sdr, signals,
+    device, guard, home_cache, home_watch, lastsync, launcher, lipc, lock, screen, sdr, signals,
 };
 
 /// Where the runtime file (URL + pid) goes, on tmpfs, first usable wins.
@@ -204,6 +214,301 @@ fn gate_with(
         guard::FirmwareGate::Match => Ok(()),
         _ => Err(Gate::Frozen),
     }
+}
+
+// ---- the browser's bars (full screen) --------------------------------------------
+
+/// After the X server could not be used, the pages do not ask it again for
+/// this long.
+const SCREEN_REST: Duration = Duration::from_secs(60);
+/// The first page can be asked for while the browser's window is still being
+/// made: look again this often, this many times (600 ms in all).
+const WINDOW_STEP: Duration = Duration::from_millis(100);
+const WINDOW_TRIES: u32 = 6;
+/// The browser follows the redirect of `POST /open` at once; a page asked
+/// for later than this is not that answer.
+const ANSWER_WAIT: Duration = Duration::from_secs(5);
+/// How often `bars_back_unless_asked` looks for a page.
+const PAGE_STEP: Duration = Duration::from_millis(50);
+
+/// What is known about the browser's bars. Whoever changes them holds this
+/// for as long as it takes: a page that has just been drawn for the full
+/// screen is counted before anybody else can bring the bars back.
+struct BarKeeper {
+    /// Counts the moments a Folio page was in front: every page asked for,
+    /// and every tap on a book.
+    pages: u64,
+    /// A book was just opened: the next page asked for is the answer to that
+    /// tap, drawn behind the reader.
+    answer: Option<Instant>,
+    /// When the X server last could not be used.
+    failed_at: Option<Instant>,
+    /// What went wrong the last time, already in the log.
+    trouble: Option<String>,
+}
+
+static BARS: Mutex<BarKeeper> = Mutex::new(BarKeeper::new());
+
+fn bars() -> MutexGuard<'static, BarKeeper> {
+    BARS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl BarKeeper {
+    const fn new() -> BarKeeper {
+        BarKeeper {
+            pages: 0,
+            answer: None,
+            failed_at: None,
+            trouble: None,
+        }
+    }
+
+    fn count_page(&mut self) {
+        self.pages = self.pages.saturating_add(1);
+    }
+
+    /// Notes a page GET. True: it is the answer to the tap that has just
+    /// opened a book. That one is no sign that Folio is in front, so it is
+    /// not counted.
+    fn page_asked(&mut self) -> bool {
+        let behind = self
+            .answer
+            .take()
+            .is_some_and(|opened| opened.elapsed() < ANSWER_WAIT);
+        if !behind {
+            self.count_page();
+        }
+        behind
+    }
+
+    /// Logs a trouble once, and its end once.
+    fn note(&mut self, trouble: Option<String>) {
+        if self.trouble == trouble {
+            return;
+        }
+        match &trouble {
+            Some(why) => logln!("home: the browser's bars could not be changed ({why})"),
+            None => logln!("home: the browser's bars can be changed again"),
+        }
+        self.trouble = trouble;
+    }
+
+    fn failed(&mut self, problem: &screen::Problem) {
+        self.failed_at = Some(Instant::now());
+        self.note(Some(problem.to_string()));
+    }
+
+    /// The X server could not be used a moment ago: a page does not wait for
+    /// it again.
+    fn resting(&self) -> bool {
+        self.failed_at.is_some_and(|at| at.elapsed() < SCREEN_REST)
+    }
+
+    /// Takes the bars away for a page (`Status`: all but the Kindle's status
+    /// bar). True: the page has the whole screen.
+    fn away(&mut self, config: &Config, wanted: screen::Bars) -> bool {
+        if self.resting() {
+            return false;
+        }
+        for attempt in 0..=WINDOW_TRIES {
+            if attempt > 0 {
+                std::thread::sleep(WINDOW_STEP);
+            }
+            match screen::set(config, wanted) {
+                Ok(screen::Outcome::Changed | screen::Outcome::Already) => {
+                    self.note(None);
+                    return true;
+                }
+                Ok(screen::Outcome::NoWindow) => {}
+                Err(problem) => {
+                    self.failed(&problem);
+                    return false;
+                }
+            }
+        }
+        self.note(Some("no browser window".to_string()));
+        false
+    }
+
+    /// Gives the browser its own bars back.
+    fn back(&mut self, config: &Config) {
+        match screen::restore(config) {
+            Ok(screen::Outcome::Changed | screen::Outcome::Already) => self.note(None),
+            // No browser, so no bars to give back.
+            Ok(screen::Outcome::NoWindow) => {}
+            Err(problem) => self.failed(&problem),
+        }
+    }
+}
+
+/// The keeper is process-wide: a test starts from a fresh one.
+#[cfg(test)]
+pub fn forget_bars() {
+    *bars() = BarKeeper::new();
+}
+
+/// `FULLSCREEN=1` and the two switches it needs. Unlike `screen::enabled` it
+/// does not ask whether the guard runs: bars left over from an earlier run
+/// come back either way.
+fn full_screen_wanted(config: &Config) -> bool {
+    config.fullscreen && config.home && config.lipc
+}
+
+/// Daemon start, before Folio Home serves a page: a daemon that ended without
+/// its clean stop may have left the browser without its bars. Then the guard
+/// that covers such an end of this one; without it the pages stay as they
+/// are with `FULLSCREEN=0` (screen.rs logs why).
+pub fn prepare_screen(config: &Config) {
+    if !full_screen_wanted(config) {
+        return;
+    }
+    bars().back(config);
+    screen::start_guard(config);
+}
+
+/// A Folio page is in front right now (a book was tapped on it). The count is
+/// what `bars_back_unless_asked` later compares with.
+pub fn page_in_front() -> u64 {
+    let mut bars = bars();
+    bars.count_page();
+    bars.pages
+}
+
+/// Gives the browser its bars back unless a Folio page has been asked for
+/// since `page_in_front` returned `since`, waiting up to `wait` for one. The
+/// count and the bars change under one lock, so a page drawn for the full
+/// screen is never undone by a caller who has not seen it.
+pub fn bars_back_unless_asked(config: &Config, since: u64, wait: Duration) {
+    if !screen::enabled(config) {
+        return;
+    }
+    let started = Instant::now();
+    loop {
+        {
+            let mut bars = bars();
+            if bars.pages != since {
+                return;
+            }
+            if started.elapsed() >= wait || signals::stopping() {
+                bars.back(config);
+                return;
+            }
+        }
+        std::thread::sleep(PAGE_STEP);
+    }
+}
+
+/// The one decision about the window of a page: the bars are changed first,
+/// and the page is drawn for what the window really is. `bar`: with the
+/// Kindle's status bar over the header. `plain`: this page is about the
+/// browser's own bars. A device that stands still gets its bars back.
+///
+/// The page that answers the tap on a book is drawn behind the reader: it
+/// keeps the full screen only while the watcher is there to end it.
+fn frame_for(ctx: &Ctx, gate: Option<Gate>, bar: bool, plain: bool) -> Frame {
+    let config = &ctx.config;
+    if !screen::enabled(config) {
+        return Frame::Stock;
+    }
+    let mut bars = bars();
+    let unwatched = bars.page_asked() && !home_watch::is_armed();
+    if gate.is_some() || plain || unwatched || signals::stopping() {
+        if !bars.resting() {
+            bars.back(config);
+        }
+        return Frame::Stock;
+    }
+    let (wanted, frame) = if bar {
+        (screen::Bars::Status, Frame::Bar)
+    } else {
+        (screen::Bars::None, Frame::Full)
+    };
+    if bars.away(config, wanted) {
+        frame
+    } else {
+        Frame::Stock
+    }
+}
+
+/// A book is being opened over the page. The watcher ends the full screen
+/// when the reader is done; without auto-return nobody would, so the bars
+/// come back now.
+fn book_opened(config: &Config) {
+    if !screen::enabled(config) {
+        return;
+    }
+    let mut bars = bars();
+    bars.answer = Some(Instant::now());
+    if !config.home_return {
+        bars.back(config);
+    }
+}
+
+/// `POST /close`: the Kindle's own home screen comes to the front, the page
+/// stays behind it as it is (204), with the browser's bars. When the Kindle
+/// does not do it, or nothing may be asked of it, a page says how to leave.
+fn close_response(ctx: &Ctx) -> Response {
+    let left = ctx.gate().is_ok() && lipc::leave_to_home(&ctx.config);
+    bars().back(&ctx.config);
+    if left {
+        return Response::no_content();
+    }
+    logln!("home: could not leave Folio for the Kindle's own home screen");
+    Response::see_other(format!(
+        "/{}/home?n={}",
+        ctx.token,
+        Notice::NoClose.code()
+    ))
+}
+
+/// `POST /bar`: the page the handle was on, now with the Kindle's status bar
+/// over its header. A form with `k` is a catalog page. The address is built
+/// from the parsed parameters, never from the request's text.
+fn bar_response(ctx: &Ctx, form: &Form) -> Response {
+    if form.get("k").is_some() && ctx.catalog.is_some() {
+        let page = Params {
+            w: 0,
+            r: 0,
+            confirm: false,
+            b: String::new(),
+            bp: 1,
+            n: None,
+            ..Params::from_form(form)
+        };
+        let address = page.href(&ctx.token).replace("&amp;", "&");
+        let joint = if address.contains('?') { '&' } else { '?' };
+        return Response::see_other(format!("{address}{joint}bar=1"));
+    }
+    Response::see_other(format!(
+        "/{}/home?v={}&p={}{}&bar=1",
+        ctx.token,
+        View::from_code(form.get("v")).code(),
+        page_number(form.get("p")),
+        home_page::shelf_query(
+            &Shelf::from_code(form.get("t")),
+            Sort::from_code(form.get("s")),
+            "&"
+        )
+    ))
+}
+
+/// `GET /out?l=<n>`: the n-th configured link (the pages number them so),
+/// opened with the browser's bars back. Any other number is the uniform 404,
+/// and the request never carries an address.
+fn out_response(ctx: &Ctx, query: &str) -> Response {
+    let form = Form::parse(query).unwrap_or_default();
+    let link = form
+        .get("l")
+        .filter(|text| text.len() == 1 && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<usize>().ok())
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| ctx.config.home_links.get(index))
+        .filter(|link| link.url.starts_with("https://"));
+    let Some(link) = link else {
+        return reject("route");
+    };
+    bars().back(&ctx.config);
+    Response::see_other(link.url.clone())
 }
 
 // ---- the token, the URL and the runtime file ----------------------------------
@@ -373,6 +678,7 @@ pub fn read_runtime() -> Result<Runtime, String> {
 
 /// The running Folio Home, held by the daemon until it exits.
 pub struct Home {
+    config: Config,
     runtime: PathBuf,
     port: u16,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -386,10 +692,13 @@ impl Home {
         self.port
     }
 
-    /// Clean stop: end the watcher, remove the runtime file. The listener
-    /// dies with the process.
+    /// Clean stop: end the watcher, give the browser its bars back, remove
+    /// the runtime file. The listener dies with the process.
     pub fn shutdown(self) {
         home_watch::disarm("daemon stopping");
+        if full_screen_wanted(&self.config) {
+            bars().back(&self.config);
+        }
         let _ = fs::remove_file(&self.runtime);
     }
 }
@@ -461,6 +770,7 @@ fn start_with(config: &Config, runtime: &[PathBuf]) -> Option<Home> {
     };
     logln!("home: Folio Home listening on 127.0.0.1:{port} (auto-return {auto_return})");
     Some(Home {
+        config: config.clone(),
         runtime: runtime_file,
         port,
         token,
@@ -677,6 +987,21 @@ pub fn respond(ctx: &Ctx, request: &Request) -> Response {
             Ok(form) => who_post(ctx, &form),
             Err(response) => response,
         },
+        (Method::Post, ["close"]) if screen::enabled(&ctx.config) => {
+            match post_form(request, ctx.port) {
+                Ok(_) => close_response(ctx),
+                Err(response) => response,
+            }
+        }
+        (Method::Post, ["bar"]) if screen::enabled(&ctx.config) => {
+            match post_form(request, ctx.port) {
+                Ok(form) => bar_response(ctx, &form),
+                Err(response) => response,
+            }
+        }
+        (Method::Get, ["out"]) if screen::enabled(&ctx.config) => {
+            out_response(ctx, &request.query)
+        }
         (Method::Get, ["cat"]) if ctx.catalog.is_some() => cat_response(ctx, &request.query),
         (Method::Get, ["ccover", name]) if ctx.catalog.is_some() => ccover_response(ctx, name),
         (Method::Post, [verb @ ("send" | "remove" | "keep" | "claim")])
@@ -698,8 +1023,8 @@ pub fn respond(ctx: &Ctx, request: &Request) -> Response {
     }
 }
 
-/// A POST of the catalog or the People screen: form content type, then the
-/// origin check.
+/// A POST of the catalog, the People screen or the full-screen header: form
+/// content type, then the origin check.
 fn post_form(request: &Request, port: u16) -> Result<Form, Response> {
     let form_type = request
         .header("content-type")
@@ -817,11 +1142,15 @@ fn cat_response(ctx: &Ctx, query: &str) -> Response {
     }
     let library = home_cache::load(&ctx.config);
     let people = people_of(&library);
-    // With People on the screen is asked for as the active reader.
+    let gate = ctx.gate().err();
+    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), false);
+    // With People on the screen is asked for as the active reader; a page
+    // that has the whole screen has room for one more row.
     let req = catalog::Req::new(&params.k, params.p, &params.q)
-        .for_reader(active_id(people.as_ref()));
+        .for_reader(active_id(people.as_ref()))
+        .tall(frame != Frame::Stock);
     let fetched = catalog.screen(&req, CAT_PAGE_WAIT);
-    let model = build_model(ctx, &library, people, Ask::home());
+    let model = build_model(ctx, &library, people, Ask::home(), gate, frame);
     let html = match fetched {
         Fetched::Ready(screen) => {
             let facts = cat_facts(ctx, catalog, &screen);
@@ -988,12 +1317,21 @@ fn page_response(ctx: &Ctx, query: &str) -> Response {
         page: page_number(form.get("p")),
         shelf: Shelf::from_code(form.get("t")),
         sort: Sort::from_code(form.get("s")),
-        notice: form.get("n").and_then(Notice::from_code),
+        // The band of `POST /close` belongs to a route that only exists in
+        // full screen.
+        notice: form
+            .get("n")
+            .and_then(Notice::from_code)
+            .filter(|notice| *notice != Notice::NoClose || screen::enabled(&ctx.config)),
     };
     let library = home_cache::load(&ctx.config);
     let people = people_of(&library);
+    let gate = ctx.gate().err();
+    // "Use the X of the browser" needs the browser's bars.
+    let plain = ask.notice == Some(Notice::NoClose);
+    let frame = frame_for(ctx, gate, form.get("bar") == Some("1"), plain);
     Response::html(home_page::render(&build_model(
-        ctx, &library, people, ask,
+        ctx, &library, people, ask, gate, frame,
     )))
 }
 
@@ -1124,11 +1462,28 @@ fn open_book(ctx: &Ctx, id: Option<&str>) -> Option<Notice> {
     // reader's own "go 1" cannot be missed; only our own /open arms, and only
     // with HOME_RETURN=1 and LIPC=1. A refused launch takes it back.
     home_watch::arm(config, ctx.home_url());
+    if screen::enabled(config) && config.home_return {
+        save_return(ctx);
+    }
     if !lipc::open_book(config, &encoded) {
+        // The page stays in front: the watch that ends here must not touch
+        // its bars.
+        page_in_front();
         home_watch::disarm("the Kindle did not accept the book");
         return Some(Notice::Failed);
     }
+    book_opened(config);
     None
+}
+
+/// Asks the Kindle to show Folio Home itself when the book is closed, without
+/// the Library in between. A Kindle that refuses still has the watcher, so
+/// the refusal is logged once and the book opens.
+fn save_return(ctx: &Ctx) {
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    if !lipc::save_return(&ctx.config, &ctx.home_url()) && !REFUSED.swap(true, Ordering::SeqCst) {
+        logln!("home: the Kindle did not take the way back to Folio; auto-return does it");
+    }
 }
 
 /// `POST /sync`: wakes the daemon loop. Never queued behind a running pass,
@@ -1274,12 +1629,15 @@ fn places(
 
 /// Everything the page shows, read from local files only (no request to the
 /// server, ever). `library` is the cache as just loaded, `people` the reader
-/// profiles it holds (`None`: People is off, and no book has an owner).
+/// profiles it holds (`None`: People is off, and no book has an owner),
+/// `gate` what `Ctx::gate` said and `frame` the window `frame_for` made.
 fn build_model(
     ctx: &Ctx,
     library: &home_cache::Library,
     people: Option<People>,
     ask: Ask,
+    gate: Option<Gate>,
+    frame: Frame,
 ) -> PageModel {
     let config = &ctx.config;
     let storage = if ctx.check_userstore {
@@ -1374,12 +1732,12 @@ fn build_model(
     let on_way = pending.len();
 
     PageModel {
-        frame: home_page::Frame::Stock,
+        frame,
         token: ctx.token.clone(),
         books,
         pending,
         links: config.home_links.clone(),
-        gate: ctx.gate().err(),
+        gate,
         storage_ok,
         sync: last_sync_status(config),
         free_bytes: guard::nearest_existing(&config.document_dir)
@@ -1503,6 +1861,37 @@ pub fn positions_text(config: &Config) -> (bool, String) {
     }
 }
 
+/// What full screen still needs (`HOME=1`, `LIPC=1` or both); `None` when
+/// nothing is missing.
+pub fn full_screen_needs(config: &Config) -> Option<&'static str> {
+    match (config.home, config.lipc) {
+        (true, true) => None,
+        (false, true) => Some("HOME=1"),
+        (true, false) => Some("LIPC=1"),
+        (false, false) => Some("HOME=1 and LIPC=1"),
+    }
+}
+
+/// Full screen in one line for doctor: `(is_warning, text)`. The X server is
+/// not spoken to; only whether its socket is there is looked at, and only
+/// with the switch on.
+pub fn full_screen_text(config: &Config) -> (bool, String) {
+    if !config.fullscreen {
+        return (false, "off (FULLSCREEN=0)".to_string());
+    }
+    if let Some(missing) = full_screen_needs(config) {
+        return (true, format!("on: needs {missing}"));
+    }
+    if screen::socket_present(config) {
+        (false, "on: the X socket is there".to_string())
+    } else {
+        (
+            true,
+            format!("on: no X socket at {}", config.x_socket.display()),
+        )
+    }
+}
+
 fn auto_return_text(config: &Config) -> &'static str {
     if !config.home_return {
         "off (HOME_RETURN=0)"
@@ -1569,6 +1958,14 @@ pub fn status_lines(config: &Config) -> Vec<String> {
         readers_text(&home_cache::load(config))
     ));
     out.push(format!("positions:     {}", positions_text(config).1));
+    out.push(format!(
+        "full screen:   {}",
+        match (config.fullscreen, full_screen_needs(config)) {
+            (false, _) => "off".to_string(),
+            (true, None) => "on".to_string(),
+            (true, Some(missing)) => format!("off (FULLSCREEN=1 needs {missing})"),
+        }
+    ));
     out.push(format!(
         "cache:         {}",
         match home_cache::stats(config) {
@@ -1727,7 +2124,6 @@ pub fn remove_launcher() -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::state::BookState;
-    use std::sync::MutexGuard;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const PORT: u16 = 8765;
@@ -1766,6 +2162,9 @@ mod tests {
             PASS_RUNNING.store(false, Ordering::SeqCst);
             LAST_PASS_UNIX.store(0, Ordering::SeqCst);
             home_cache::forget_chosen_reader();
+            forget_bars();
+            lipc::CALLS.with(|calls| calls.borrow_mut().clear());
+            lipc::REFUSED.with(|refused| refused.set(None));
             let ctx = Ctx {
                 config,
                 token: TOKEN.into(),
@@ -3105,6 +3504,480 @@ mod tests {
         );
         assert_eq!(spawns(), before, "nothing was spawned on a refusal");
     }
+    // ---- full screen ----
+
+    use screen::fake::FakeX;
+
+    const STOCK_TITLE: &str = "L:A_N:application_PC:TS_ID:com.lab126.browser_WT:true";
+
+    /// Full screen switched on, with this X server behind it.
+    fn full_fixture(tag: &str, x: &FakeX) -> Fixture {
+        let mut fixture = Fixture::new(tag);
+        fixture.config().fullscreen = true;
+        fixture.config().x_socket = x.socket();
+        fixture
+    }
+
+    /// The window a page was drawn for, by what only that window's page has.
+    fn drawn_for(page: &str) -> Frame {
+        let header = page.contains("<div class='fh'>");
+        let veil = page.contains("<a class='ov' ");
+        match (header, veil) {
+            (false, false) => Frame::Stock,
+            (true, false) => Frame::Full,
+            (true, true) => Frame::Bar,
+            (false, true) => panic!("a veil without the header: {page}"),
+        }
+    }
+
+    fn lipc_calls() -> Vec<String> {
+        lipc::CALLS.with(|calls| calls.borrow().clone())
+    }
+
+    fn refuse(property: Option<&'static str>) {
+        lipc::REFUSED.with(|refused| refused.set(property));
+    }
+
+    fn wait_for_bars(x: &FakeX, wanted: screen::Bars) {
+        for _ in 0..300 {
+            if x.shown() == Some(wanted) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the browser shows {:?}, not {wanted:?}", x.shown());
+    }
+
+    #[test]
+    fn with_full_screen_off_its_routes_are_the_uniform_404_and_the_x_server_is_never_asked() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-off", &x);
+        fixture.book("ok1", "Book.azw3");
+        fixture.config().home_links = vec![link("Notes", "https://notes.example/")];
+        fixture.config().home_return = true;
+        // The switch off, and the switch on without what it needs.
+        for (fullscreen, lipc) in [(false, true), (true, false)] {
+            fixture.config().fullscreen = fullscreen;
+            fixture.config().lipc = lipc;
+            for request in [
+                post(&format!("/{TOKEN}/close"), ""),
+                post(&format!("/{TOKEN}/bar"), "v=home&p=1"),
+                get(&format!("/{TOKEN}/out?l=1")),
+            ] {
+                assert_eq!(respond(&fixture.ctx, &request).to_bytes(), not_found_bytes());
+            }
+            prepare_screen(&fixture.ctx.config);
+            let plain = page(&fixture, "/home");
+            assert_eq!(drawn_for(&plain), Frame::Stock);
+            assert_eq!(page(&fixture, "/home?bar=1"), plain);
+            assert_eq!(page(&fixture, "/home?n=noclose"), plain);
+            location(&open(&fixture, "ok1"));
+            page(&fixture, "/home");
+        }
+        assert!(!lipc_calls().iter().any(|call| call.contains("saveContextToView")));
+        assert_eq!(x.connections(), 0);
+    }
+
+    #[test]
+    fn a_page_fills_the_screen_and_the_handle_lays_the_kindles_bar_over_it() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-page", &x);
+        assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Full);
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        assert_eq!(drawn_for(&page(&fixture, "/home?v=more&bar=1")), Frame::Bar);
+        assert_eq!(x.shown(), Some(screen::Bars::Status));
+        assert_eq!(drawn_for(&page(&fixture, "/home?v=more")), Frame::Full);
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        // A new browser process has its bars: the next page takes them away.
+        x.set_title(STOCK_TITLE);
+        assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Full);
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        // Images change nothing.
+        x.set_title(STOCK_TITLE);
+        respond(&fixture.ctx, &get(&format!("/{TOKEN}/cover/{}.jpg", "a".repeat(64))));
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+    }
+
+    #[test]
+    fn without_a_browser_window_the_page_is_todays_page_after_a_short_wait() {
+        let x = FakeX::without_browser();
+        let mut fixture = full_fixture("full-nowindow", &x);
+        let started = Instant::now();
+        let waited_for = page(&fixture, "/home");
+        assert_eq!(drawn_for(&waited_for), Frame::Stock);
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(600), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        fixture.config().fullscreen = false;
+        assert_eq!(page(&fixture, "/home"), waited_for);
+    }
+
+    #[test]
+    fn a_browser_whose_window_appears_while_the_first_page_waits_is_filled_at_once() {
+        let x = FakeX::without_browser();
+        let fixture = full_fixture("full-coldstart", &x);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                x.set_title(STOCK_TITLE);
+            });
+            assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Full);
+        });
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+    }
+
+    #[test]
+    fn a_title_this_kindled_does_not_know_is_left_alone_and_the_pages_stay_todays() {
+        let x = FakeX::with_browser();
+        x.set_title("L:B_N:application_ID:com.lab126.browser");
+        let fixture = full_fixture("full-title", &x);
+        assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Stock);
+        assert!(x.history().is_empty(), "{:?}", x.history());
+    }
+
+    #[test]
+    fn an_x_server_that_does_not_answer_costs_one_page_and_one_log_line() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-silent", &x);
+        x.break_down();
+        *crate::log::CAPTURE.lock().unwrap() = Some(Vec::new());
+        let started = Instant::now();
+        assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Stock);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        let asked = x.connections();
+        for _ in 0..3 {
+            assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Stock);
+        }
+        assert_eq!(x.connections(), asked, "the pages that follow do not ask again");
+        let lines = crate::log::CAPTURE.lock().unwrap().take().unwrap();
+        let said = lines
+            .iter()
+            .filter(|line| line.contains("the browser's bars could not be changed"))
+            .count();
+        assert_eq!(said, 1, "{lines:?}");
+    }
+
+    #[test]
+    fn a_device_that_stands_still_gets_the_browsers_bars_back() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-pause", &x);
+        let pause = guard::pause_file(&fixture.ctx.config);
+        let full = |fixture: &Fixture| {
+            assert_eq!(drawn_for(&page(fixture, "/home")), Frame::Full);
+            assert_eq!(x.shown(), Some(screen::Bars::None));
+        };
+        let stock = |fixture: &Fixture, path: &str| {
+            assert_eq!(drawn_for(&page(fixture, path)), Frame::Stock, "{path}");
+            assert_eq!(x.shown(), Some(screen::Bars::Stock), "{path}");
+        };
+
+        full(&fixture);
+        fs::write(&pause, b"").unwrap();
+        stock(&fixture, "/home");
+        stock(&fixture, "/home?bar=1");
+        fs::remove_file(&pause).unwrap();
+        full(&fixture);
+        GATE_CLOSED_BY_PASS.store(1, Ordering::SeqCst);
+        stock(&fixture, "/home");
+        GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+        full(&fixture);
+        fixture.ctx.firmware = Some(Some("Kindle 5.19.0".into()));
+        stock(&fixture, "/home");
+        fixture.ctx.firmware = Some(Some(FIRMWARE.into()));
+
+        // The full page still on the screen has a Close: with the pause on
+        // nothing is asked of the Kindle, and the browser can be closed.
+        full(&fixture);
+        fs::write(&pause, b"").unwrap();
+        let before = spawns();
+        let answer = respond(&fixture.ctx, &post(&format!("/{TOKEN}/close"), ""));
+        assert_eq!(location(&answer), format!("/{TOKEN}/home?n=noclose"));
+        assert_eq!(spawns(), before);
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+    }
+
+    #[test]
+    fn close_leaves_for_the_kindles_home_and_the_next_page_is_full_again() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-close", &x);
+        page(&fixture, "/home");
+        let answer = respond(&fixture.ctx, &post(&format!("/{TOKEN}/close"), ""));
+        assert_eq!((answer.status, answer.body.len()), (204, 0));
+        assert_eq!(
+            lipc_calls(),
+            vec![
+                "-s com.lab126.appmgrd startView \
+                 KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME"
+            ]
+        );
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Full);
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+    }
+
+    #[test]
+    fn a_close_the_kindle_refuses_says_so_on_a_page_with_the_browsers_bars() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-noclose", &x);
+        page(&fixture, "/home");
+        refuse(Some("startView"));
+        let answer = respond(&fixture.ctx, &post(&format!("/{TOKEN}/close"), ""));
+        assert_eq!(location(&answer), format!("/{TOKEN}/home?n=noclose"));
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        for path in ["/home?n=noclose", "/home?n=noclose&bar=1"] {
+            let body = page(&fixture, path);
+            assert!(body.contains("Could not leave Folio."), "{body}");
+            assert_eq!(drawn_for(&body), Frame::Stock);
+            assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        }
+        // Its OK is the plain page: full again.
+        assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Full);
+    }
+
+    #[test]
+    fn the_full_screen_routes_keep_the_origin_type_and_method_discipline() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-discipline", &x);
+        fixture.config().home_links = vec![link("Notes", "https://notes.example/")];
+        let (close, bar) = (format!("/{TOKEN}/close"), format!("/{TOKEN}/bar"));
+        let before = spawns();
+        for request in [
+            replacing(post(&close, ""), "origin", "http://evil.example.test"),
+            replacing(post(&close, ""), "content-type", "text/plain"),
+            replacing(post(&bar, "v=home"), "origin", "http://evil.example.test"),
+            replacing(post(&bar, "v=home"), "content-type", "text/plain"),
+            get(&close),
+            get(&bar),
+            post(&format!("/{TOKEN}/out"), "l=1"),
+            get(&format!("/{}/out?l=1", "f".repeat(64))),
+        ] {
+            assert_eq!(respond(&fixture.ctx, &request).to_bytes(), not_found_bytes());
+        }
+        assert_eq!((spawns(), x.connections()), (before, 0));
+    }
+
+    #[test]
+    fn the_handle_brings_the_same_page_back_and_copies_nothing_else() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-bar", &x);
+        with_catalog(&mut fixture);
+        for (body, expected) in [
+            ("v=home&p=1", "home?v=home&p=1&bar=1".to_string()),
+            ("v=lib&p=2&t=all&s=title", "home?v=lib&p=2&t=all&s=title&bar=1".into()),
+            ("v=lib&p=1&t=2&s=author", "home?v=lib&p=1&t=2&s=author&bar=1".into()),
+            ("v=more&p=1&n=busy&x=1", "home?v=more&p=1&bar=1".into()),
+            ("", "home?v=home&p=1&bar=1".into()),
+            ("v=%3Cb%3E&p=zz&t=%3Ci%3E&s=%0d%0a", "home?v=home&p=1&bar=1".into()),
+            ("k=front&p=1", "cat?bar=1".into()),
+            ("k=new&p=3", "cat?k=new&p=3&bar=1".into()),
+            (
+                "k=search&p=2&q=old+maps+%26+%22seas%22",
+                format!(
+                    "cat?k=search&p=2&q={}&bar=1",
+                    capi::encode_query("old maps & \"seas\"")
+                ),
+            ),
+            (
+                "k=book%3A1d0761c5ac75212a2f5e&p=1&w=2&r=1&c=rm&n=sent",
+                format!("cat?k=book:{CAT_BOOK}&bar=1"),
+            ),
+            ("k=%3Cscript%3E&p=%0d%0a", "cat?bar=1".into()),
+        ] {
+            let answer = respond(&fixture.ctx, &post(&format!("/{TOKEN}/bar"), body));
+            assert_eq!(location(&answer), format!("/{TOKEN}/{expected}"), "{body}");
+        }
+        // And that page is the one with the Kindle's bar over it.
+        for path in ["/home?v=more&p=1&bar=1", "/cat?bar=1"] {
+            assert_eq!(drawn_for(&page(&fixture, path)), Frame::Bar, "{path}");
+            assert_eq!(x.shown(), Some(screen::Bars::Status), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_full_catalog_page_asks_once_for_the_taller_screen_and_a_stock_one_for_todays() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-catalog", &x);
+        let calls = with_catalog(&mut fixture);
+        let gets = || calls.gets.lock().unwrap().clone();
+        assert_eq!(drawn_for(&page(&fixture, "/cat")), Frame::Full);
+        assert_eq!(drawn_for(&page(&fixture, "/cat?bar=1")), Frame::Bar);
+        assert_eq!(gets(), vec!["/api/v1/catalog/screen?k=front&p=1&rows=9".to_string()]);
+        GATE_CLOSED_BY_PASS.store(1, Ordering::SeqCst);
+        assert_eq!(drawn_for(&page(&fixture, "/cat")), Frame::Stock);
+        GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        assert_eq!(gets().len(), 2);
+        assert_eq!(gets()[1], "/api/v1/catalog/screen?k=front&p=1");
+    }
+
+    fn link(label: &str, url: &str) -> crate::config::HomeLink {
+        crate::config::HomeLink {
+            label: label.into(),
+            url: url.into(),
+        }
+    }
+
+    #[test]
+    fn the_way_out_opens_only_the_configured_links_in_the_order_more_draws_them() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-out", &x);
+        fixture.config().home_links = vec![
+            link("Notes", "https://notes.example/a?b=1&c=2"),
+            link("Maps", "https://maps.example/"),
+        ];
+        let more = page(&fixture, "/home?v=more");
+        for (number, label) in [(1, "Notes"), (2, "Maps")] {
+            assert!(
+                more.contains(&format!(
+                    "<a class='lk' href='/{TOKEN}/out?l={number}' rel='noreferrer noopener'>{label}<"
+                )),
+                "{more}"
+            );
+        }
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+
+        let out = |query: &str| respond(&fixture.ctx, &get(&format!("/{TOKEN}/out{query}")));
+        for query in [
+            "", "?l=", "?l=0", "?l=3", "?l=9", "?l=-1", "?l=01", "?l=1x", "?l=99999999999999999999",
+            "?l=https%3A%2F%2Fevil.example%2F", "?url=https%3A%2F%2Fevil.example%2F",
+        ] {
+            assert_eq!(out(query).to_bytes(), not_found_bytes(), "{query}");
+        }
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+
+        assert_eq!(location(&out("?l=1&url=https%3A%2F%2Fevil.example%2F")), "https://notes.example/a?b=1&c=2");
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        // Back on Folio: full again.
+        assert_eq!(drawn_for(&page(&fixture, "/home?v=more")), Frame::Full);
+        assert_eq!(location(&out("?l=2")), "https://maps.example/");
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+    }
+
+    #[test]
+    fn opening_a_book_leaves_the_way_back_to_folio_behind_before_the_reader_starts() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-return", &x);
+        fixture.config().home_return = true;
+        let book = fixture.book("ok1", "Book.azw3");
+        let encoded = home_page::percent_encode_path(book.as_os_str().as_bytes());
+        let expected = vec![
+            format!(
+                "-s com.lab126.appmgrd saveContextToView \
+                 FOLIO:0:app://com.lab126.browser?url=http://kindle:{PORT}/{TOKEN}/home"
+            ),
+            format!("com.lab126.appmgrd start app://com.lab126.booklet.reader{encoded}"),
+        ];
+        assert_eq!(location(&open(&fixture, "ok1")), format!("/{TOKEN}/home"));
+        assert_eq!(lipc_calls(), expected);
+        // A Kindle that does not take it still opens the book.
+        refuse(Some("saveContextToView"));
+        lipc::CALLS.with(|calls| calls.borrow_mut().clear());
+        assert_eq!(location(&open(&fixture, "ok1")), format!("/{TOKEN}/home"));
+        assert_eq!(lipc_calls(), expected);
+        // Without auto-return the Kindle keeps its own way back.
+        refuse(None);
+        lipc::CALLS.with(|calls| calls.borrow_mut().clear());
+        fixture.config().home_return = false;
+        location(&open(&fixture, "ok1"));
+        assert_eq!(lipc_calls(), expected[1..]);
+    }
+
+    #[test]
+    fn a_book_nobody_watches_is_read_with_the_browsers_bars_already_back() {
+        // Without auto-return, and with a watcher that cannot start (there
+        // is no lipc-wait-event in a test).
+        for home_return in [false, true] {
+            let x = FakeX::with_browser();
+            let mut fixture = full_fixture("full-unwatched", &x);
+            fixture.config().home_return = home_return;
+            fixture.book("ok1", "Book.azw3");
+            assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Full);
+            let answer = location(&open(&fixture, "ok1"));
+            wait_for_bars(&x, screen::Bars::Stock);
+            // The page behind the reader, asked for by the redirect, does
+            // not take them away again; the next one the reader sees does.
+            let behind = answer.strip_prefix(&format!("/{TOKEN}")).unwrap().to_string();
+            assert_eq!(drawn_for(&page(&fixture, &behind)), Frame::Stock);
+            assert_eq!(x.shown(), Some(screen::Bars::Stock));
+            assert_eq!(drawn_for(&page(&fixture, "/home")), Frame::Full);
+            assert_eq!(x.shown(), Some(screen::Bars::None));
+        }
+    }
+
+    #[test]
+    fn a_book_the_kindle_does_not_open_leaves_the_page_full() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("full-refused", &x);
+        fixture.config().home_return = true;
+        fixture.book("ok1", "Book.azw3");
+        page(&fixture, "/home");
+        refuse(Some("start"));
+        assert!(location(&open(&fixture, "ok1")).ends_with("&n=failed"));
+        assert_eq!(drawn_for(&page(&fixture, "/home?v=home&p=2&n=failed")), Frame::Full);
+        // The watcher that was taken back has nothing to say about it.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+    }
+
+    #[test]
+    fn a_page_that_has_just_been_drawn_full_is_not_undone_by_the_end_of_a_watch() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-race", &x);
+        let config = &fixture.ctx.config;
+        // Asked for before the watch looks.
+        let opened = page_in_front();
+        page(&fixture, "/home");
+        bars_back_unless_asked(config, opened, Duration::ZERO);
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        // Asked for while it waits.
+        let opened = page_in_front();
+        std::thread::scope(|scope| {
+            scope.spawn(|| bars_back_unless_asked(config, opened, Duration::from_secs(20)));
+            std::thread::sleep(Duration::from_millis(100));
+            page(&fixture, "/home");
+        });
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        // Never asked for.
+        let opened = page_in_front();
+        bars_back_unless_asked(config, opened, Duration::from_millis(100));
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+    }
+
+    #[test]
+    fn the_daemon_gives_the_bars_back_when_it_starts_and_when_it_stops() {
+        let x = FakeX::with_browser();
+        let fixture = full_fixture("full-daemon", &x);
+        let mut config = fixture.ctx.config.clone();
+        config.home_port = 0; // any free port
+        // Left over from a daemon that crashed.
+        screen::set(&config, screen::Bars::None).unwrap();
+        prepare_screen(&config);
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+
+        let runtime = fixture.root.join("kindled-home.url");
+        let home = start_with(&config, std::slice::from_ref(&runtime)).expect("starts");
+        screen::set(&config, screen::Bars::None).unwrap();
+        home.shutdown();
+        assert_eq!(x.shown(), Some(screen::Bars::Stock));
+        assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn the_status_says_whether_full_screen_is_on_and_what_it_lacks() {
+        let mut fixture = Fixture::new("full-status");
+        let line = |fixture: &Fixture| {
+            status_lines(&fixture.ctx.config)
+                .into_iter()
+                .find(|line| line.starts_with("full screen:"))
+                .unwrap()
+        };
+        assert_eq!(line(&fixture), "full screen:   off");
+        fixture.config().fullscreen = true;
+        assert_eq!(line(&fixture), "full screen:   on");
+        fixture.config().lipc = false;
+        assert_eq!(line(&fixture), "full screen:   off (FULLSCREEN=1 needs LIPC=1)");
+    }
+
     // ---- the catalog routes ----
 
     const CAT_BOOK: &str = "1d0761c5ac75212a2f5e";
@@ -3700,7 +4573,8 @@ mod tests {
     fn places_in(fixture: &Fixture, book: &str) -> Vec<(String, Option<f64>, Option<u64>)> {
         let library = home_cache::load(&fixture.ctx.config);
         let people = people_of(&library);
-        let model = build_model(&fixture.ctx, &library, people, Ask::home());
+        let gate = fixture.ctx.gate().err();
+        let model = build_model(&fixture.ctx, &library, people, Ask::home(), gate, Frame::Stock);
         let book = model.books.iter().find(|view| view.id == book).unwrap();
         book.places
             .clone()

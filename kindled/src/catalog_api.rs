@@ -36,10 +36,19 @@ pub const MAX_ANSWER: usize = 64 * 1024;
 pub const MAX_COVER: usize = 256 * 1024;
 /// A search term is cut to this many bytes.
 pub const MAX_Q_BYTES: usize = 80;
-/// Rows on one list page.
-pub const MAX_ROWS: usize = 8;
-/// Book rows over all sections of the front.
-pub const MAX_FRONT_ROWS: usize = 5;
+/// Rows on one list page: what a page in full screen draws, and what it asks
+/// the server for (`rows`).
+pub const MAX_ROWS: usize = 9;
+/// Rows a page in the stock browser window draws, whatever was sent.
+pub const STOCK_ROWS: usize = 8;
+/// Book rows over all sections of the front, in full screen.
+pub const MAX_FRONT_ROWS: usize = 6;
+/// Book rows of the front in the stock browser window.
+pub const STOCK_FRONT_ROWS: usize = 5;
+/// Characters of a book's description, in full screen.
+pub const MAX_BLURB: usize = 900;
+/// Characters of a book's description in the stock browser window.
+pub const STOCK_BLURB: usize = 600;
 /// Sections of the front.
 pub const MAX_SECTIONS: usize = 2;
 /// Items on one text page.
@@ -751,7 +760,7 @@ fn book(value: Value) -> Result<Screen, Problem> {
         id: raw.id,
         by: clean(&raw.by, 200),
         size_bytes: raw.size_bytes,
-        blurb: clean(&raw.blurb, 600),
+        blurb: clean(&raw.blurb, MAX_BLURB),
         cover: raw
             .cover
             .filter(|cover| crate::home_page::valid_sha(&cover.sha256))
@@ -924,8 +933,10 @@ pub fn encode_query(text: &str) -> String {
     out
 }
 
-/// The server path of a screen request.
-pub fn screen_path(key: &str, page: usize, query: &str) -> String {
+/// The server path of a screen request. `tall`: the page fills the screen
+/// and has room for `MAX_ROWS` rows. A server that does not know `rows`
+/// ignores it; a request without it is answered for the stock window.
+pub fn screen_path(key: &str, page: usize, query: &str, tall: bool) -> String {
     let mut path = format!(
         "/api/v1/catalog/screen?k={}&p={}",
         encode_query(key),
@@ -934,6 +945,9 @@ pub fn screen_path(key: &str, page: usize, query: &str) -> String {
     if takes_query(key) {
         path.push_str("&q=");
         path.push_str(&encode_query(query));
+    }
+    if tall {
+        path.push_str(&format!("&rows={MAX_ROWS}"));
     }
     path
 }
@@ -1125,7 +1139,7 @@ mod tests {
         let more = front.sections[0].more.as_ref().unwrap();
         assert_eq!((more.k.as_str(), more.label.as_str()), ("foryou", "More for you"));
         assert_eq!(front.sections[1].title, "New in Folio");
-        assert_eq!(front.sections.iter().map(|s| s.rows.len()).sum::<usize>(), MAX_FRONT_ROWS);
+        assert_eq!(front.sections.iter().map(|s| s.rows.len()).sum::<usize>(), STOCK_FRONT_ROWS);
         let Screen::List(list) = screen(fixture!("list-foryou.json")) else {
             panic!("list");
         };
@@ -1142,11 +1156,11 @@ mod tests {
     fn the_reader_rides_in_the_query_and_only_when_it_is_an_id() {
         let id = "e7b5786676cad3a14fd9";
         assert_eq!(
-            with_reader(screen_path("front", 1, ""), "1"),
+            with_reader(screen_path("front", 1, "", false), "1"),
             "/api/v1/catalog/screen?k=front&p=1&u=1"
         );
         assert_eq!(
-            with_reader(screen_path("search", 2, "ilse varga"), "999999999"),
+            with_reader(screen_path("search", 2, "ilse varga", false), "999999999"),
             "/api/v1/catalog/screen?k=search&p=2&q=ilse%20varga&u=999999999"
         );
         assert_eq!(
@@ -1164,7 +1178,7 @@ mod tests {
         // Nobody, or anything that is not an id: the request 0.5.0 made.
         for nobody in ["", "x", "1x", " 1", "-1", "1&k=all", "1/../2", "1234567890", "\u{661}"] {
             assert_eq!(
-                with_reader(screen_path("front", 1, ""), nobody),
+                with_reader(screen_path("front", 1, "", false), nobody),
                 "/api/v1/catalog/screen?k=front&p=1",
                 "{nobody:?}"
             );
@@ -1603,6 +1617,30 @@ mod tests {
     }
 
     #[test]
+    fn a_ninth_row_a_sixth_front_row_and_a_long_description_are_read_and_no_more() {
+        let mut value: Value = serde_json::from_str(fixture!("list-books.json")).unwrap();
+        let row = value["rows"][0].clone();
+        for _ in 0..3 {
+            value["rows"].as_array_mut().unwrap().push(row.clone());
+            let Screen::List(list) = screen(&value.to_string()) else {
+                panic!("list");
+            };
+            assert_eq!(list.rows.len(), 9);
+        }
+        let mut value: Value = serde_json::from_str(fixture!("front.json")).unwrap();
+        for _ in 0..3 {
+            value["sections"][1]["rows"].as_array_mut().unwrap().push(row.clone());
+            let Screen::Front(front) = screen(&value.to_string()) else {
+                panic!("front");
+            };
+            assert_eq!(front.sections.iter().map(|s| s.rows.len()).sum::<usize>(), 6);
+        }
+        let mut value: Value = serde_json::from_str(fixture!("book-none.json")).unwrap();
+        value["blurb"] = serde_json::json!("\u{e9}".repeat(1_000));
+        assert_eq!(book_screen(&value.to_string()).blurb.chars().count(), 900);
+    }
+
+    #[test]
     fn keys_follow_the_rule() {
         for ok in [
             "front", "new", "all:a", "all:0", "author:0eee8d3054610f4d", "cat:fiction.sf_x",
@@ -1663,18 +1701,27 @@ mod tests {
 
     #[test]
     fn server_paths_are_built_from_validated_parts() {
-        assert_eq!(screen_path("front", 1, "ignored"), "/api/v1/catalog/screen?k=front&p=1");
+        assert_eq!(screen_path("front", 1, "ignored", false), "/api/v1/catalog/screen?k=front&p=1");
         assert_eq!(
-            screen_path("search", 2, "ilse varga"),
+            screen_path("search", 2, "ilse varga", false),
             "/api/v1/catalog/screen?k=search&p=2&q=ilse%20varga"
         );
         assert_eq!(
-            screen_path("fulltext", 1000, "é"),
+            screen_path("fulltext", 1000, "é", false),
             "/api/v1/catalog/screen?k=fulltext&p=999&q=%C3%A9"
         );
         assert_eq!(
-            screen_path("author:0eee8d3054610f4d", 1, ""),
+            screen_path("author:0eee8d3054610f4d", 1, "", false),
             "/api/v1/catalog/screen?k=author%3A0eee8d3054610f4d&p=1"
+        );
+        // A page in full screen says how many rows it has room for.
+        assert_eq!(
+            screen_path("new", 2, "", true),
+            "/api/v1/catalog/screen?k=new&p=2&rows=9"
+        );
+        assert_eq!(
+            with_reader(screen_path("search", 2, "a&rows=1", true), "1"),
+            "/api/v1/catalog/screen?k=search&p=2&q=a%26rows%3D1&rows=9&u=1"
         );
         assert_eq!(
             mutation_path(MutKind::Send, "e7b5786676cad3a14fd9"),
