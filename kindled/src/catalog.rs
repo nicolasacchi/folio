@@ -15,6 +15,10 @@
 //! screen is kept under: one reader's personal screen is never another's.
 //! Covers are the same for everybody and carry none.
 //!
+//! A page in full screen has room for more rows and asks for them
+//! (`rows=9`). The server pages by that number, so the two sizes of a screen
+//! are kept apart in the same way.
+//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -159,7 +163,7 @@ pub enum Probe {
 
 /// One GET of the front screen through `fetcher`.
 fn probe_with(fetcher: &mut dyn Fetcher) -> Probe {
-    let path = capi::screen_path("front", 1, "");
+    let path = capi::screen_path("front", 1, "", false);
     match fetcher.get(&path, CALL_TIMEOUT_SECS, capi::MAX_ANSWER) {
         Err(_) => Probe::Unreachable,
         Ok(answer) if (200..300).contains(&answer.status) => {
@@ -196,6 +200,8 @@ pub struct Req {
     /// The reader the screen is asked for (`u`); empty without reader
     /// profiles. Part of the request, so also of the cache's key.
     pub u: String,
+    /// Asked for a page that fills the screen: more rows, so other pages.
+    pub tall: bool,
 }
 
 impl Req {
@@ -209,12 +215,19 @@ impl Req {
                 String::new()
             },
             u: String::new(),
+            tall: false,
         }
     }
 
     /// The same screen as `reader` sees it; `None` is nobody (0.5.0's request).
     pub fn for_reader(mut self, reader: Option<&str>) -> Req {
         self.u = reader.unwrap_or_default().to_string();
+        self
+    }
+
+    /// The same screen with the rows a page in full screen has room for.
+    pub fn tall(mut self, tall: bool) -> Req {
+        self.tall = tall;
         self
     }
 }
@@ -493,7 +506,10 @@ impl Shared {
         if let Some(problem) = self.gate_call() {
             return Err(problem);
         }
-        let path = capi::with_reader(capi::screen_path(&req.key, req.page, &req.q), &req.u);
+        let path = capi::with_reader(
+            capi::screen_path(&req.key, req.page, &req.q, req.tall),
+            &req.u,
+        );
         let answer = fetcher
             .get(&path, CALL_TIMEOUT_SECS, capi::MAX_ANSWER)
             .map_err(|_| Problem::Offline)?;
@@ -1313,6 +1329,61 @@ mod tests {
         assert_eq!(front(Some("1")), nicola);
         assert_eq!(front(None), nobody);
         assert_eq!(rig.paths().len(), 3);
+    }
+
+    #[test]
+    fn a_full_screen_page_and_a_stock_one_never_share_an_answer() {
+        let rig = Rig::new();
+        rig.queue(ok(fixture!("list-books.json")));
+        rig.queue(ok(fixture!("list-foryou.json")));
+        let list = |tall: bool| {
+            match rig.catalog.screen(&Req::new("new", 2, "").tall(tall), LONG) {
+                Fetched::Ready(screen) => screen,
+                other => panic!("not ready: {other:?}"),
+            }
+        };
+        let stock = list(false);
+        let full = list(true);
+        assert_ne!(stock, full);
+        assert_eq!(
+            rig.paths(),
+            vec![
+                "/api/v1/catalog/screen?k=new&p=2".to_string(),
+                "/api/v1/catalog/screen?k=new&p=2&rows=9".to_string(),
+            ]
+        );
+        // Each is served from RAM again under its own size.
+        assert_eq!(list(false), stock);
+        assert_eq!(list(true), full);
+        assert_eq!(rig.paths().len(), 2);
+    }
+
+    #[test]
+    fn an_answered_button_forgets_the_screens_of_both_sizes() {
+        let _held = statics();
+        for (kind, reply) in [
+            (MutKind::Send, fixture!("action-send-queued.json")),
+            (MutKind::Remove, fixture!("action-remove-requested.json")),
+            (MutKind::Keep, fixture!("action-keep-cancelled.json")),
+            (MutKind::Claim, fixture!("action-claim-claimed.json")),
+        ] {
+            let rig = Rig::new();
+            let both = || {
+                for tall in [false, true] {
+                    let req = Req::new("new", 1, "").tall(tall);
+                    assert!(matches!(rig.catalog.screen(&req, LONG), Fetched::Ready(_)));
+                }
+            };
+            rig.queue(ok(fixture!("list-books.json")));
+            rig.queue(ok(fixture!("list-books.json")));
+            both();
+            rig.queue(ok(reply));
+            assert_eq!(rig.catalog.mutate(kind, ID, Some("1"), LONG), Mutated::Answer(Outcome::Done));
+            rig.queue(ok(fixture!("list-books.json")));
+            rig.queue(ok(fixture!("list-books.json")));
+            both();
+            assert_eq!(rig.paths().len(), 5, "{kind:?}: both were asked for again");
+        }
     }
 
     #[test]

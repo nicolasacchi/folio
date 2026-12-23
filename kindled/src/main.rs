@@ -11,7 +11,8 @@
 //!   kindled status                          config + local state overview
 //!   kindled doctor [--online]               read-only pre-flight report
 //!   kindled accept-firmware                 re-record the firmware fingerprint
-//!   kindled home [status|open|install-launcher|remove-launcher]   Folio Home
+//!   kindled home [status|open|install-launcher|remove-launcher] [n]
+//!                                           Folio Home, or link n of FULLSCREEN_LINKS
 //!   kindled version                         print version (+ git sha)
 
 #[macro_use]
@@ -32,6 +33,7 @@ mod home;
 #[cfg(not(feature = "hardening"))]
 #[path = "hardening_off.rs"]
 mod hardening;
+mod home_bars;
 mod home_cache;
 mod home_http;
 mod home_page;
@@ -42,6 +44,7 @@ mod lipc;
 mod lock;
 mod plan;
 mod positions;
+mod screen;
 mod sdr;
 mod signals;
 mod state;
@@ -93,6 +96,8 @@ fn main() -> ExitCode {
         "doctor" => cmd_doctor(&args[1..]),
         "accept-firmware" => cmd_accept_firmware(),
         "home" => cmd_home(&args[1..]),
+        // Started by the daemon only, so the usage text does not list it.
+        "screen-guard" => cmd_screen_guard(),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -125,7 +130,7 @@ fn print_usage() {
          kindled status\n  \
          kindled doctor [--online]\n  \
          kindled accept-firmware\n  \
-         kindled home [status|open|install-launcher|remove-launcher]\n  \
+         kindled home [status|open|install-launcher|remove-launcher] [n]\n  \
          kindled version",
         version()
     );
@@ -367,6 +372,7 @@ fn cmd_daemon() -> Result<(), String> {
         let foreground = |bound| lipc::active_app_within(&config, bound);
         positions::recover_all(&config, &lock::sdr_paths(), &standing_still, &foreground);
     }
+    home::prepare_screen(&config);
     let home = home::start(&config);
 
     let mut last_version: Option<u64> = None;
@@ -531,15 +537,24 @@ fn startup_notice(config: &Config) -> Vec<String> {
             "positions: POSITIONS=1 is inactive — it needs HOME=1 and LIPC=1".to_string()
         }
     };
-    vec![
-        first,
-        lipc.to_string(),
-        hardening,
-        home_line,
-        positions_line,
+    let mut lines = vec![first, lipc.to_string(), hardening, home_line, positions_line];
+    // Said only when switched on.
+    if config.fullscreen {
+        lines.push(match home::full_screen_needs(config) {
+            None => format!(
+                "fullscreen: ENABLED (FULLSCREEN=1) — Folio's pages fill the screen: the title of \
+                 the browser's window is rewritten through {}, and written back whenever Folio is \
+                 left and when the daemon ends; one lipc-wait-event runs as long as the daemon, \
+                 to see which app is in front",
+                config.x_socket.display()
+            ),
+            Some(missing) => format!("fullscreen: FULLSCREEN=1 is inactive — it needs {missing}"),
+        });
+    }
+    lines.push(
         format!(
             "features: AUTO_DOWNLOAD={} SDR_PUSH={} SDR_APPLY={} REMOVALS={} THUMBNAILS={} \
-             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}",
+             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}{}",
             u8::from(config.auto_download),
             u8::from(config.sdr_push),
             u8::from(config.sdr_apply),
@@ -549,9 +564,11 @@ fn startup_notice(config: &Config) -> Vec<String> {
             config.min_free_mb,
             u8::from(config.home),
             u8::from(config.home_return),
-            u8::from(config.positions)
+            u8::from(config.positions),
+            if config.fullscreen { " FULLSCREEN=1" } else { "" }
         ),
-    ]
+    );
+    lines
 }
 
 /// Why `wait_for_work` cut the sleep short — purely for the log line, the
@@ -1053,17 +1070,39 @@ fn cmd_status() -> Result<(), String> {
     Ok(())
 }
 
-/// `kindled home [status|open|install-launcher|remove-launcher]`.
+const HOME_USAGE: &str = "usage: kindled home [status|open|install-launcher|remove-launcher] [n] \
+     (n: the number of a link in FULLSCREEN_LINKS; not with status)";
+
+/// The n of `kindled home <command> n`: a number a `HOME_LINK_n` can have.
+/// Whether the config has such a link, and in full screen, is for home.rs to
+/// say; `remove-launcher` does not ask, because an icon can outlive its link.
+fn link_number(text: &str) -> Result<usize, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HOME_USAGE.to_string());
+    }
+    text.parse::<usize>()
+        .ok()
+        .filter(|number| (1..=config::MAX_HOME_LINKS).contains(number))
+        .ok_or_else(|| {
+            format!(
+                "there is no link {text}: the config takes HOME_LINK_1 to HOME_LINK_{}",
+                config::MAX_HOME_LINKS
+            )
+        })
+}
+
+/// `kindled home [status|open|install-launcher|remove-launcher] [n]`.
 fn cmd_home(args: &[String]) -> Result<(), String> {
-    let usage = "usage: kindled home [status|open|install-launcher|remove-launcher]";
-    let sub = match args {
-        [] => "status",
-        [one] => one.as_str(),
-        _ => return Err(usage.to_string()),
+    let (sub, number) = match args {
+        [] => ("status", None),
+        [sub] => (sub.as_str(), None),
+        [sub, number] if sub != "status" => (sub.as_str(), Some(number)),
+        _ => return Err(HOME_USAGE.to_string()),
     };
     if !["status", "open", "install-launcher", "remove-launcher"].contains(&sub) {
-        return Err(usage.to_string());
+        return Err(HOME_USAGE.to_string());
     }
+    let link = number.map(|number| link_number(number)).transpose()?;
     let config = load_config()?;
     match sub {
         "status" => {
@@ -1071,14 +1110,14 @@ fn cmd_home(args: &[String]) -> Result<(), String> {
                 println!("{line}");
             }
         }
-        "open" => println!("{}", home::open_home(&config)?),
+        "open" => println!("{}", home::open_home(&config, link)?),
         "install-launcher" => {
-            for line in home::install_launcher(&config)? {
+            for line in home::install_launcher(&config, link)? {
                 println!("{line}");
             }
         }
-        "remove-launcher" => println!("{}", home::remove_launcher()?),
-        _ => return Err(usage.to_string()),
+        "remove-launcher" => println!("{}", home::remove_launcher(link)?),
+        _ => return Err(HOME_USAGE.to_string()),
     }
     Ok(())
 }
@@ -1101,11 +1140,23 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     if online && config.catalog && config.home {
         found.extend(doctor::catalog_online(&config, catalog::probe(&config)));
     }
+    if online {
+        found.extend(doctor::sites_online(&config, &doctor::ask_site));
+    }
     if doctor::report(&found) {
         Ok(())
     } else {
         Err("doctor found blocking problems".into())
     }
+}
+
+/// `kindled screen-guard`, the child of a daemon with FULLSCREEN=1: it waits
+/// for the daemon to end, however it ends, and gives the browser its bars
+/// back. It takes no lock and is not a daemon: `kindled stop` and the KUAL
+/// menu look for the `daemon` argument.
+fn cmd_screen_guard() -> Result<(), String> {
+    screen::run_guard(&load_config()?);
+    Ok(())
 }
 
 /// Re-records the firmware string as the trusted one in
@@ -1349,6 +1400,16 @@ mod tests {
         assert!(on.contains("/positions"), "{on}");
         assert!(on.contains("HOME=1 HOME_RETURN=1 POSITIONS=1"), "{on}");
 
+        // Full screen: not a word while it is off, and what it needs or does
+        // when it is on.
+        assert!(!off.to_lowercase().contains("fullscreen"), "{off}");
+        let alone = startup_notice(&load("FULLSCREEN=1\nHOME=1")).join("\n");
+        assert!(alone.contains("FULLSCREEN=1 is inactive \u{2014} it needs LIPC=1"), "{alone}");
+        let on = startup_notice(&load("FULLSCREEN=1\nHOME=1\nLIPC=1")).join("\n");
+        assert!(on.contains("fullscreen: ENABLED (FULLSCREEN=1)"), "{on}");
+        assert!(on.contains(screen::SOCKET), "{on}");
+        assert!(on.contains("POSITIONS=0 FULLSCREEN=1"), "{on}");
+
         let read_only = startup_notice(&load("HOME=1")).join("\n");
         assert!(
             read_only.contains("home: ENABLED (HOME=1) read-only"),
@@ -1376,16 +1437,47 @@ mod tests {
 
     #[test]
     fn home_usage_errors_come_before_anything_is_read_or_done() {
-        let usage = "usage: kindled home [status|open|install-launcher|remove-launcher]";
         for args in [
             vec!["bogus"],
+            vec!["bogus", "1"],
             vec!["status", "extra"],
+            vec!["status", "1"],
             vec!["open", "now"],
+            vec!["open", ""],
+            vec!["open", "+1"],
+            vec!["open", "-1"],
+            vec!["install-launcher", "1", "2"],
+            vec!["remove-launcher", "Folio.sh"],
             vec![""],
         ] {
             let args: Vec<String> = args.into_iter().map(String::from).collect();
-            assert_eq!(cmd_home(&args).unwrap_err(), usage, "{args:?}");
+            let error = cmd_home(&args).unwrap_err();
+            assert!(
+                error.starts_with(
+                    "usage: kindled home [status|open|install-launcher|remove-launcher] [n]"
+                ),
+                "{args:?}: {error}"
+            );
         }
+        // A number no link can have, before the config is even looked for.
+        for sub in ["open", "install-launcher", "remove-launcher"] {
+            for number in ["0", "7", "99999999999999999999999"] {
+                let error = cmd_home(&[sub.to_string(), number.to_string()]).unwrap_err();
+                assert_eq!(
+                    error,
+                    format!(
+                        "there is no link {number}: the config takes HOME_LINK_1 to HOME_LINK_6"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_screen_guard_is_never_taken_for_the_daemon() {
+        assert!(lock::cmdline_is_daemon(b"/mnt/us/privatecloud/kindled\0daemon\0"));
+        assert!(!lock::cmdline_is_daemon(b"/mnt/us/privatecloud/kindled\0screen-guard\0"));
+        assert!(!lock::cmdline_is_daemon(b"kindled\0screen-guard\0"));
     }
 
     #[test]
@@ -1973,11 +2065,13 @@ mod tests {
         "/var/run/kindled-home.url", // Home runtime file (URL with token), tmpfs 0600
         "/tmp/kindled-home.url",
         "/etc/hosts", // doctor: is `kindle` a loopback name? read-only
+        "/tmp/.X11-unix/X0", // the X server's socket: the browser's window title, FULLSCREEN=1 only
     ];
 
     /// Programs that may be spawned. `lipc-*` only from lipc.rs behind the
     /// LIPC switch; `lipc-wait-event` additionally only with HOME=1 and
-    /// HOME_RETURN=1; the rest only from hardening.rs (feature `hardening`).
+    /// HOME_RETURN=1 or FULLSCREEN=1; the rest only from hardening.rs
+    /// (feature `hardening`).
     const ALLOWED_PROGRAMS: &[&str] =
         &["lipc-set-prop", "lipc-get-prop", "lipc-wait-event", "grep", "chattr", "lsattr", "iptables"];
 

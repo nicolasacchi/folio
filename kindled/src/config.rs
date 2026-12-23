@@ -83,7 +83,8 @@ pub struct Config {
     pub home_return: bool,
     /// `HOME_LINK_1` .. `HOME_LINK_6`, in key order.
     pub home_links: Vec<HomeLink>,
-    /// One sentence per `HOME_PORT` / `HOME_LINK_n` value that was ignored.
+    /// One sentence per `HOME_PORT` / `HOME_LINK_n` value that was ignored,
+    /// and per entry of `FULLSCREEN_LINKS` that was left out.
     pub home_rejected: Vec<String>,
 
     // ---- Folio catalog (0.5.0) -------------------------------------------
@@ -96,6 +97,14 @@ pub struct Config {
     /// (`POSITIONS`, default off; needs `HOME=1`, `LIPC=1` and reader
     /// profiles). See positions.rs.
     pub positions: bool,
+
+    // ---- Full screen (0.8.0) ---------------------------------------------
+    /// Folio's pages fill the whole screen (`FULLSCREEN`, default off; needs
+    /// `HOME=1` and `LIPC=1`). See screen.rs.
+    pub fullscreen: bool,
+    /// The socket of the Kindle's X server. Not a config key: only tests
+    /// point it anywhere else.
+    pub x_socket: PathBuf,
 }
 
 pub const DEFAULT_MIN_FREE_MB: u64 = 200;
@@ -117,13 +126,94 @@ pub const LAUNCHER_PATH: &str = "/mnt/us/documents/Folio.sh";
 /// One entry of the links section of Folio Home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeLink {
+    /// The n of `HOME_LINK_n`: what every address and command calls it. Not
+    /// its place in the list, which a link that is left out would shift.
+    pub number: usize,
     pub label: String,
     pub url: String,
+    /// `https://host[:port]` of a link that is shown inside a page of ours
+    /// (`FULLSCREEN_LINKS`); `None` for one that opens in the plain browser.
+    pub frame: Option<String>,
+}
+
+impl HomeLink {
+    /// A link that opens in the plain browser.
+    #[cfg(test)]
+    pub fn plain(number: usize, label: &str, url: &str) -> HomeLink {
+        HomeLink {
+            number,
+            label: label.to_string(),
+            url: url.to_string(),
+            frame: None,
+        }
+    }
+}
+
+/// The origin of a link that may be shown inside a page of ours. It goes into
+/// that page's policy (`frame-src`), so the host must be a plain name and the
+/// port a number: nothing in it may end the directive or widen it.
+fn frame_origin(url: &str) -> Option<String> {
+    let place = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    let (host, port) = match place.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (place, None),
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    let port_ok = port.is_none_or(|port| {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0)
+    });
+    (host_ok && port_ok).then(|| format!("https://{}", place.to_ascii_lowercase()))
+}
+
+/// `FULLSCREEN_LINKS`: marks the links it names, by their numbers. One
+/// sentence for each entry that cannot be used; its link stays an ordinary
+/// one. What the entry says is not repeated when it is not a number: it may be
+/// an address in the wrong place.
+fn mark_frame_links(value: &str, links: &mut [HomeLink]) -> Vec<String> {
+    let mut left_out = Vec::new();
+    for entry in value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let number = entry
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| entry.parse::<usize>().ok())
+            .flatten()
+            .filter(|number| (1..=MAX_HOME_LINKS).contains(number));
+        let Some(number) = number else {
+            left_out.push(format!(
+                "FULLSCREEN_LINKS: an entry that is not a number from 1 to {MAX_HOME_LINKS} is left out"
+            ));
+            continue;
+        };
+        let Some(link) = links.iter_mut().find(|link| link.number == number) else {
+            left_out.push(format!(
+                "FULLSCREEN_LINKS: {number} is left out: there is no usable HOME_LINK_{number}"
+            ));
+            continue;
+        };
+        link.frame = frame_origin(&link.url);
+        if link.frame.is_none() {
+            left_out.push(format!(
+                "FULLSCREEN_LINKS: {number} is left out: the host in HOME_LINK_{number} must be letters, \
+                 digits, dots and hyphens, with a port number at most"
+            ));
+        }
+    }
+    left_out
 }
 
 /// `Label|https://host/path`. `Err(reason)` for anything else: the link is
 /// put into the page's `href`, so the rules are strict rather than clever.
-pub(crate) fn parse_home_link(value: &str) -> Result<HomeLink, String> {
+pub(crate) fn parse_home_link(number: usize, value: &str) -> Result<HomeLink, String> {
     let (label, url) = value
         .split_once('|')
         .ok_or("no | between the label and the URL")?;
@@ -156,8 +246,10 @@ pub(crate) fn parse_home_link(value: &str) -> Result<HomeLink, String> {
         return Err("the URL has no host, or has credentials in it".to_string());
     }
     Ok(HomeLink {
+        number,
         label: label.to_string(),
         url: url.to_string(),
+        frame: None,
     })
 }
 
@@ -200,7 +292,14 @@ impl Config {
             home_rejected: Vec::new(),
             catalog: false,
             positions: false,
+            fullscreen: false,
+            x_socket: PathBuf::from(crate::screen::SOCKET),
         }
+    }
+
+    /// The link `HOME_LINK_<number>` set.
+    pub fn home_link(&self, number: usize) -> Option<&HomeLink> {
+        self.home_links.iter().find(|link| link.number == number)
     }
 
     pub fn min_free_bytes(&self) -> u64 {
@@ -281,6 +380,7 @@ impl Config {
         config.home_return = enabled_unless_off(values.get("HOME_RETURN"));
         config.catalog = values.get("CATALOG").is_some_and(|s| is_enabled(s));
         config.positions = values.get("POSITIONS").is_some_and(|s| is_enabled(s));
+        config.fullscreen = values.get("FULLSCREEN").is_some_and(|s| is_enabled(s));
         if let Some(value) = values.get("HOME_PORT") {
             match parse_home_port(value) {
                 Some(port) => config.home_port = port,
@@ -294,12 +394,16 @@ impl Config {
             let Some(value) = values.get(&key) else {
                 continue;
             };
-            match parse_home_link(value) {
+            match parse_home_link(number, value) {
                 Ok(link) => config.home_links.push(link),
                 Err(reason) => config
                     .home_rejected
                     .push(format!("{key} ignored: {reason}")),
             }
+        }
+        if let Some(value) = values.get("FULLSCREEN_LINKS") {
+            let left_out = mark_frame_links(value, &mut config.home_links);
+            config.home_rejected.extend(left_out);
         }
 
         // Unit tests run in temp directories; the real thing must stay
@@ -365,7 +469,12 @@ fn initial_body(server_url: &str, api_token: &str) -> String {
          # CATALOG=0\n\
          # Reader positions: with reader profiles, each reader gets their own bookmark, highlights and notes\n\
          # in a book opened from Folio Home (needs HOME=1 and LIPC=1; see README).\n\
-         # POSITIONS=0\n",
+         # POSITIONS=0\n\
+         # Full screen: Folio's pages fill the whole screen of the Kindle (needs HOME=1 and LIPC=1; see README).\n\
+         # FULLSCREEN=0\n\
+         # The numbers of the links above (1,2) that are shown in full screen too, under a header of Folio's\n\
+         # (needs FULLSCREEN=1, and a site that allows it; see README).\n\
+         # FULLSCREEN_LINKS=\n",
         server_url.trim_end_matches('/'),
         api_token,
         DEFAULT_DOCUMENT_DIR,
@@ -928,6 +1037,140 @@ mod tests {
     }
 
     #[test]
+    fn full_screen_is_off_by_default_and_reads_like_the_other_switches() {
+        assert!(!load_text("full-default", "").fullscreen);
+        for on in ["1", "true", "yes", "on"] {
+            assert!(load_text("full-on", &format!("FULLSCREEN={on}")).fullscreen, "{on}");
+        }
+        for off in ["0", "false", "no", "off", "", "2"] {
+            assert!(!load_text("full-off", &format!("FULLSCREEN={off}")).fullscreen, "{off}");
+        }
+        // The file `kindled init` writes names the switch without setting it.
+        let body = initial_body("http://h:1", "tok");
+        assert!(body.lines().any(|l| l == "# FULLSCREEN=0"));
+        assert!(!body.lines().any(|l| l.starts_with("FULLSCREEN=")));
+        assert!(body.lines().any(|l| l == "# FULLSCREEN_LINKS="));
+        assert!(!body.lines().any(|l| l.starts_with("FULLSCREEN_LINKS")));
+    }
+
+    const THREE_LINKS: &str = "HOME_LINK_1=Bad|http://nope.example/\n\
+        HOME_LINK_2=Notes|https://Notes.example:8443/s/secret?x=1\n\
+        HOME_LINK_3=Maps|https://maps.example/\n\
+        HOME_LINK_4=Odd|https://under_score.example/";
+
+    #[test]
+    fn full_screen_links_are_named_by_their_own_numbers_also_after_one_that_was_skipped() {
+        let config = load_text("sites", &format!("{THREE_LINKS}\nFULLSCREEN_LINKS=2"));
+        let numbers: Vec<usize> = config.home_links.iter().map(|link| link.number).collect();
+        assert_eq!(numbers, [2, 3, 4]);
+        // The origin alone, without the path, which can be a secret.
+        let notes = config.home_link(2).unwrap();
+        assert_eq!(notes.label, "Notes");
+        assert_eq!(notes.frame.as_deref(), Some("https://notes.example:8443"));
+        assert_eq!(config.home_link(3).unwrap().frame, None);
+        assert_eq!(config.home_link(1), None);
+        assert_eq!(config.home_link(9), None);
+
+        // None without the key; two, with spaces, a repetition and an empty
+        // entry.
+        assert!(load_text("sites-none", THREE_LINKS)
+            .home_links
+            .iter()
+            .all(|l| l.frame.is_none()));
+        let both = load_text(
+            "sites-two",
+            &format!("{THREE_LINKS}\nFULLSCREEN_LINKS= 3, 2 ,3,"),
+        );
+        assert!(both.home_link(2).unwrap().frame.is_some());
+        assert_eq!(
+            both.home_link(3).unwrap().frame.as_deref(),
+            Some("https://maps.example")
+        );
+        assert_eq!(both.home_rejected.len(), 1, "{:?}", both.home_rejected); // HOME_LINK_1
+    }
+
+    #[test]
+    fn an_entry_of_full_screen_links_that_cannot_be_used_is_left_out_with_a_sentence() {
+        for (value, expected) in [
+            (
+                "1",
+                "FULLSCREEN_LINKS: 1 is left out: there is no usable HOME_LINK_1",
+            ),
+            (
+                "5",
+                "FULLSCREEN_LINKS: 5 is left out: there is no usable HOME_LINK_5",
+            ),
+            (
+                "4",
+                "FULLSCREEN_LINKS: 4 is left out: the host in HOME_LINK_4",
+            ),
+            (
+                "0",
+                "FULLSCREEN_LINKS: an entry that is not a number from 1 to 6",
+            ),
+            (
+                "7",
+                "FULLSCREEN_LINKS: an entry that is not a number from 1 to 6",
+            ),
+            (
+                "-1",
+                "FULLSCREEN_LINKS: an entry that is not a number from 1 to 6",
+            ),
+            (
+                "https://notes.example/s/secret",
+                "FULLSCREEN_LINKS: an entry that is not a number",
+            ),
+        ] {
+            let config = load_text(
+                "sites-bad",
+                &format!("{THREE_LINKS}\nFULLSCREEN_LINKS={value},3"),
+            );
+            // The first sentence is about HOME_LINK_1 itself.
+            assert_eq!(
+                config.home_rejected.len(),
+                2,
+                "{value}: {:?}",
+                config.home_rejected
+            );
+            assert!(
+                config.home_rejected[1].starts_with(expected),
+                "{:?}",
+                config.home_rejected
+            );
+            assert!(!config.home_rejected[1].contains("secret"));
+            // The links are all still there, and the good entry counts.
+            assert_eq!(config.home_links.len(), 3);
+            assert!(config.home_link(3).unwrap().frame.is_some());
+            assert!(config.home_link(4).unwrap().frame.is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_plain_host_with_a_port_number_goes_into_a_policy() {
+        for (url, expected) in [
+            ("https://kb.example", Some("https://kb.example")),
+            ("https://kb.example?x", Some("https://kb.example")),
+            (
+                "https://kb.example:65535/a",
+                Some("https://kb.example:65535"),
+            ),
+            ("https://kb.example;script-src/", None),
+            ("https://kb.example,https:/", None),
+            ("https://*.example/", None),
+            ("https://kb.example:/", None),
+            ("https://kb.example:0/", None),
+            ("https://kb.example:65536/", None),
+            ("https://kb.example:+80/", None),
+            ("https://kb.example:80:80/", None),
+            ("https://[::1]/", None),
+            ("https://:443/", None),
+            ("http://kb.example/", None),
+        ] {
+            assert_eq!(frame_origin(url).as_deref(), expected, "{url}");
+        }
+    }
+
+    #[test]
     fn the_initial_config_mentions_the_catalog_only_as_a_comment() {
         let body = initial_body("http://h:1", "tok");
         assert!(body.lines().any(|l| l == "# CATALOG=0"));
@@ -971,18 +1214,18 @@ mod tests {
     fn home_links_are_parsed_strictly_and_the_rest_kept() {
         let long_label = "L".repeat(25);
         let long_url = format!("https://h.example/{}", "a".repeat(290));
-        let good = parse_home_link("Knowledge base|https://kb.example.org/path?q=1#x").unwrap();
+        let good = parse_home_link(1, "Knowledge base|https://kb.example.org/path?q=1#x").unwrap();
         assert_eq!(
             (good.label.as_str(), good.url.as_str()),
             ("Knowledge base", "https://kb.example.org/path?q=1#x")
         );
         assert_eq!(
-            parse_home_link(" Folio | https://folio.example/ ")
+            parse_home_link(1, " Folio | https://folio.example/ ")
                 .unwrap()
                 .label,
             "Folio"
         );
-        assert!(parse_home_link(&format!("{}|https://h.example/", "L".repeat(24))).is_ok());
+        assert!(parse_home_link(1, &format!("{}|https://h.example/", "L".repeat(24))).is_ok());
         for bad in [
             "no separator".to_string(),
             "KB|http://kb.example/".into(),
@@ -1003,10 +1246,10 @@ mod tests {
             format!("KB|{long_url}1234567"),
             "K\u{7}B|https://kb.example/".into(),
         ] {
-            assert!(parse_home_link(&bad).is_err(), "{bad}");
+            assert!(parse_home_link(1, &bad).is_err(), "{bad}");
         }
         // A `|` inside the URL is part of the URL (it is not allowed to be a quote etc.).
-        assert!(parse_home_link("KB|https://kb.example/a|b").is_ok());
+        assert!(parse_home_link(1, "KB|https://kb.example/a|b").is_ok());
 
         let config = load_text(
             "links",

@@ -40,6 +40,7 @@ const MAX_PAIRS: usize = 16;
 
 /// The Content-Security-Policy of every response: nothing loads from
 /// anywhere but this origin's own images, forms post back here, no framing.
+/// Only [`Response::framing`] adds to it.
 pub const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; \
                        form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -428,6 +429,8 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub location: Option<String>,
+    /// The one origin the page may show in a frame.
+    pub frame_src: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -437,7 +440,19 @@ impl Response {
             status: 200,
             content_type: "text/html; charset=utf-8",
             location: None,
+            frame_src: None,
             body: page.into_bytes(),
+        }
+    }
+
+    /// A page that shows a site of the owner in a frame. `origin` is
+    /// `https://host[:port]` as config.rs checked it (`HomeLink::frame`),
+    /// never the link itself: its path can be a secret and stays out of the
+    /// headers.
+    pub fn framing(page: String, origin: &str) -> Response {
+        Response {
+            frame_src: Some(origin.to_string()),
+            ..Response::html(page)
         }
     }
 
@@ -446,6 +461,7 @@ impl Response {
             status: 200,
             content_type: "image/jpeg",
             location: None,
+            frame_src: None,
             body: bytes,
         }
     }
@@ -457,6 +473,18 @@ impl Response {
             status: 303,
             content_type: "text/html; charset=utf-8",
             location: Some(location),
+            frame_src: None,
+            body: Vec::new(),
+        }
+    }
+
+    /// "Done, and stay on the page you have": the browser keeps what it shows.
+    pub fn no_content() -> Response {
+        Response {
+            status: 204,
+            content_type: "",
+            location: None,
+            frame_src: None,
             body: Vec::new(),
         }
     }
@@ -469,6 +497,7 @@ impl Response {
             status: 404,
             content_type: "text/html; charset=utf-8",
             location: None,
+            frame_src: None,
             body: b"<!doctype html><title>404</title>Not found".to_vec(),
         }
     }
@@ -476,6 +505,7 @@ impl Response {
     pub fn to_bytes(&self) -> Vec<u8> {
         let reason = match self.status {
             200 => "OK",
+            204 => "No Content",
             303 => "See Other",
             _ => "Not Found",
         };
@@ -483,13 +513,20 @@ impl Response {
         if let Some(location) = &self.location {
             head.push_str(&format!("Location: {location}\r\n"));
         }
-        head.push_str(&format!("Content-Security-Policy: {CSP}\r\n"));
-        head.push_str("Referrer-Policy: same-origin\r\n");
+        head.push_str(&format!("Content-Security-Policy: {CSP}"));
+        if let Some(origin) = &self.frame_src {
+            head.push_str(&format!("; frame-src {origin}"));
+        }
+        head.push_str("\r\nReferrer-Policy: same-origin\r\n");
         head.push_str("X-Content-Type-Options: nosniff\r\n");
         head.push_str("Cache-Control: no-store\r\n");
         head.push_str("Connection: close\r\n");
-        head.push_str(&format!("Content-Type: {}\r\n", self.content_type));
-        head.push_str(&format!("Content-Length: {}\r\n\r\n", self.body.len()));
+        // A 204 has no body, so it must not describe one.
+        if self.status != 204 {
+            head.push_str(&format!("Content-Type: {}\r\n", self.content_type));
+            head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
+        head.push_str("\r\n");
         let mut bytes = head.into_bytes();
         bytes.extend_from_slice(&self.body);
         bytes
@@ -868,6 +905,35 @@ mod tests {
             String::from_utf8(Response::see_other("/t/home?p=1".into()).to_bytes()).unwrap();
         assert!(redirect.starts_with("HTTP/1.1 303 See Other\r\nLocation: /t/home?p=1\r\n"));
         assert!(CSP.contains("default-src 'none'") && CSP.contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn a_page_with_a_frame_may_show_that_one_origin_and_is_like_any_page_otherwise() {
+        let page = "<iframe src='https://kb.example:8443/r/secret'></iframe>".to_string();
+        let framing = String::from_utf8(
+            Response::framing(page.clone(), "https://kb.example:8443").to_bytes(),
+        )
+        .unwrap();
+        assert!(framing.contains(&format!(
+            "Content-Security-Policy: {CSP}; frame-src https://kb.example:8443\r\n"
+        )));
+        let (head, _) = framing.split_once("\r\n\r\n").unwrap();
+        assert!(!head.contains("secret"), "{head}");
+        let plain = String::from_utf8(Response::html(page).to_bytes()).unwrap();
+        assert_eq!(
+            framing.replace("; frame-src https://kb.example:8443", ""),
+            plain
+        );
+        assert!(!plain.contains("frame-src"));
+    }
+
+    #[test]
+    fn a_204_ends_after_its_headers_and_describes_no_body() {
+        let answer = String::from_utf8(Response::no_content().to_bytes()).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 204 No Content\r\n"), "{answer}");
+        assert!(answer.ends_with("Connection: close\r\n\r\n"), "{answer}");
+        assert!(answer.contains(&format!("Content-Security-Policy: {CSP}\r\n")));
+        assert!(!answer.contains("Content-Length") && !answer.contains("Content-Type:"));
     }
 
     #[test]

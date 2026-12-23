@@ -1,8 +1,15 @@
 name: CI
 
+# A branch is tested once, by its pull request; main is tested as merged.
+# A newer push to the same pull request replaces the run before it.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   server:
@@ -101,9 +108,10 @@ jobs:
       - name: "Lint: clippy"
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      # The same test run writes every catalog page (and the Home bars with
+      # The same test run writes every catalog page (and the Home pages with
       # the catalog on) as HTML, so the layout can be looked at in a browser
-      # at 636 x 740 without a Kindle.
+      # without a Kindle: at 636 x 740 for the stock window, and at 636 x 848
+      # for the pages in full screen (full-*.html).
       - name: Test
         run: cargo test --locked
         env:
@@ -127,8 +135,12 @@ jobs:
       run:
         working-directory: kindled
     steps:
+      # The binary carries the commit it was built from (`kindled version`), so
+      # a pull request builds its own head, not GitHub's temporary merge commit.
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Cross-compile for the Kindle
         run: ./build-kindle.sh

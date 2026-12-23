@@ -1,0 +1,17 @@
+.ct.full .lr{height:65px}
+.ct.full:not(.b) .lr{height:69px;padding-top:9px}
+.ct.full:not(.b) .lr.fx{padding-top:6px}
+.ct.full:not(.b) .lr.nr{padding-top:0}
+.ct.full:not(.b) .fr{height:64px}
+.ct.full .gc{height:112px}
+.ct.full .gc b{padding-top:30px}
+.ct.full .bl{height:auto;min-height:132px;max-height:198px;-webkit-line-clamp:9}
+.ct.full.b .bl{max-height:189px;line-height:21px}
+.ct.full .nt{height:147px;padding-top:4px}
+.ct.full:not(.b) .nt{height:152px;padding-top:7px}
+.ct.full .nt .q{-webkit-line-clamp:5}
+.ct.full .nt.hn .q{-webkit-line-clamp:3}
+.ct.full .nt.hn.ns .n{-webkit-line-clamp:3}
+.ct.full .nt.na .n{-webkit-line-clamp:5}
+.ct.full .nt.na.ns .n{-webkit-line-clamp:6}
+.ct.full .pb2{margin-top:140px}

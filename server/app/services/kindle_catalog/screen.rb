@@ -5,7 +5,8 @@ module KindleCatalog
   # for `device` alone; nothing here writes. `reader` is the user the Kindle
   # says is using it (nil: nobody), which changes three screens: the front
   # page's first section, `foryou`, and what a book page says about whose the
-  # book is.
+  # book is. `size` (PageSize) is how much a list, the front page and a book's
+  # description hold; grids and notes are the same in every size.
   #
   #   KindleCatalog::Screen.call(device: device, key: "new", page: "2", query: nil)
   #
@@ -16,7 +17,7 @@ module KindleCatalog
 
     module_function
 
-    def call(device:, key: nil, page: nil, query: nil, reader: nil)
+    def call(device:, key: nil, page: nil, query: nil, reader: nil, size: PageSize::STANDARD)
       key = key.is_a?(String) && key.present? ? key : "front"
       name, arg = Keys.parse(key)
       raise NotFound unless name
@@ -25,26 +26,26 @@ module KindleCatalog
       raise NotesOff if name == "notes" && !device.catalog_notes?
 
       case name
-      when "front" then front(device, arg, reader)
-      when "book" then BookScreen.call(device, public_id(arg), reader)
-      when "foryou" then for_you(device, arg, reader, page)
+      when "front" then front(device, arg, reader, size)
+      when "book" then BookScreen.call(device, public_id(arg), reader, size)
+      when "foryou" then for_you(device, arg, reader, page, size)
       when "notes" then Notes.call(device, arg && public_id(arg), page)
       when "authors", "series", "all"
-        arg ? Listing.call(device, name, arg, page, nil) : Grid.call(name)
-      else Listing.call(device, name, arg, page, Text.query(query))
+        arg ? Listing.call(device, name, arg, page, nil, size) : Grid.call(name)
+      else Listing.call(device, name, arg, page, Text.query(query), size)
       end
     end
 
-    def front(device, arg, reader)
+    def front(device, arg, reader, size)
       raise NotFound if arg
 
-      Front.call(device, reader)
+      Front.call(device, reader, size)
     end
 
-    def for_you(device, arg, reader, page)
+    def for_you(device, arg, reader, page, size)
       raise NotFound if arg
 
-      Listing.for_you(device, reader, page)
+      Listing.for_you(device, reader, page, size)
     end
 
     def public_id(arg)

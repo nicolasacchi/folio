@@ -1,0 +1,48 @@
+body.full{min-height:808px;padding-top:0}
+.fh{position:relative;flex:0 0 50px;display:flex;height:50px;margin:0 -20px}
+.fh button{height:50px}
+.fh .chip{min-width:60px;height:50px;padding:0 14px 0 20px}
+.fg{position:absolute;top:0;left:50%;width:140px;height:50px;margin-left:-70px}
+.fg i{position:relative;display:block;width:44px;height:12px;margin:0 auto}
+.fg i:before,.fg i:after{content:'';position:absolute;top:5px;left:0;width:23px;height:3px;border-radius:2px;background:#000;transform:rotate(9deg)}
+.fg i:after{left:21px;transform:rotate(-9deg)}
+.fc{flex:0 0 auto;margin-left:auto}
+.fc button{width:auto;min-width:100px;padding:0 20px 0 16px;font:bold 14px/50px sans-serif;text-align:right;white-space:nowrap}
+.fc i{position:relative;display:inline-block;width:14px;height:14px;margin-left:9px;vertical-align:-2px}
+.fc i:before,.fc i:after{content:'';position:absolute;top:6px;left:-2px;width:18px;height:2px;background:#000;transform:rotate(45deg)}
+.fc i:after{transform:rotate(-45deg)}
+.ov{position:fixed;z-index:1;top:51px;left:0;right:0;bottom:0;-webkit-tap-highlight-color:transparent}
+
+.full .hero{flex-basis:404px;height:404px}
+.full .hero button,.full .hero .dead,.full .hrow,.full .hcv{height:404px}
+.full .hcv{flex-basis:285px}
+.full .hcv img{height:404px;max-width:269px}
+.full .hcv .tc{width:269px;height:404px}
+.full .ht.sm{-webkit-line-clamp:8}
+.full .hcv .tc.mono u{margin-top:92px}
+.full .hcv .tc.mono.bare s{margin-top:200px}
+.full .solo .ht{-webkit-line-clamp:2}
+.full .solo{flex-basis:auto;height:auto}
+.full .solo button,.full .solo .dead,.full .solo .hrow,.full .solo .hcv{height:auto}
+
+.lib.full .shelf{flex-basis:220px;height:220px}
+.lib.full .shelf:before{top:162px}
+.lib.full .slot,.lib.full .slot button,.lib.full .slot .dead{height:220px}
+.lib.full .cv{height:162px;line-height:162px}
+.lib.full .cv img{max-height:162px}
+.lib.full .cv .tc{height:162px}
+.lib.full .tc.ghost u{margin-top:61px}
+.lib.full .tc.ghost.n u{margin-top:49px}
+.pp.full .shelf{flex-basis:194px;height:194px}
+.pp.full .shelf:before{top:150px}
+.pp.full .slot,.pp.full .slot .dead{height:194px}
+.pp.full .sp button,.pp.full .sp .dead{height:150px}
+.pp.full .cv{height:150px;line-height:150px}
+.pp.full .cv img{max-height:150px}
+.pp.full .cv .tc{height:150px}
+.pp.full .tc.ghost u{margin-top:55px}
+.pp.full .tc.ghost.n u{margin-top:43px}
+
+.n6.full .pq b{display:block}
+.n6.full .pq p{-webkit-line-clamp:3}
+.tip{flex:0 0 20px;height:20px;overflow:hidden;font:14px/20px sans-serif;white-space:nowrap;color:#555}

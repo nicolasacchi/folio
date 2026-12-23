@@ -14,6 +14,12 @@
 //! the book is, how far it was read on this Kindle, and offers `Make it
 //! mine` when the server allows it. Without them every page is 0.5.0's.
 //!
+//! In full screen (`PageModel.frame`) a page has 108 px more to fill, a
+//! header of its own above everything (home_page.rs draws it, the reader's
+//! chip included) and its own rules after the others. In the stock window
+//! nothing of that is sent, and no more is drawn than that window has room
+//! for, whatever the server sent.
+//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -37,10 +43,13 @@ use crate::catalog_api::{
     Problem, Reason, Row, RowState, Screen, Text,
 };
 use crate::home_http::Form;
-use crate::home_page::{self, escape_html, Gate, PageModel};
+use crate::home_page::{self, escape_html, Frame, Gate, PageModel};
 
 /// The catalog's own stylesheet; it follows `home.css` and `catalog_bar.css`.
 pub const CSS: &str = include_str!("catalog.css");
+/// What a catalog page in full screen draws differently; it follows
+/// `full.css`, the last of the others.
+pub const FULL_CATALOG_CSS: &str = include_str!("full_catalog.css");
 
 /// Seconds between two refreshes of a book page that waits for a book.
 pub const BOOK_REFRESH_SECS: u32 = 20;
@@ -249,12 +258,18 @@ impl Params {
         if self.bp > 1 {
             extra.push(format!("bp={}", self.bp));
         }
-        let q = if api::takes_query(&self.k) || !self.b.is_empty() || self.k == "front" {
+        cat_href(token, &self.k, self.p, self.kept_q(), &extra)
+    }
+
+    /// The search words, where this page has a use for them: a search, the
+    /// front (they stay in its field) and a page opened from a list, which
+    /// may be a search.
+    fn kept_q(&self) -> &str {
+        if api::takes_query(&self.k) || !self.b.is_empty() || self.k == "front" {
             self.q.as_str()
         } else {
             ""
-        };
-        cat_href(token, &self.k, self.p, q, &extra)
+        }
     }
 
     /// This page again for the next waiting round: the notice that came with
@@ -638,20 +653,66 @@ fn band_html(band: &Band) -> String {
     }
 }
 
-/// The whole document around a body.
+/// The page fills the screen, with a header of its own.
+fn is_full(model: &PageModel) -> bool {
+    model.frame != Frame::Stock
+}
+
+/// The reader's chip for a title line. In full screen the chip is in the
+/// header above it, and only there.
+fn title_chip(model: &PageModel) -> String {
+    if is_full(model) {
+        String::new()
+    } else {
+        home_page::chip(model)
+    }
+}
+
+/// The fields by which the header's handle finds this very screen again:
+/// what `Params::plain_href` says of it, so the list it was opened from and
+/// the remove question come back too.
+fn hidden_screen(params: &Params) -> String {
+    let mut out = hidden("k", &params.k);
+    out.push_str(&hidden("p", &params.p.to_string()));
+    let q = params.kept_q();
+    if !q.is_empty() {
+        out.push_str(&hidden("q", q));
+    }
+    if !params.b.is_empty() {
+        out.push_str(&hidden("b", &params.b));
+    }
+    if params.bp > 1 {
+        out.push_str(&hidden("bp", &params.bp.to_string()));
+    }
+    if params.confirm {
+        out.push_str(&hidden("c", "rm"));
+    }
+    out
+}
+
+/// The whole document around a body, with the band that applies to `params`.
+/// A page under the Kindle's status bar refreshes itself with the bar still
+/// there (`bar=1`): the bar stays until the person taps. Every address they
+/// can tap is the plain one.
 fn document(
     model: &PageModel,
+    params: &Params,
     refresh: Option<(u32, &str)>,
-    band: Option<&Band>,
     class: &str,
     body: &str,
 ) -> String {
+    let band = band_for(model, params);
     let mut out = String::with_capacity(16 * 1024);
     out.push_str("<!doctype html>\n<html lang='en'>\n<head>\n<meta charset='utf-8'>\n");
     out.push_str("<meta name='viewport' content='width=device-width, initial-scale=1'>\n");
     if let Some((secs, url)) = refresh {
+        let bar = match model.frame {
+            Frame::Bar if url.contains('?') => "&amp;bar=1",
+            Frame::Bar => "?bar=1",
+            Frame::Stock | Frame::Full => "",
+        };
         out.push_str(&format!(
-            "<meta http-equiv='refresh' content='{secs};url={url}'>\n"
+            "<meta http-equiv='refresh' content='{secs};url={url}{bar}'>\n"
         ));
     }
     out.push_str("<title>Folio catalog</title>\n<style>");
@@ -661,17 +722,28 @@ fn document(
     if model.people.is_some() {
         out.push_str(home_page::PEOPLE_CSS);
     }
+    if is_full(model) {
+        out.push_str(home_page::FULL_CSS);
+        out.push_str(FULL_CATALOG_CSS);
+    }
     out.push_str("</style>\n</head>\n");
     out.push_str(&format!(
-        "<body class='ct {class}{}'>\n",
-        if band.is_some() { " b" } else { "" }
+        "<body class='ct {class}{}{}'>\n",
+        if band.is_some() { " b" } else { "" },
+        home_page::frame_class(model.frame)
     ));
-    if let Some(band) = band {
+    if is_full(model) {
+        out.push_str(&home_page::full_header(model, &hidden_screen(params)));
+    }
+    if let Some(band) = &band {
         out.push_str(&band_html(band));
     }
     out.push_str(body);
     out.push_str("<div class='gap'></div>\n");
     out.push_str(&home_page::catalog_bar(model));
+    if model.frame == Frame::Bar {
+        out.push_str(&home_page::veil(model, &params.plain_href(&model.token)));
+    }
     out.push_str("</body>\n</html>\n");
     out
 }
@@ -793,6 +865,12 @@ fn hidden_origin(id: &str, origin: &Origin) -> String {
     out
 }
 
+/// `Previous` and `Next`, by page number alone. The server counts pages of 9
+/// rows for a page in full screen and of 8 for the stock window, so when the
+/// window changes between two pages of a list (sync paused or resumed in the
+/// middle of it) the next one starts a few rows further on or back: page 3
+/// starts at row 19 instead of 17. That is rare, `Previous` shows the rows
+/// that were passed over, and it is accepted.
 fn pager(token: &str, key: &str, page: usize, pages: usize, q: &str, carry: &[String]) -> String {
     if pages <= 1 {
         return String::new();
@@ -879,7 +957,7 @@ fn front_body(model: &PageModel, facts: &Facts, front: &Front, params: &Params) 
         None,
         &front.head.title,
         front.head.meta.as_deref().unwrap_or(""),
-        &home_page::chip(model),
+        &title_chip(model),
     );
     let q = params.q.as_str();
     out.push_str(&format!(
@@ -893,7 +971,17 @@ fn front_body(model: &PageModel, facts: &Facts, front: &Front, params: &Params) 
             ""
         }
     ));
+    let mut room = if is_full(model) {
+        api::MAX_FRONT_ROWS
+    } else {
+        api::STOCK_FRONT_ROWS
+    };
     for section in &front.sections {
+        let drawn = section.rows.len().min(room);
+        if drawn == 0 {
+            continue;
+        }
+        room = room.saturating_sub(drawn);
         let more = section
             .more
             .as_ref()
@@ -909,7 +997,7 @@ fn front_body(model: &PageModel, facts: &Facts, front: &Front, params: &Params) 
             "<div class='sh'><b>{}</b>{more}</div>\n",
             esc(&section.title)
         ));
-        for row in &section.rows {
+        for row in section.rows.iter().take(drawn) {
             out.push_str(&front_row(token, row, &here, facts.downloading, &origin));
         }
     }
@@ -1002,7 +1090,7 @@ fn list_body(model: &PageModel, facts: &Facts, list: &List, params: &Params) -> 
         },
     };
     // The device list with a pager has no room for a line of its own below
-    // it (8 rows, the pager and the band fill the 680 px): its free space
+    // it (the rows, the pager and the band fill the window): its free space
     // rides in the header, beside the page count.
     let free = (key == "device")
         .then(|| home_page::free_text(model.free_bytes))
@@ -1030,7 +1118,12 @@ fn list_body(model: &PageModel, facts: &Facts, list: &List, params: &Params) -> 
         }
         extra
     };
-    for row in &list.rows {
+    let room = if is_full(model) {
+        api::MAX_ROWS
+    } else {
+        api::STOCK_ROWS
+    };
+    for row in list.rows.iter().take(room) {
         match row {
             Row::Book(book) => {
                 out.push_str(&list_row(token, book, &here, facts.downloading, &origin))
@@ -1234,7 +1327,7 @@ fn book_body(
         Some(href) => (href, "Library".to_string()),
         None => (params.back_href(token), "Back".to_string()),
     };
-    let mut out = header(Some(back), "", "", &home_page::chip(model));
+    let mut out = header(Some(back), "", "", &title_chip(model));
     let mut meta = Vec::new();
     if let Some(text) = &book.head.meta {
         meta.push(text.clone());
@@ -1330,7 +1423,12 @@ fn book_body(
         ));
     }
     if !book.blurb.is_empty() {
-        out.push_str(&format!("<p class='bl'>{}</p>\n", esc(&book.blurb)));
+        let blurb = if is_full(model) {
+            esc(&book.blurb)
+        } else {
+            esc(&api::clean(&book.blurb, api::STOCK_BLURB))
+        };
+        out.push_str(&format!("<p class='bl'>{blurb}</p>\n"));
     }
     if !book.links.is_empty() {
         out.push_str("<div class='ln'>");
@@ -1445,7 +1543,7 @@ pub fn render_screen(model: &PageModel, facts: &Facts, params: &Params, screen: 
     // A notice that says "checks again by itself" does so.
     let wait_url = (params.n == Some(CatNotice::Wait)).then(|| params.plain_href(token));
     let refresh = wait_url.as_deref().map(|url| (WAIT_REFRESH_SECS, url));
-    document(model, refresh, band_for(model, params).as_ref(), class, &body)
+    document(model, params, refresh, class, &body)
 }
 
 fn render_book(model: &PageModel, facts: &Facts, params: &Params, book: &BookScreen) -> String {
@@ -1453,7 +1551,7 @@ fn render_book(model: &PageModel, facts: &Facts, params: &Params, book: &BookScr
     let plan = book_plan(model, facts, book, params);
     if params.confirm && plan.row == 3 {
         let body = confirm_body(model, book, params);
-        return document(model, None, band_for(model, params).as_ref(), "confirm", &body);
+        return document(model, params, None, "confirm", &body);
     }
     // A confirmation asked for where it does not apply: the book page, and
     // with REMOVALS=0 the band that explains it.
@@ -1472,7 +1570,7 @@ fn render_book(model: &PageModel, facts: &Facts, params: &Params, book: &BookScr
         (None, Some(url)) => Some((WAIT_REFRESH_SECS, url.as_str())),
         (None, None) => None,
     };
-    document(model, refresh, band_for(model, &shown).as_ref(), "book", &body)
+    document(model, &shown, refresh, "book", &body)
 }
 
 /// `Asking Folio…`, refreshing itself into the next round.
@@ -1484,8 +1582,8 @@ pub fn render_waiting(model: &PageModel, params: &Params) -> String {
     let body = "<div class='pb2'><h1>Asking Folio\u{2026}</h1></div>\n";
     document(
         model,
+        params,
         Some((WAIT_REFRESH_SECS, next.as_str())),
-        band_for(model, params).as_ref(),
         "wait",
         body,
     )
@@ -1549,7 +1647,7 @@ pub fn render_problem(model: &PageModel, params: &Params, problem: Problem) -> S
         })
         .unwrap_or_default();
     let body = format!("<div class='pb2'><h1>{}</h1>{sentence}{button}</div>\n", esc(heading));
-    document(model, None, band_for(model, params).as_ref(), "problem", &body)
+    document(model, params, None, "problem", &body)
 }
 
 #[cfg(test)]
@@ -1610,6 +1708,7 @@ mod tests {
 
     fn model_with(books: Vec<BookView>) -> PageModel {
         PageModel {
+            frame: home_page::Frame::Stock,
             token: TOKEN.into(),
             books,
             pending: vec![],
@@ -2490,7 +2589,11 @@ mod tests {
 
     #[test]
     fn the_stylesheet_is_generic_families_and_plain_greys() {
-        for (name, css) in [("catalog.css", CSS), ("catalog_bar.css", home_page::CATALOG_BAR_CSS)] {
+        for (name, css) in [
+            ("catalog.css", CSS),
+            ("catalog_bar.css", home_page::CATALOG_BAR_CSS),
+            ("full_catalog.css", FULL_CATALOG_CSS),
+        ] {
             assert!(!css.contains('"'), "{name}");
             assert!(!css.contains("url(") && !css.contains("@import") && !css.contains("@font-face"), "{name}");
             assert!(!css.contains("animation") && !css.contains("transition") && !css.contains("opacity"), "{name}");
@@ -2536,7 +2639,9 @@ mod tests {
     }
 
     /// Writes every rendered screen to `$CATALOG_PAGES_DIR`, for looking at
-    /// the layout at 636 x 740 (a CI step may upload the directory).
+    /// the layout (a CI step may upload the directory): the pages of the
+    /// stock window at 636 x 740, those in full screen, `full-*.html`, at
+    /// 636 x 848.
     #[test]
     fn write_every_screen_for_the_screenshots() {
         let Some(dir) = std::env::var_os("CATALOG_PAGES_DIR") else {
@@ -2651,6 +2756,33 @@ mod tests {
                 put(&format!("{name}-{state}"), home_page::render(&bar));
             }
         }
+        // In full screen: every screen, then the fullest ones with and
+        // without a band, and one with the Kindle's status bar asked for.
+        let full = in_frame(&m, Frame::Full);
+        for (name, screen) in all_screens() {
+            put(&format!("full-{name}"), render_screen(&full, &f, &params_for(&screen), &screen));
+        }
+        let mut long = book(fixture!("book-on-device.json"));
+        long.blurb = long_blurb();
+        let long = Screen::Book(Box::new(long));
+        let long_key = format!("k=book:{ID}");
+        for (name, query, screen) in [
+            ("front-six-rows", "", six_front_rows()),
+            ("list-nine-rows", "k=new", nine_rows()),
+            ("text", "k=notes", screen(fixture!("text-notes.json"))),
+            ("search-fulltext-nine-rows", "k=fulltext&q=lamplighter", nine_snippets()),
+            ("book-long-description", long_key.as_str(), long),
+        ] {
+            let joiner = if query.is_empty() { "" } else { "&" };
+            let banded = params(&format!("{query}{joiner}n=busy"));
+            put(&format!("full-{name}"), render_screen(&full, &f, &params(query), &screen));
+            put(&format!("full-{name}-band"), render_screen(&full, &f, &banded, &screen));
+        }
+        put("full-confirm", render_screen(&full, &f, &params(&format!("k=book:{ID}&c=rm")), &open));
+        put("full-waiting", render_waiting(&full, &params("k=new&w=1")));
+        put("full-problem-offline", render_problem(&full, &params(""), Problem::Offline));
+        let bar = in_frame(&m, Frame::Bar);
+        put("full-front-status-bar", render_screen(&bar, &f, &params(""), &six_front_rows()));
     }
 
     // ---- the review fixes ----
@@ -3132,6 +3264,323 @@ mod tests {
         assert!(!list.contains("class='pg'") && !list.contains("class='chip'"));
     }
 
+    // ---- full screen ----
+
+    fn in_frame(m: &PageModel, frame: Frame) -> PageModel {
+        PageModel {
+            frame,
+            ..m.clone()
+        }
+    }
+
+    /// `front.json` as a server that is asked for `rows=9` answers it: one
+    /// book more in `New in Folio`.
+    fn six_front_rows() -> Screen {
+        let mut value: serde_json::Value = serde_json::from_str(fixture!("front.json")).unwrap();
+        value["sections"][1]["rows"].as_array_mut().unwrap().push(serde_json::json!({
+            "t": "book", "id": "d00dfeedcafe0123beef", "title": "The Weir at Sallow End",
+            "sub": "Elmer Quayle", "state": "none", "snippet": null,
+        }));
+        screen(&value.to_string())
+    }
+
+    /// `list-books.json` as that server answers it: a ninth row.
+    fn nine_rows() -> Screen {
+        let mut value: serde_json::Value = serde_json::from_str(fixture!("list-books.json")).unwrap();
+        value["rows"].as_array_mut().unwrap().push(serde_json::json!({
+            "t": "book", "id": "d00dfeedcafe0123beef", "title": "The Weir at Sallow End",
+            "sub": "Elmer Quayle \u{b7} 2014", "state": "none", "snippet": null,
+        }));
+        screen(&value.to_string())
+    }
+
+    /// Nine full-text hits, the tallest rows there are, with a pager.
+    fn nine_snippets() -> Screen {
+        let mut value: serde_json::Value = serde_json::from_str(fixture!("search-fulltext.json")).unwrap();
+        let rows = value["rows"].as_array().unwrap().clone();
+        value["rows"] = rows.iter().cycle().take(9).cloned().collect();
+        value["pages"] = serde_json::json!(4);
+        screen(&value.to_string())
+    }
+
+    /// A description of 900 characters.
+    fn long_blurb() -> String {
+        "The harbour keeps its own hours, and the pilots who know them do not write them down. "
+            .chars()
+            .cycle()
+            .take(900)
+            .collect()
+    }
+
+    /// The screen the header's handle posts, read the way its route reads it.
+    fn handle_screen(page: &str) -> Params {
+        let form = page
+            .split(&format!("action='/{TOKEN}/bar'"))
+            .nth(1)
+            .and_then(|rest| rest.split("</form>").next())
+            .expect("the handle's form");
+        let fields: Vec<String> = form
+            .split("<input type='hidden' name='")
+            .skip(1)
+            .map(|input| {
+                let (name, rest) = input.split_once("' value='").unwrap();
+                let value = rest
+                    .split('\'')
+                    .next()
+                    .unwrap()
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&amp;", "&");
+                format!("{name}={}", api::encode_query(&value))
+            })
+            .collect();
+        params(&fields.join("&"))
+    }
+
+    #[test]
+    fn a_stock_page_is_the_same_whatever_more_the_server_sends() {
+        let m = snapshot_model();
+        let stock = |query: &str, screen: &Screen| render_screen(&m, &facts(), &params(query), screen);
+        assert_eq!(stock("k=new", &nine_rows()), stock("k=new", &screen(fixture!("list-books.json"))));
+        assert_eq!(stock("", &six_front_rows()), stock("", &screen(fixture!("front.json"))));
+        let blurb = |text: String| {
+            let mut b = book(fixture!("book-on-device.json"));
+            b.blurb = text;
+            stock(&format!("k=book:{ID}"), &Screen::Book(Box::new(b)))
+        };
+        assert_eq!(blurb(long_blurb()), blurb(long_blurb().chars().take(600).collect()));
+        // And it carries nothing of the full page.
+        let page = stock("k=new", &nine_rows());
+        assert!(!page.contains(FULL_CATALOG_CSS) && !page.contains(home_page::FULL_CSS));
+        assert!(page.contains("<body class='ct list'>\n<div class='hd'>"));
+        assert!(!page.contains("/bar'") && !page.contains("/close'"));
+    }
+
+    #[test]
+    fn a_full_page_draws_nine_rows_six_front_rows_and_the_whole_description() {
+        let m = in_frame(&snapshot_model(), Frame::Full);
+        let list = render_screen(&m, &facts(), &params("k=new"), &nine_rows());
+        assert_eq!(list.matches("<a class='lr").count(), 9);
+        assert!(list.contains("The Weir at Sallow End"));
+        assert!(list.contains(&format!("<a href='/{TOKEN}/cat?k=new&amp;p=2'>Next \u{203a}</a>")));
+        let front = render_screen(&m, &facts(), &params("q=varga"), &six_front_rows());
+        assert_eq!(front.matches("<a class='fr'").count(), 6);
+        assert!(front.contains(&format!("<form class='sf' method='get' action='/{TOKEN}/cat'><input type='text' name='q' value='varga'")));
+        assert!(front.contains("name='k' value='search'>Search</button>"));
+        let mut b = book(fixture!("book-on-device.json"));
+        b.blurb = long_blurb();
+        let page = render_screen(&m, &facts(), &params(&format!("k=book:{ID}")), &Screen::Book(Box::new(b)));
+        assert!(page.contains(&format!("<p class='bl'>{}</p>", long_blurb())));
+    }
+
+    #[test]
+    fn a_full_page_from_an_older_server_draws_the_rows_it_got() {
+        let m = in_frame(&snapshot_model(), Frame::Full);
+        let list = render_screen(&m, &facts(), &params("k=new"), &screen(fixture!("list-books.json")));
+        assert_eq!(list.matches("<a class='lr").count(), 8);
+        assert!(list.contains("class='pg'"));
+        let front = render_screen(&m, &facts(), &params(""), &screen(fixture!("front.json")));
+        assert_eq!(front.matches("<a class='fr'").count(), 5);
+        assert_eq!(front.matches("<div class='sh'>").count(), 3);
+    }
+
+    #[test]
+    fn every_screen_in_full_is_a_clean_page_with_one_header_above_the_band() {
+        for frame in [Frame::Full, Frame::Bar] {
+            let m = in_frame(&fixture_model(), frame);
+            let mut pages: Vec<(&str, String)> = all_screens()
+                .iter()
+                .map(|(name, screen)| {
+                    let banded = params(&format!("k={}&n=busy", screen.head().key));
+                    (*name, render_screen(&m, &facts(), &banded, screen))
+                })
+                .collect();
+            pages.push(("waiting", render_waiting(&m, &params("k=new&n=busy"))));
+            pages.push(("problem", render_problem(&m, &params("k=new&n=busy"), Problem::Offline)));
+            for (name, page) in &pages {
+                assert!(page.ends_with("</body>\n</html>\n"), "{name}");
+                assert!(!page.contains('"') && !page.contains("<script") && !page.contains("url("), "{name}");
+                assert_eq!(page.matches(&format!("action='/{TOKEN}/bar'")).count(), 1, "{name}");
+                assert_eq!(page.matches(&format!("action='/{TOKEN}/close'")).count(), 1, "{name}");
+                assert_eq!(page.matches("<nav class='bar'>").count(), 1, "{name}");
+                assert!(page.contains(FULL_CATALOG_CSS), "{name}");
+                let header = page.find("/close'").unwrap();
+                assert!(header < page.find("<a class='band'").unwrap(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn in_full_the_reader_is_named_once_in_the_header_on_every_screen() {
+        let m = in_frame(&people_model(), Frame::Full);
+        let chips = |page: &str| page.matches("<span>Nicola</span>").count();
+        let front = render_screen(&m, &facts(), &params(""), &screen(fixture!("front-reader.json")));
+        assert_eq!(chips(&front), 1);
+        // The count stays at the right edge of the title line.
+        assert!(front.contains("<div class='hd'><h1>Catalog</h1><span class='mt'>3,412 books</span></div>"), "{front}");
+        let p = params(&format!("k=book:{ID}"));
+        let page = render_screen(&m, &facts(), &p, &screen(fixture!("book-on-device-mine.json")));
+        assert_eq!(chips(&page), 1);
+        assert!(page.contains(&format!("<div class='hd'><a class='up' href='/{TOKEN}/cat'>\u{2039} Back</a></div>")), "{page}");
+        // A list has no chip of its own; in full its header has one.
+        let list = render_screen(&m, &facts(), &params("k=foryou"), &screen(fixture!("list-foryou.json")));
+        assert_eq!(chips(&list), 1);
+        assert_eq!(chips(&render_waiting(&m, &params("k=new"))), 1);
+        assert_eq!(chips(&render_problem(&m, &params("k=new"), Problem::Offline)), 1);
+    }
+
+    #[test]
+    fn the_handle_and_the_link_over_the_page_lead_to_the_same_screen() {
+        let evil = "'><script>alert(1)</script>\"&n=x";
+        let hostile = format!("k=search&p=2&q={}", api::encode_query(evil));
+        let found = screen(fixture!("search-results.json"));
+        let bar = in_frame(&snapshot_model(), Frame::Bar);
+        let page = render_screen(&bar, &facts(), &params(&hostile), &found);
+        assert!(!page.contains("<script") && !page.contains('"'), "{page}");
+        // The handle posts the key, the page and the words as they were typed.
+        assert_eq!(handle_screen(&page), params(&hostile));
+        assert_eq!(handle_screen(&page).q, evil);
+        // The last link of the page is the one over it.
+        let veil = |page: &str| -> String {
+            let link = page.rsplit("<a ").next().unwrap();
+            link.split("href='").nth(1).unwrap().split('\'').next().unwrap().to_string()
+        };
+        assert_eq!(
+            veil(&page),
+            format!("/{TOKEN}/cat?k=search&amp;p=2&amp;q={}", api::encode_query(evil))
+        );
+        // The words in the front's field come back too; a list has none.
+        let front = render_screen(&bar, &facts(), &params("q=varga"), &screen(fixture!("front.json")));
+        assert_eq!(handle_screen(&front), params("q=varga"));
+        assert_eq!(veil(&front), format!("/{TOKEN}/cat?q=varga"));
+        let list = render_screen(&bar, &facts(), &params("k=new&p=3&q=varga"), &nine_rows());
+        assert_eq!(handle_screen(&list), params("k=new&p=3"));
+        assert_eq!(veil(&list), format!("/{TOKEN}/cat?k=new&amp;p=3"));
+        // A book page comes back with the list it was opened from, so its
+        // Back still leads to that page of it, search words included.
+        let open = screen(fixture!("book-on-device.json"));
+        let from_search = format!("k=book:{ID}&b=search&bp=2&q={}", api::encode_query(evil));
+        let page = render_screen(&bar, &facts(), &params(&from_search), &open);
+        assert!(!page.contains("<script") && !page.contains('"'), "{page}");
+        assert_eq!(handle_screen(&page), params(&from_search));
+        assert_eq!(
+            veil(&page),
+            format!("/{TOKEN}/cat?k=book:{ID}&amp;q={}&amp;b=search&amp;bp=2", api::encode_query(evil))
+        );
+        let from_library = format!("k=book:{ID}&b=lib:all.title&bp=2");
+        let page = render_screen(&bar, &facts(), &params(&from_library), &open);
+        assert_eq!(handle_screen(&page), params(&from_library));
+        // The removal question is asked again, not answered or dropped.
+        let question = format!("k=book:{ID}&c=rm&b=new&bp=2");
+        let confirm = render_screen(&bar, &facts(), &params(&question), &open);
+        assert!(confirm.contains("from this Kindle?</h1>"));
+        assert_eq!(handle_screen(&confirm), params(&question));
+        assert_eq!(veil(&confirm), format!("/{TOKEN}/cat?k=book:{ID}&amp;c=rm&amp;b=new&amp;bp=2"));
+        // An answer that was read and the count of refreshes stay behind.
+        let page = render_screen(&bar, &facts(), &params(&format!("k=book:{ID}&r=3&n=busy")), &open);
+        assert_eq!(handle_screen(&page), params(&format!("k=book:{ID}")));
+        assert_eq!(veil(&page), format!("/{TOKEN}/cat?k=book:{ID}"));
+        // Without the status bar nothing lies over the page.
+        let full = in_frame(&snapshot_model(), Frame::Full);
+        let page = render_screen(&full, &facts(), &params("k=new"), &nine_rows());
+        assert_eq!(veil(&page), format!("/{TOKEN}/home?v=more"));
+    }
+
+    #[test]
+    fn the_status_bar_stays_through_the_refreshes_of_a_page_until_the_person_taps() {
+        let queued = screen(fixture!("book-queued.json"));
+        let id = queued_id();
+        let waiting_book = params(&format!("k=book:{id}&r=3&bar=1"));
+        let bar = in_frame(&fixture_model(), Frame::Bar);
+        let waiting = render_waiting(&bar, &params("k=new&w=1&bar=1"));
+        assert!(waiting.contains(&format!("content='2;url=/{TOKEN}/cat?k=new&amp;w=2&amp;bar=1'")), "{waiting}");
+        let page = render_screen(&bar, &facts(), &waiting_book, &queued);
+        assert!(page.contains(&format!("content='20;url=/{TOKEN}/cat?k=book:{id}&amp;r=4&amp;bar=1'")), "{page}");
+        let front = render_screen(&bar, &facts(), &params("n=wait"), &screen(fixture!("front.json")));
+        assert!(front.contains(&format!("content='2;url=/{TOKEN}/cat?bar=1'")), "{front}");
+        // Nothing that can be tapped asks for the bar again.
+        for page in [&waiting, &page, &front] {
+            assert_eq!(page.matches("bar=1").count(), 1, "{page}");
+        }
+        // A page without the bar does not ask for it.
+        let full = in_frame(&fixture_model(), Frame::Full);
+        assert!(!render_waiting(&full, &params("k=new&w=1")).contains("bar=1"));
+        assert!(!render_screen(&full, &facts(), &waiting_book, &queued).contains("bar=1"));
+    }
+
+    #[test]
+    fn heights_in_full_fit_the_738_px_between_the_header_and_the_bar_and_690_under_a_band() {
+        // The sums of the fixed heights in catalog.css and full_catalog.css,
+        // as in the stock test: without a band, then with one.
+        let list = |row: i32| 44 + 4 + 9 * row + 4 + 48;
+        let device_plain = |row: i32| 44 + 4 + 9 * row + 2 + 20;
+        let front = |row: i32| 44 + 4 + 64 + 3 * 28 + 3 * 6 + 6 * row + 2 * 56;
+        let grid = 44 + 4 + 5 * 112;
+        // With the reader's line, a button and the remove link.
+        let book = |text: i32| 44 + 4 + 168 + 24 + 8 + 64 + 70 + 8 + text + 8 + 56 + 44;
+        let text = |item: i32| 44 + 4 + 4 * item + 4 + 48;
+        let confirm = 56 + 40 + 60 + 24 + 70;
+        let problem = 140 + 40 + 14 + 100 + 28 + 56;
+        for (name, plain, banded) in [
+            ("list", list(69), list(65)),
+            ("device without pager", device_plain(69), device_plain(65)),
+            ("front", front(64), front(56)),
+            ("grid", grid, grid),
+            ("book", book(9 * 22), book(9 * 21)),
+            ("text", text(152), text(147)),
+            ("confirm", confirm, confirm),
+            ("problem", problem, problem),
+        ] {
+            // 16 px of air stay above the bar where there is no band.
+            assert!(plain + 16 <= 848 - 50 - 60, "{name} {plain} without a band");
+            assert!(banded + 48 <= 848 - 50 - 60, "{name} {banded} with a band");
+        }
+        // What stands in a row of the banded page: a hit's title and its two
+        // lines; a note's source, five lines of quote and its place.
+        // A note under its quote has two lines and the quote three; with no
+        // source line the note has three as well.
+        for (name, height, room) in [
+            ("a hit", 5 + 24 + 2 * 17 + 1, 65),
+            ("a quote", 4 + 18 + 1 + 5 * 21 + 18 + 1, 147),
+            ("a quote with a note", 4 + 18 + 1 + 3 * 21 + 2 + 2 * 19 + 18 + 1, 147),
+            ("the same without a source", 4 + 1 + 3 * 21 + 2 + 3 * 19 + 18 + 1, 147),
+            ("a note alone", 4 + 18 + 2 + 5 * 19 + 18 + 1, 147),
+            ("the same without a source", 4 + 2 + 6 * 19 + 18 + 1, 147),
+        ] {
+            assert!(height <= room, "{name}: {height} in {room}");
+        }
+        // The sums hold for these rules.
+        for rule in [
+            ".ct.full .lr{height:65px}",
+            ".ct.full:not(.b) .lr{height:69px;",
+            ".ct.full:not(.b) .fr{height:64px}",
+            ".ct.full .gc{height:112px}",
+            "max-height:198px;-webkit-line-clamp:9}",
+            ".ct.full.b .bl{max-height:189px;line-height:21px}",
+            ".ct.full .nt{height:147px;",
+            ".ct.full:not(.b) .nt{height:152px;",
+            ".ct.full .pb2{margin-top:140px}",
+        ] {
+            assert!(FULL_CATALOG_CSS.contains(rule), "{rule}");
+        }
+    }
+
+    #[test]
+    fn the_full_front_list_book_notes_and_waiting_page_match_the_checked_in_snapshots() {
+        let people = in_frame(&people_model(), Frame::Full);
+        snapshot("full_front", &render_screen(&people, &facts(), &params(""), &six_front_rows()));
+        let theirs = screen(fixture!("book-on-device-theirs.json"));
+        let p = params(&format!("k=book:{ID}&b=lib:all.title&bp=2"));
+        snapshot("full_book", &render_screen(&people, &facts(), &p, &theirs));
+        let m = in_frame(&snapshot_model(), Frame::Full);
+        snapshot("full_list", &render_screen(&m, &facts(), &params("k=new"), &nine_rows()));
+        snapshot("full_text", &render_screen(&m, &facts(), &params("k=notes&n=busy"), &screen(fixture!("text-notes.json"))));
+        let bar = in_frame(&people_model(), Frame::Bar);
+        snapshot("full_waiting", &render_waiting(&bar, &params("k=new&w=1")));
+    }
+
     // ---- reader positions ----
 
     /// `reader`'s own place in a book: read to `percent` (`None`: the server
@@ -3316,10 +3765,11 @@ mod tests {
                 Pending { title: "Tutti i nostri ieri".into(), owner: Some("2".into()) },
                 Pending { title: "Ficciones".into(), owner: None },
             ];
-            m.links = vec![crate::config::HomeLink {
-                label: "Knowledge base".into(),
-                url: "https://kb.example.org/".into(),
-            }];
+            m.links = vec![crate::config::HomeLink::plain(
+                1,
+                "Knowledge base",
+                "https://kb.example.org/",
+            )];
             if people.is_none() {
                 for book in &mut m.books {
                     book.owner = None;
@@ -3428,9 +3878,12 @@ mod tests {
         put("people-more", home(at(kindle(14, Some(two.clone())), View::More, Shelf::Mine, Sort::Recent, 1)));
         let mut full = at(kindle(14, Some(two.clone())), View::More, Shelf::Mine, Sort::Recent, 1);
         full.links = (1..=6)
-            .map(|n| crate::config::HomeLink {
-                label: format!("Link number {n}"),
-                url: format!("https://kb{n}.example.org/"),
+            .map(|n| {
+                crate::config::HomeLink::plain(
+                    n,
+                    &format!("Link number {n}"),
+                    &format!("https://kb{n}.example.org/"),
+                )
             })
             .collect();
         full.paused = true;
@@ -3477,6 +3930,40 @@ mod tests {
         let mut tight = away.clone();
         tight.free_bytes = Some(f.min_free + none_book.size_bytes.unwrap() - 1);
         put("people-book-no-room", render_screen(&tight, &f, &params_for(&none), &none));
+
+        // In full screen: Home, the Library, More and Who's reading, without
+        // People and with them, each at its fullest and with a band; then the
+        // catalog pages that carry the chip.
+        let full = |m: PageModel| in_frame(&m, Frame::Full);
+        let gated = |mut m: PageModel| -> PageModel {
+            m.gate = Some(Gate::NoLipc);
+            m
+        };
+        for (name, m) in [
+            ("home", kindle(14, None)),
+            ("library", at(kindle(40, None), View::Library, Shelf::Mine, Sort::Recent, 1)),
+            ("more", at(kindle(14, None), View::More, Shelf::Mine, Sort::Recent, 1)),
+            ("people-home-14", kindle(14, Some(two.clone()))),
+            ("people-home-3", kindle(3, Some(two.clone()))),
+            ("people-home-1", kindle(1, Some(two.clone()))),
+            ("people-library-mine", lib(14, two.clone(), Shelf::Mine, Sort::Recent, 1)),
+            ("people-library-all-40", lib(40, two.clone(), Shelf::All, Sort::Recent, 1)),
+            ("people-more", at(kindle(14, Some(two.clone())), View::More, Shelf::Mine, Sort::Recent, 1)),
+            ("people-who-2", who(14, two.clone())),
+            ("people-who-6", who(14, six.clone())),
+        ] {
+            put(&format!("full-{name}"), home(full(m.clone())));
+            put(&format!("full-{name}-band"), home(full(gated(m))));
+        }
+        put("full-people-home-status-bar", home(in_frame(&kindle(14, Some(two.clone())), Frame::Bar)));
+        let m = full(cat(&two));
+        put("full-people-front-reader", render_screen(&m, &f, &params(""), &screen(fixture!("front-reader.json"))));
+        let mut long = book(fixture!("book-on-device-theirs.json"));
+        long.blurb = long_blurb();
+        let long = Screen::Book(Box::new(long));
+        put("full-people-book-theirs", render_screen(&m, &f, &p, &long));
+        let banded = params(&format!("k=book:{ID}&n=busy"));
+        put("full-people-book-theirs-band", render_screen(&m, &f, &banded, &long));
     }
 
     /// Writes the pages of reader positions to `$CATALOG_PAGES_DIR`, next to

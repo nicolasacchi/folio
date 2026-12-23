@@ -35,7 +35,7 @@ storage management ride the same device-initiated channel.</p>
   <tr><td><code>server/</code> (Folio)</td><td>Rails 8, SQLite-only (primary + queue + cache + cable), Calibre CLI, FTS5, sqlite-vec + informers embeddings</td>
       <td>Catalog, conversion, search, phone-first PWA, device API, send queue, eviction planning, annotations</td></tr>
   <tr><td><code>kindled/</code></td><td>Rust, single static ARMv7 musl binary (~1.1&nbsp;MB), rustls HTTPS</td>
-      <td>Manifest mirror, sdr reading-state sync, removals, telemetry, clippings upload; KUAL extension + upstart job</td></tr>
+      <td>Manifest mirror, sdr reading-state sync, removals, telemetry, clippings upload; Folio Home and the catalog as pages in the Kindle's own browser, served on the device's loopback interface and, with <code>FULLSCREEN=1</code>, filling the screen; KUAL extension + upstart job</td></tr>
   <tr><td><code>observer/</code></td><td>shell capture scripts</td><td>The original on-device research that shaped the design (read-only)</td></tr>
 </table>
 
@@ -168,13 +168,21 @@ nobody's.</p>
 <h2 id="kindle-catalog">Kindle catalog API (<code>/api/v1/catalog</code>)</h2>
 <p>The Kindle browser talks only to kindled on the device
 (<code>http://kindle:8765/&lt;token&gt;/…</code>); kindled draws every catalog page itself.
+With <code>FULLSCREEN=1</code> its pages have the whole screen (636&times;848 CSS&nbsp;px instead of
+636&times;740): kindled rewrites the title of the browser's window through the Kindle's local X server,
+and the window manager takes the bars away. A thread of the daemon follows the Kindle's application events and
+gives them back when Folio is left or the browser shows another site. A small
+helper process, <code>screen-guard</code>, gives them back when the daemon dies. The server's only part in
+full screen is <code>rows</code>, below. With <code>FULLSCREEN_LINKS</code> kindled also shows a configured site in
+full screen, in a sandboxed frame inside a page of its own; that site talks to the browser alone, and neither
+Folio's server nor its API has a part in it.
 The server's part is this small device-token API: it says what is on each screen and it
 performs <em>send</em>, <em>remove</em> and <em>make it mine</em> for the calling device. One read endpoint serves every
 screen (five templates: front, grid, list, book, text), so a new list is a server change, not a new
 daemon binary. The daemon's single <code>catalog</code> worker thread is the only new caller; it makes
 one call at a time with an 8&nbsp;s timeout, keeps a small RAM cache (never a file), and never takes
 the sync pass lock.</p>
-<pre>GET  /catalog/screen?k=&amp;p=&amp;q=&amp;u=              → one screen (k defaults to front)
+<pre>GET  /catalog/screen?k=&amp;p=&amp;q=&amp;u=&amp;rows=        → one screen (k defaults to front)
 GET  /catalog/books/:public_id/cover             → small grayscale JPEG, any catalog book
 POST /catalog/books/:public_id/delivery[?u=]     → send to the calling device
 POST /catalog/books/:public_id/eviction          → ask for removal from the calling device
@@ -186,7 +194,7 @@ POST /catalog/books/:public_id/reader?u=         → make this device's copy rea
 <code>{"ok":true,"v":1,…}</code>; every key of a screen is always present (<code>null</code> or
 <code>[]</code> when empty) and kindled ignores unknown keys. Every string is plain text (scrubbed,
 control characters replaced by a space, squished, cut to a length: title 200, sub 200, label 120,
-blurb 600, snippet 240 in all, quote 400, note 200); no HTML ever crosses, a description goes through
+blurb 600 (900 in full screen), snippet 240 in all, quote 400, note 200); no HTML ever crosses, a description goes through
 <code>strip_tags</code> and entity decoding first. An answer is at most 64&nbsp;KiB. The contract is
 the JSON in <code>server/spec/fixtures/files/catalog_api/</code>, shared byte for byte with kindled
 (<code>SHA256SUMS</code> pinned in both test suites).</p>
@@ -199,9 +207,9 @@ A reader changes three screens (the front page's first section, <code>foryou</co
 <em>make it mine</em>.</p>
 <table>
   <tr><th><code>screen</code></th><th>Keys (<code>k</code>)</th><th>Content</th></tr>
-  <tr><td><code>front</code></td><td><code>front</code></td><td>"Next in your series" (at most 2 rows), "New in Folio" (5 rows in all), up to 6 browse links, <code>fulltext</code> flag. With a reader the first section is "For &lt;Name&gt;" instead: the next books of that reader's series (at most 2), then picks like what they read, 3 rows at most, <code>more</code> leading to <code>foryou</code> when there are picks; left out when it has no rows</td></tr>
+  <tr><td><code>front</code></td><td><code>front</code></td><td>"Next in your series" (at most 2 rows), "New in Folio" (5 book rows in all, 6 in full screen), up to 6 browse links, <code>fulltext</code> flag. With a reader the first section is "For &lt;Name&gt;" instead: the next books of that reader's series (at most 2), then picks like what they read, 3 rows at most, <code>more</code> leading to <code>foryou</code> when there are picks; left out when it has no rows</td></tr>
   <tr><td><code>grid</code></td><td><code>all</code>, <code>authors</code>, <code>series</code></td><td>Always 27 cells, A to Z then #; <code>k</code> null for an empty letter</td></tr>
-  <tr><td><code>list</code></td><td><code>new</code>, <code>all:&lt;l&gt;</code>, <code>authors:&lt;l&gt;</code>, <code>author:&lt;h&gt;</code>, <code>series:&lt;l&gt;</code>, <code>ser:&lt;h&gt;</code>, <code>shelves</code>, <code>cat:&lt;root&gt;</code>, <code>cat:&lt;root&gt;.&lt;sub&gt;</code>, <code>catall:&lt;root&gt;</code>, <code>uncat</code>, <code>shelf:&lt;h&gt;</code>, <code>search</code>, <code>fulltext</code>, <code>device</code>, <code>foryou</code></td><td>8 rows a page: book rows (<code>t:"book"</code>) or navigation rows (<code>t:"nav"</code>); <code>page</code>, <code>pages</code>, <code>total</code>, <code>empty</code>. <code>foryou</code> is the reader's picks (up to 24), an empty list for nobody</td></tr>
+  <tr><td><code>list</code></td><td><code>new</code>, <code>all:&lt;l&gt;</code>, <code>authors:&lt;l&gt;</code>, <code>author:&lt;h&gt;</code>, <code>series:&lt;l&gt;</code>, <code>ser:&lt;h&gt;</code>, <code>shelves</code>, <code>cat:&lt;root&gt;</code>, <code>cat:&lt;root&gt;.&lt;sub&gt;</code>, <code>catall:&lt;root&gt;</code>, <code>uncat</code>, <code>shelf:&lt;h&gt;</code>, <code>search</code>, <code>fulltext</code>, <code>device</code>, <code>foryou</code></td><td>8 rows a page (9 in full screen): book rows (<code>t:"book"</code>) or navigation rows (<code>t:"nav"</code>); <code>page</code>, <code>pages</code>, <code>total</code>, <code>empty</code>. <code>foryou</code> is the reader's picks (up to 24), an empty list for nobody</td></tr>
   <tr><td><code>book</code></td><td><code>book:&lt;id&gt;</code></td><td>Title, author, size of the file this device would download, blurb, cover hash, <code>delivery</code> state and flags, <code>device</code> (<code>paused</code>, <code>removals</code>), <code>reader</code>, up to 3 links</td></tr>
   <tr><td><code>text</code></td><td><code>notes</code>, <code>notes:&lt;id&gt;</code></td><td>4 highlights or notes a page, read-only; needs <code>catalog_notes</code>. Each item's <code>who</code> is the name of the reader who made it, for a device told about two or more readers; null otherwise and for an item nobody is known to have made</td></tr>
 </table>
@@ -213,6 +221,12 @@ accented initial is under #. <code>q</code> (search and full text only) is cut t
 syntax characters are neutralised; at most 40 results. <code>p</code> is 1 to 999 and clamped to the last page.
 Full-text snippets are lists of <code>[text, is_hit]</code> pairs: hits are marked in the index query with
 control characters that are removed from indexed text, so a book can never forge a hit.</p>
+<p><strong>The taller page, <code>rows</code>.</strong> kindled adds <code>rows=9</code> to a screen request
+when the page it draws fills the Kindle's screen. A <code>list</code> then has 9 rows a page, and <code>page</code>
+and <code>pages</code> count by that; the <code>front</code> has 6 book rows, the extra one in
+"New in Folio"; and the <code>book</code> screen's blurb may have 900 characters instead of 600. The other screens
+do not change. Any other value, or none, means 8 rows, and the answer is exactly the one without
+<code>rows</code>.</p>
 <p><strong>Delivery state</strong> comes from <code>KindleCatalog::BookStatus</code>, in this order:
 <code>unsendable</code> (reason <code>external</code>); <code>removing</code> (active delivery with a removal
 requested); <code>on_device</code>; <code>unsendable</code> (reason <code>drm</code>); <code>converting</code> (queued,
@@ -284,7 +298,8 @@ may see, open or remove it, and <code>u</code> is a choice made on the Kindle, n
 highlight a day, and the ability to make any book on that Kindle any reader's. A lost Kindle's token is ended by
 <strong>token regeneration</strong> (<code>POST /devices/:id/regenerate_token</code>, physical devices only): the old digest is
 replaced at once, the new token is shown once (like at creation, only its digest is stored), and the device and its history stay.
-The status report's <code>features.catalog</code> (kindled's <code>CATALOG</code>) is listed with the other daemon features.</p>
+The status report's <code>features.catalog</code> (kindled's <code>CATALOG</code>) and <code>features.fullscreen</code>
+(its <code>FULLSCREEN</code>) are listed with the other daemon features.</p>
 
 <h2 id="sync-flow">Daemon sync pass</h2>
 <ol>

@@ -21,6 +21,14 @@
 //!   com.lab126.appmgrd activeApp                                    (lipc-get-prop)
 //! and one long-lived reader of its events, `lipc-wait-event -m`, which runs
 //! only while a book opened from Folio Home is being read (HOME_RETURN=1).
+//! Full screen (FULLSCREEN=1) keeps a second such reader for as long as the
+//! daemon runs (home_bars.rs), and adds, with `-s` (a string value):
+//!   com.lab126.appmgrd saveContextToView FOLIO:0:app://com.lab126.browser?url=<url>
+//!     (closing the book just opened shows Folio Home, without the Library in between)
+//!   com.lab126.appmgrd saveContextToView KPP_LIBRARY:0:app://com.lab126.KPPMainApp?view=KPP_LIBRARY
+//!     (closing it shows the Kindle's Library after all)
+//!   com.lab126.appmgrd startView KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME
+//!     (leave Folio for the Kindle's own home screen)
 //! Reader positions (POSITIONS=1) ask `activeApp` once more, before the
 //! sidecar of a book is swapped: not while the reader application is in front.
 //! Verified on a Paperwhite 12 (firmware 5.18.5.0.1) by hand on 2026-12-20,
@@ -41,6 +49,10 @@ use crate::config::Config;
 thread_local! {
     /// How many lipc processes this thread WOULD have spawned (tests).
     pub static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The arguments of every checked `lipc-set-prop` among them, in order.
+    pub static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The property the Kindle refuses to set (a test's choice).
+    pub static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 #[cfg(not(test))]
 thread_local! {
@@ -116,9 +128,33 @@ pub fn open_book(config: &Config, encoded_path: &str) -> bool {
     ])
 }
 
-/// `lipc-set-prop com.lab126.appmgrd start app://com.lab126.browser?url=<url>`:
-/// starts (or brings to the foreground) the Kindle browser on `url`.
+/// What the daemon does before `open_browser` asks appmgrd for Folio.
+type BeforeOpen = Box<dyn Fn() + Send + Sync>;
+static BEFORE_OPEN: std::sync::Mutex<Option<BeforeOpen>> = std::sync::Mutex::new(None);
+
+/// Full screen: home_bars.rs wants to know that a Folio page is due before
+/// the browser moves. Said here, it also holds for the return of
+/// home_watch.rs, which knows nothing about bars.
+pub fn before_the_browser_opens(tell: BeforeOpen) {
+    *BEFORE_OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(tell);
+}
+
+/// Starts (or brings to the foreground) the Kindle browser on `url`, a page of
+/// ours. In the daemon that is Folio Home's: only `kindled home open`, a
+/// process of its own, opens another.
 pub fn open_browser(config: &Config, url: &str) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    if let Some(tell) = BEFORE_OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        tell();
+    }
+    start_browser(config, url)
+}
+
+/// `lipc-set-prop com.lab126.appmgrd start app://com.lab126.browser?url=<url>`,
+/// and nothing else.
+pub fn start_browser(config: &Config, url: &str) -> bool {
     if !config.lipc {
         return false;
     }
@@ -126,6 +162,50 @@ pub fn open_browser(config: &Config, url: &str) -> bool {
         "com.lab126.appmgrd",
         "start",
         &format!("app://{APP_BROWSER}?url={url}"),
+    ])
+}
+
+/// `lipc-set-prop -s com.lab126.appmgrd saveContextToView FOLIO:0:app://com.lab126.browser?url=<home_url>`:
+/// closing the book that is opened next shows the browser on `home_url`. The
+/// Kindle uses the entry up on that return, so it is set again for each book.
+/// The address carries the path token: the caller never logs it.
+pub fn save_return(config: &Config, home_url: &str) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    set_prop_checked(&[
+        "-s",
+        "com.lab126.appmgrd",
+        "saveContextToView",
+        &format!("FOLIO:0:app://{APP_BROWSER}?url={home_url}"),
+    ])
+}
+
+/// Puts the Kindle's Library on top of what `save_return` left behind: the
+/// next book that is closed shows the Library, as if Folio had never asked.
+pub fn return_to_library(config: &Config) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    set_prop_checked(&[
+        "-s",
+        "com.lab126.appmgrd",
+        "saveContextToView",
+        &format!("KPP_LIBRARY:0:app://{APP_KPP}?view=KPP_LIBRARY"),
+    ])
+}
+
+/// `lipc-set-prop -s com.lab126.appmgrd startView KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME`:
+/// shows the Kindle's own home screen. The browser keeps running behind it.
+pub fn leave_to_home(config: &Config) -> bool {
+    if !config.lipc {
+        return false;
+    }
+    set_prop_checked(&[
+        "-s",
+        "com.lab126.appmgrd",
+        "startView",
+        &format!("KPP_HOME:0:app://{APP_KPP}?view=KPP_HOME"),
     ])
 }
 
@@ -173,10 +253,34 @@ pub fn wait_app_events(config: &Config, max_secs: u64) -> Option<Child> {
     spawn_wait_event("lipc-wait-event", max_secs)
 }
 
-/// The spawn itself, with the program injectable so tests can run a script
-/// that stands in for `lipc-wait-event`.
+/// The same with `processExited` as well, for home_bars.rs: it also wants to
+/// know when the browser's process ends.
+pub fn wait_browser_events(config: &Config, max_secs: u64) -> Option<Child> {
+    if !config.lipc {
+        return None;
+    }
+    if cfg!(test) {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return None;
+    }
+    spawn_events(
+        "lipc-wait-event",
+        max_secs,
+        "appActivating,appStateChange,processExited",
+    )
+}
+
+/// The spawn of `wait_app_events`, with the program injectable so tests can
+/// run a script that stands in for `lipc-wait-event`.
 pub fn spawn_wait_event(program: &str, max_secs: u64) -> Option<Child> {
+    spawn_events(program, max_secs, "appActivating,appStateChange")
+}
+
+/// A child that prints these events of appmgrd's and ends with the thread
+/// that starts it here, so with the daemon too, however the daemon ends.
+fn spawn_events(program: &str, max_secs: u64, events: &str) -> Option<Child> {
     use std::os::unix::process::CommandExt;
+    let daemon = std::process::id();
     let mut command = Command::new(program);
     command
         .args([
@@ -184,16 +288,21 @@ pub fn spawn_wait_event(program: &str, max_secs: u64) -> Option<Child> {
             "-s",
             &max_secs.to_string(),
             "com.lab126.appmgrd",
-            "appActivating,appStateChange",
+            events,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // Safety: prctl is async-signal-safe and touches nothing but this
-    // (forked, not yet exec'd) process.
+    // Safety: prctl and getppid are async-signal-safe and touch nothing but
+    // this (forked, not yet exec'd) process.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
+            // The daemon was killed before the line above: no signal will
+            // come any more.
+            if u32::try_from(libc::getppid()) != Ok(daemon) {
+                return Err(std::io::ErrorKind::NotConnected.into());
+            }
             Ok(())
         });
     }
@@ -205,10 +314,18 @@ const BOUND: Duration = Duration::from_secs(5);
 
 /// `lipc-set-prop` with an exit status and a hard bound of 5 s (spawn, poll
 /// `try_wait` every 50 ms, kill): the Home thread must never hang on it.
-/// In tests: counted, and "it worked".
+/// In tests: counted, noted, and "it worked" unless the test refuses the
+/// property.
 fn set_prop_checked(args: &[&str]) -> bool {
     if cfg!(test) {
         SPAWNS.with(|n| n.set(n.get() + 1));
+        #[cfg(test)]
+        {
+            CALLS.with(|calls| calls.borrow_mut().push(args.join(" ")));
+            if REFUSED.with(|refused| refused.get()).is_some_and(|name| args.contains(&name)) {
+                return false;
+            }
+        }
         return true;
     }
     run_bounded("lipc-set-prop", args, BOUND, false).0
@@ -301,8 +418,12 @@ mod tests {
         let before = spawns();
         assert!(!open_book(&off, "/mnt/us/documents/PrivateCloud/A.mobi"));
         assert!(!open_browser(&off, "http://kindle:8765/x/home"));
+        assert!(!save_return(&off, "http://kindle:8765/x/home"));
+        assert!(!leave_to_home(&off));
+        assert!(!return_to_library(&off));
         assert_eq!(active_app(&off), None);
         assert!(wait_app_events(&off, 60).is_none());
+        assert!(wait_browser_events(&off, 60).is_none());
         assert_eq!(spawns(), before);
     }
 
@@ -318,6 +439,26 @@ mod tests {
         assert_eq!(spawns(), before + 3);
         assert!(wait_app_events(&on, 60).is_none());
         assert_eq!(spawns(), before + 4);
+    }
+
+    #[test]
+    fn the_return_and_the_way_out_ask_appmgrd_in_the_form_the_kindle_understands() {
+        let on = config(true);
+        CALLS.with(|calls| calls.borrow_mut().clear());
+        assert!(save_return(&on, "http://kindle:8765/x/home"));
+        assert!(leave_to_home(&on));
+        assert!(return_to_library(&on));
+        assert_eq!(
+            CALLS.with(|calls| calls.borrow().clone()),
+            vec![
+                "-s com.lab126.appmgrd saveContextToView \
+                 FOLIO:0:app://com.lab126.browser?url=http://kindle:8765/x/home",
+                "-s com.lab126.appmgrd startView \
+                 KPP_HOME:0:app://com.lab126.KPPMainApp?view=KPP_HOME",
+                "-s com.lab126.appmgrd saveContextToView \
+                 KPP_LIBRARY:0:app://com.lab126.KPPMainApp?view=KPP_LIBRARY",
+            ]
+        );
     }
 
     #[test]

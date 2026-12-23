@@ -4,14 +4,13 @@ module KindleCatalog
   # device, and up to three links on. Reads only; a protected book's file is
   # never opened.
   module BookScreen
-    BLURB = 600
-
     module_function
 
     # reader: the user the Kindle says is using it, or nil. Only then does the
     # page say whose the book is (`reader`) and offer to make it theirs
     # (`delivery.can_claim`); for nobody both keys are there and say nothing.
-    def call(device, public_id, reader = nil)
+    # size: a PageSize, which says how much of the description is sent.
+    def call(device, public_id, reader, size)
       book = Book.includes(:book_files, :conversions).find_by(public_id: public_id)
       raise NotFound unless book
 
@@ -19,7 +18,7 @@ module KindleCatalog
       status = BookStatus.for(book, device, delivery: delivery)
       Screen.envelope(screen: "book", key: "book:#{book.public_id}", title: book.title, meta: meta(book))
         .merge(id: book.public_id, by: Text.clean(book.display_author, 200), size_bytes: size_bytes(book, delivery),
-               blurb: Text.plain(book.description, BLURB), cover: cover(book),
+               blurb: Text.plain(book.description, size.blurb), cover: cover(book),
                delivery: status.to_delivery.merge(can_claim: claimable?(delivery, reader)),
                device: { paused: device.paused?, removals: boolean_or_nil(device.reported_removals) },
                reader: owner(delivery, reader), links: links(book, device))
