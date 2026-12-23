@@ -1,9 +1,9 @@
 module KindleCatalog
   # Every screen of template `list`: books by newest, title letter, author,
   # series, category or shelf, the navigation lists that lead to them, search
-  # results, "This Kindle" and a reader's picks. Eight rows a page.
+  # results, "This Kindle" and a reader's picks. `size` (PageSize) says how
+  # many rows a page has.
   module Listing
-    PER_PAGE = 8
     SEARCH_LIMIT = 40
     DEVICE_DELIVERED = 20
     NOTHING_HERE = "Nothing here yet.".freeze
@@ -11,21 +11,21 @@ module KindleCatalog
 
     module_function
 
-    def call(device, name, arg, page, query)
+    def call(device, name, arg, page, query, size)
       case name
-      when "new" then no_arg(arg) { newest(device, page) }
-      when "uncat" then no_arg(arg) { uncategorized(device, page) }
-      when "shelves" then no_arg(arg) { shelves(page) }
-      when "device" then no_arg(arg) { this_kindle(device, page) }
-      when "search", "fulltext" then no_arg(arg) { search(device, name, query, page) }
-      when "all" then titles(device, letter(arg), page)
-      when "authors" then names(:author, letter(arg), page)
-      when "series" then names(:series, letter(arg), page)
-      when "author" then author(device, arg, page)
-      when "ser" then series(device, arg, page)
-      when "cat" then category(device, arg, page)
-      when "catall" then everything_under(device, arg, page)
-      when "shelf" then shelf(device, arg, page)
+      when "new" then no_arg(arg) { newest(device, page, size) }
+      when "uncat" then no_arg(arg) { uncategorized(device, page, size) }
+      when "shelves" then no_arg(arg) { shelves(page, size) }
+      when "device" then no_arg(arg) { this_kindle(device, page, size) }
+      when "search", "fulltext" then no_arg(arg) { search(device, name, query, page, size) }
+      when "all" then titles(device, letter(arg), page, size)
+      when "authors" then names(:author, letter(arg), page, size)
+      when "series" then names(:series, letter(arg), page, size)
+      when "author" then author(device, arg, page, size)
+      when "ser" then series(device, arg, page, size)
+      when "cat" then category(device, arg, page, size)
+      when "catall" then everything_under(device, arg, page, size)
+      when "shelf" then shelf(device, arg, page, size)
       else raise NotFound
       end
     end
@@ -44,44 +44,46 @@ module KindleCatalog
 
     # ---- books ----------------------------------------------------------
 
-    def newest(device, page)
+    def newest(device, page, size)
       books = Book.order(created_at: :desc, id: :desc)
-      books_list(device, books, key: "new", title: "New in Folio", up: Screen::FRONT, page: page)
+      books_list(device, books, key: "new", title: "New in Folio", up: Screen::FRONT, page: page, size: size)
     end
 
-    def titles(device, letter, page)
+    def titles(device, letter, page, size)
       books = Book.where("#{Grid::TITLE_LETTER_SQL} = ?", letter).order(Arel.sql("lower(title)"), :id)
       raise NotFound unless books.exists?
 
       books_list(device, books, key: "all:#{letter}", title: "Books: #{Keys.letter_label(letter)}",
-                 up: { k: "all", label: "All books" }, page: page)
+                 up: { k: "all", label: "All books" }, page: page, size: size)
     end
 
-    def author(device, digest, page)
+    def author(device, digest, page, size)
       name = Index.name_for(:author, digest) if digest.to_s.match?(Keys::DIGEST)
       raise NotFound unless name
 
       books = Book.where(author: name).order(*series_order)
       books_list(device, books, key: "author:#{digest}", title: name,
-                 up: { k: "authors:#{Keys.letter_for(name)}", label: "Authors" }, page: page, context: :author)
+                 up: { k: "authors:#{Keys.letter_for(name)}", label: "Authors" }, page: page, size: size,
+                 context: :author)
     end
 
-    def series(device, digest, page)
+    def series(device, digest, page, size)
       name = Index.name_for(:series, digest) if digest.to_s.match?(Keys::DIGEST)
       raise NotFound unless name
 
       books = Book.where(series: name).order(:series_index, Arel.sql("lower(title)"), :id)
       books_list(device, books, key: "ser:#{digest}", title: name,
-                 up: { k: "series:#{Keys.letter_for(name)}", label: "Series" }, page: page, context: :series)
+                 up: { k: "series:#{Keys.letter_for(name)}", label: "Series" }, page: page, size: size,
+                 context: :series)
     end
 
-    def uncategorized(device, page)
+    def uncategorized(device, page, size)
       books = Book.where(category: [ nil, "" ]).order(created_at: :desc, id: :desc)
       books_list(device, books, key: "uncat", title: "Uncategorized", up: { k: "shelves", label: "Shelves" },
-                 page: page)
+                 page: page, size: size)
     end
 
-    def everything_under(device, arg, page)
+    def everything_under(device, arg, page, size)
       root, sub = Keys.category_parts(arg)
       raise NotFound if root.nil? || sub
 
@@ -89,15 +91,15 @@ module KindleCatalog
       raise NotFound unless books.exists?
 
       books_list(device, books, key: "catall:#{root}", title: "All of #{Library::Taxonomy.label_for(root)}",
-                 up: { k: "cat:#{root}", label: Library::Taxonomy.label_for(root) }, page: page)
+                 up: { k: "cat:#{root}", label: Library::Taxonomy.label_for(root) }, page: page, size: size)
     end
 
-    def shelf(device, digest, page)
+    def shelf(device, digest, page, size)
       shelf = SmartShelf.all.find { |row| Keys.digest("shelf", row.name) == digest } if digest.to_s.match?(Keys::DIGEST)
       raise NotFound unless shelf
 
       books_list(device, shelf.books.reorder(created_at: :desc, id: :desc), key: "shelf:#{digest}",
-                 title: shelf.name, up: { k: "shelves", label: "Shelves" }, page: page)
+                 title: shelf.name, up: { k: "shelves", label: "Shelves" }, page: page, size: size)
     end
 
     # series, then number in the series, then title; books with no series last.
@@ -106,9 +108,9 @@ module KindleCatalog
         Arel.sql("lower(title)"), :id ]
     end
 
-    def books_list(device, relation, key:, title:, up:, page:, context: :default)
+    def books_list(device, relation, key:, title:, up:, page:, size:, context: :default)
       total = relation.count
-      slice, page, pages = paginate(relation, total, page)
+      slice, page, pages = paginate(relation, total, page, size)
       envelope = Screen.envelope(screen: "list", key: key, title: title, meta: Text.count_words(total, "book"), up: up)
       envelope.merge(page_fields(page, pages, total, total.zero? ? NOTHING_HERE : nil))
               .merge(rows: Rows.books(slice, device, context: context))
@@ -116,14 +118,14 @@ module KindleCatalog
 
     # ---- navigation -----------------------------------------------------
 
-    def names(kind, letter, page)
+    def names(kind, letter, page, size)
       index = kind == :author ? Index.authors : Index.series
       found = index.select { |name, _| Keys.letter_for(name) == letter }
         .sort_by { |name, _| [ ActiveSupport::Inflector.transliterate(name, "?").downcase, name ] }
       raise NotFound if found.empty?
 
       noun = kind == :author ? "author" : "series"
-      slice, page, pages = paginate(found, found.size, page)
+      slice, page, pages = paginate(found, found.size, page, size)
       prefix = kind == :author ? "author" : "ser"
       rows = slice.map { |name, count| Rows.nav("#{prefix}:#{Keys.digest(kind.to_s, name)}", name, Text.count_words(count, "book")) }
       group = kind == :author ? "authors" : "series"
@@ -134,10 +136,10 @@ module KindleCatalog
     end
 
     # Category roots, then smart shelves.
-    def shelves(page)
+    def shelves(page, size)
       entries = category_entries + [ { k: "uncat", label: "Uncategorized", count: uncategorized_count } ]
         .select { |entry| entry[:count].positive? } + SmartShelf.ordered.map { |shelf| { shelf: shelf } }
-      slice, page, pages = paginate(entries, entries.size, page)
+      slice, page, pages = paginate(entries, entries.size, page, size)
       rows = slice.map do |entry|
         if entry[:shelf]
           shelf = entry[:shelf]
@@ -153,11 +155,11 @@ module KindleCatalog
 
     # cat:<root> is a list of its sub-shelves ("All of <root>" first) when it
     # has any, else the books themselves; cat:<root>.<sub> is one category.
-    def category(device, arg, page)
+    def category(device, arg, page, size)
       root, sub = Keys.category_parts(arg)
       raise NotFound unless root
 
-      return sub_category(device, root, sub, page) if sub
+      return sub_category(device, root, sub, page, size) if sub
 
       tree = category_tree
       node = tree[root]
@@ -166,24 +168,24 @@ module KindleCatalog
       if node[:subs].empty?
         books = Book.in_category_root(root).order(created_at: :desc, id: :desc)
         return books_list(device, books, key: "cat:#{root}", title: node[:label],
-                          up: { k: "shelves", label: "Shelves" }, page: page)
+                          up: { k: "shelves", label: "Shelves" }, page: page, size: size)
       end
 
       entries = [ { k: "catall:#{root}", label: "All of #{node[:label]}", count: node[:total] } ] + node[:subs]
-      slice, page, pages = paginate(entries, entries.size, page)
+      slice, page, pages = paginate(entries, entries.size, page, size)
       rows = slice.map { |entry| Rows.nav(entry[:k], entry[:label], Text.count_words(entry[:count], "book")) }
       Screen.envelope(screen: "list", key: "cat:#{root}", title: node[:label],
                       meta: Text.count_words(node[:total], "book"), up: { k: "shelves", label: "Shelves" })
         .merge(page_fields(page, pages, entries.size, nil)).merge(rows: rows)
     end
 
-    def sub_category(device, root, sub, page)
+    def sub_category(device, root, sub, page, size)
       stored = "#{root}/#{sub}"
       books = Book.in_category(stored).order(created_at: :desc, id: :desc)
       raise NotFound unless books.exists?
 
       books_list(device, books, key: "cat:#{root}.#{sub}", title: Library::Taxonomy.sub_label_for(root, sub),
-                 up: { k: "cat:#{root}", label: Library::Taxonomy.label_for(root) }, page: page)
+                 up: { k: "cat:#{root}", label: Library::Taxonomy.label_for(root) }, page: page, size: size)
     end
 
     # root => { label:, total:, subs: [{ k:, label:, count: }] }, in taxonomy
@@ -227,12 +229,12 @@ module KindleCatalog
 
     # ---- search ---------------------------------------------------------
 
-    def search(device, name, query, page)
+    def search(device, name, query, page, size)
       fulltext = name == "fulltext"
       return search_envelope(name, "Search", [], 1, 1, 0, "Type a word or two first.") if query.blank?
 
       hits = Book.search(query, scope: fulltext ? :all : :metadata, marks: :plain).first(SEARCH_LIMIT)
-      slice, page, pages = paginate(hits, hits.size, page)
+      slice, page, pages = paginate(hits, hits.size, page, size)
       books = slice.map(&:book)
       rows = Rows.books(books, device)
       rows.zip(slice).each { |row, hit| row[:snippet] = Text.snippet_pairs(hit.snippet) if fulltext }
@@ -254,13 +256,13 @@ module KindleCatalog
     # ---- this Kindle ----------------------------------------------------
 
     # On the way first, then being removed, then the last 20 delivered.
-    def this_kindle(device, page)
+    def this_kindle(device, page, size)
       waiting = device.deliveries.pending.includes(:book).order(:created_at, :id).to_a
       removing = device.deliveries.evict_requested.includes(:book).order(evict_requested_at: :desc).to_a
       delivered = device.deliveries.on_device.includes(:book).order(delivered_at: :desc, id: :desc)
         .limit(DEVICE_DELIVERED).to_a
       entries = waiting + removing + delivered
-      slice, page, pages = paginate(entries, entries.size, page)
+      slice, page, pages = paginate(entries, entries.size, page, size)
       meta = [ ("#{waiting.size} on the way" if waiting.any?),
                ("#{removing.size} being removed" if removing.any?) ].compact.join(" · ").presence
       Screen.envelope(screen: "list", key: "device", title: "This Kindle", meta: meta, up: Screen::FRONT)
@@ -272,20 +274,21 @@ module KindleCatalog
 
     # `foryou`: the reader's picks (Picks, up to 24), best first. For nobody
     # the list is empty.
-    def for_you(device, reader, page)
+    def for_you(device, reader, page, size)
       picks = reader ? Picks.books(reader, device) : []
       books_list(device, picks, key: "foryou", title: reader ? Picks.title(reader) : "For you", up: Screen::FRONT,
-                 page: page)
+                 page: page, size: size)
     end
 
     # ---- paging ---------------------------------------------------------
 
     # [the rows of the page, the page (clamped to the last), the page count].
-    def paginate(source, total, page)
-      pages = [ (total + PER_PAGE - 1) / PER_PAGE, 1 ].max
+    def paginate(source, total, page, size)
+      per_page = size.list_rows
+      pages = [ (total + per_page - 1) / per_page, 1 ].max
       page = page.clamp(1, pages)
-      offset = (page - 1) * PER_PAGE
-      slice = source.is_a?(Array) ? (source.slice(offset, PER_PAGE) || []) : source.limit(PER_PAGE).offset(offset).to_a
+      offset = (page - 1) * per_page
+      slice = source.is_a?(Array) ? (source.slice(offset, per_page) || []) : source.limit(per_page).offset(offset).to_a
       [ slice, page, pages ]
     end
 
