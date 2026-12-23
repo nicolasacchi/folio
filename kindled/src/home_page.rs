@@ -510,9 +510,23 @@ pub struct Local {
     pub minute: u32,
 }
 
+/// The window a page is drawn for (screen.rs decides which one it is).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Frame {
+    /// The stock browser with its bars: 636 x 740, the page as it always was.
+    #[default]
+    Stock,
+    /// Full screen, 636 x 848: no bar of the Kindle's, a header of our own.
+    Full,
+    /// Full screen with the Kindle's status bar laid over the header.
+    Bar,
+}
+
 /// Everything `render` needs. Built by home.rs from local files only.
 #[derive(Debug, Clone)]
 pub struct PageModel {
+    /// The window the page is drawn for.
+    pub frame: Frame,
     /// The 64-hex path token (every link and form carries it).
     pub token: String,
     pub books: Vec<BookView>,
@@ -2794,6 +2808,7 @@ mod tests {
 
     fn model(books: Vec<BookView>) -> PageModel {
         PageModel {
+            frame: Frame::Stock,
             token: TOKEN.into(),
             books,
             pending: vec![],

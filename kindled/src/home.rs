@@ -1374,6 +1374,7 @@ fn build_model(
     let on_way = pending.len();
 
     PageModel {
+        frame: home_page::Frame::Stock,
         token: ctx.token.clone(),
         books,
         pending,

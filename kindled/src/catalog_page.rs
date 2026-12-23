@@ -1610,6 +1610,7 @@ mod tests {
 
     fn model_with(books: Vec<BookView>) -> PageModel {
         PageModel {
+            frame: home_page::Frame::Stock,
             token: TOKEN.into(),
             books,
             pending: vec![],
