@@ -10,6 +10,9 @@ module KindleCatalog
   # everybody), so it holds through paging, and into a book and back, wherever
   # the key does. There is no choice where it would change nothing: a single
   # maker, readers the Kindle is not told about.
+  #
+  # A child reads only what they marked themselves (Audience#annotations), and
+  # is never told that anybody else made notes.
   module Notes
     PER_PAGE = 4
     EMPTY = "No highlights or notes have reached Folio yet.".freeze
@@ -18,20 +21,21 @@ module KindleCatalog
 
     module_function
 
-    def call(device, arg, page, reader: nil, choosing: false)
+    def call(device, arg, page, audience:, choosing: false)
       public_id, who = parse(arg)
       book = nil
       if public_id
-        book = Book.find_by(public_id: public_id)
+        book = audience.find(public_id)
         raise NotFound unless book
       end
 
-      relation = scope(book)
+      relation = scope(audience, book)
       counts = relation.reorder(nil).group(:user_id).count
       readers = ReaderProfiles.readers(device)
       named = readers.many?
+      choosing &&= !audience.child?
       makers = choosing && named && counts.size > 1 ? readers.select { |maker| counts.key?(maker.id) } : []
-      chosen = chosen(makers, who, book, reader)
+      chosen = chosen(makers, who, book, audience.reader)
       relation = relation.where(user_id: chosen.id) if chosen
 
       total = chosen ? counts[chosen.id] : counts.values.sum
@@ -47,9 +51,10 @@ module KindleCatalog
                choice: choice(book, makers, chosen, counts), items: items)
     end
 
-    # The annotations of the whole household (or of one book) that carry text.
-    def scope(book = nil)
-      relation = Annotation.where(kind: %w[highlight note]).with_content.recent
+    # The annotations the audience may read (or those of one book) that carry
+    # text.
+    def scope(audience, book = nil)
+      relation = audience.annotations.where(kind: %w[highlight note]).with_content.recent
       book ? relation.where(book_id: book.id) : relation
     end
 

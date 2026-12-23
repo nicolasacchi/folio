@@ -1,7 +1,8 @@
 # Admin-only account management. Admins invite readers (optionally
-# fellow admins), name them, reset passwords, and revoke access. Guards keep the
-# instance administrable: you can't delete yourself or demote/delete the
-# last admin.
+# fellow admins), name them, reset passwords, say who is a child and which
+# categories that child sees (ChildCatalog), and revoke access. Guards keep the
+# instance administrable: you can't delete yourself, make yourself a child, or
+# demote/delete the last admin.
 class UsersController < ApplicationController
   before_action :require_admin!
   before_action :set_user, only: [ :update, :destroy ]
@@ -21,8 +22,9 @@ class UsersController < ApplicationController
       # A generated password is rendered once, straight into this response
       # (@generated_password on the index view), never through the session
       # flash — flash round-trips the secret through the cookie/cache store
-      # and shows it again on every later render until it's consumed.
-      if generated
+      # and shows it again on every later render until it's consumed. A
+      # child's is not shown at all: it opens nothing.
+      if generated && !user.child?
         @generated_password = attrs[:password]
         @created_email = user.email_address
         @users = User.by_name
@@ -50,8 +52,9 @@ class UsersController < ApplicationController
       # opened (self-service reset already does this in PasswordsController)
       # — otherwise a stolen session outlives the credential change meant to
       # kill it. Scoped to password changes only so a plain email/admin-bit
-      # edit doesn't log anybody out.
-      revoke_other_sessions if changing_password
+      # edit doesn't log anybody out. Marking a child revokes too: a session
+      # the child opened before could still become any reader.
+      revoke_other_sessions if changing_password || (@user.saved_change_to_child? && @user.child?)
       redirect_to users_path, notice: "#{@user.name} updated."
     else
       redirect_to users_path, alert: @user.errors.full_messages.to_sentence
@@ -85,9 +88,10 @@ class UsersController < ApplicationController
   end
 
   def user_params
-    permitted = params.expect(user: [ :name, :email_address, :password, :admin ])
-    # Nobody edits their own admin bit (no accidental lockout).
-    permitted.delete(:admin) if @user == Current.user
+    permitted = params.expect(user: [ :name, :email_address, :password, :admin, :child, child_categories: [] ])
+    # Nobody edits their own admin bit or makes themselves a child (no
+    # accidental lockout).
+    permitted = permitted.except(:admin, :child, :child_categories) if @user == Current.user
     permitted
   end
 

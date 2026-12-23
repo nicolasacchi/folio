@@ -476,6 +476,52 @@ RSpec.describe "Device settings", type: :request do
     end
   end
 
+  describe "children" do
+    let!(:device) { create(:device, kind: "kindle") }
+
+    def warning
+      get device_path(device)
+      Nokogiri::HTML(response.body).at_css("#children-warning")&.text&.squish
+    end
+
+    it "asks for no code, and warns of nothing, until there is a child" do
+      expect(warning).to be_nil
+      expect(response.body).not_to include("device_leave_code")
+
+      create(:user, email_address: "egon@example.com", child: true)
+      get device_path(device)
+
+      expect(response.body).to include("device_leave_code")
+      expect(Nokogiri::HTML(response.body).at_css("#leave-code-help").text.squish)
+        .to include("It does not lock the books already on this Kindle")
+    end
+
+    it "warns while a child can still see every book on this Kindle" do
+      create(:user, email_address: "egon@example.com", child: true)
+      expect(warning).to include("this kindled still shows a child every book on the Kindle")
+
+      device.update!(daemon_features: { "children" => true })
+      expect(warning).to be_nil
+
+      device.update!(reader_profiles: false)
+      expect(warning).to include("Reader profiles is off")
+    end
+
+    it "takes four digits as the code, a blank for none, and nothing else" do
+      patch device_path(device), params: { device: { leave_code: "0471" } }
+      expect(device.reload.leave_code).to eq("0471")
+
+      [ "471", "47110", "47a1", "4711\n1" ].each do |code|
+        patch device_path(device), params: { device: { leave_code: code } }
+        expect(flash[:alert]).to eq("Leave code must be four digits"), code.inspect
+      end
+      expect(device.reload.leave_code).to eq("0471")
+
+      patch device_path(device), params: { device: { leave_code: "" } }
+      expect(device.reload.leave_code).to be_nil
+    end
+  end
+
   describe "token regeneration" do
     let!(:device) { create(:device, kind: "kindle") }
     let!(:old_token) { device.raw_token }

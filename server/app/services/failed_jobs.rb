@@ -18,7 +18,7 @@ module FailedJobs
 
   # What the first argument of a job is the id of.
   BOOK_JOBS = %w[IndexBookJob EmbedBookJob EmbedBookChunksJob EnrichBookJob EnsureKindleFormatJob
-                 PrepareKindleFileJob KindleWritebackJob].freeze
+                 PrepareKindleFileJob KindleWritebackJob LocateWebPositionJob].freeze
   CONVERSION_JOBS = %w[ConvertBookJob OcrBookJob TextCompanionJob].freeze
 
   # books and operations (of CatalogOperationJob) are those of the group's

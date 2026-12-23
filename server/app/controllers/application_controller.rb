@@ -6,7 +6,7 @@ class ApplicationController < ActionController::Base
   # Changes to the importmap will invalidate the etag for HTML responses
   stale_when_importmap_changes
 
-  helper_method :readers, :reader_profiles?
+  helper_method :readers, :reader_profiles?, :children
 
   private
 
@@ -23,5 +23,10 @@ class ApplicationController < ActionController::Base
   # Whose-book-is-it only means something with somebody to tell apart.
   def reader_profiles?
     readers.many?
+  end
+
+  # The readers whose Kindle shows only the books of ChildCatalog, by name.
+  def children
+    readers.select(&:child?)
   end
 end

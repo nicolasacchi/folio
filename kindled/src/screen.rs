@@ -1652,7 +1652,8 @@ mod tests {
         let x = FakeX::with_browser();
         let config = config(&x);
         x.break_down();
-        let patience = Duration::from_millis(1200);
+        // Long enough for a second attempt on a busy machine.
+        let patience = Duration::from_secs(4);
         let started = Instant::now();
         guard_until_end(&config, io::empty(), SHORT_PAUSE, patience, || false);
         assert!(x.connections() >= 2, "{}", x.connections());

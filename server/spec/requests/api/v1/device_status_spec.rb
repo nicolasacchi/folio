@@ -123,6 +123,20 @@ RSpec.describe "API v1 device status", type: :request do
       expect(device.reload.daemon_features).to eq("positions" => false)
     end
 
+    it "records whether the Kindle keeps a child to their own books" do
+      post_status(features: { children: true, home: true })
+
+      expect(device.reload.daemon_features).to eq("children" => true, "home" => true)
+    end
+
+    it "records whether the Kindle opens a book where its reader left it on the website" do
+      post_status(features: { resume: true })
+      expect(Device.resuming).to eq([ device ])
+
+      post_status(features: { resume: false })
+      expect(Device.resuming).to be_empty
+    end
+
     it "leaves no home key when a report does not carry it (older daemon)" do
       post_status(features: { lipc: true })
 

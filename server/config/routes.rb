@@ -49,6 +49,9 @@ Rails.application.routes.draw do
     end
   end
   resources :users, only: [ :index, :create, :update, :destroy ]
+  # What a parent adds to a child's catalog or hides from it; destroy takes
+  # that word back.
+  resources :child_books, only: [ :create, :destroy ]
   resources :devices, only: [ :index, :create, :show, :update, :destroy ] do
     member do
       post :evict_suggested # apply the whole eviction plan in one tap
@@ -146,6 +149,7 @@ Rails.application.routes.draw do
       get "books/:public_id/home_cover", to: "home_covers#show", as: :book_home_cover
       get "books/:public_id/reading_state", to: "reading_states#show", as: :book_reading_state
       put "books/:public_id/reading_state", to: "reading_states#update"
+      get "books/:public_id/resume", to: "resumes#show", as: :book_resume
       post "device/status", to: "device_statuses#create", as: :device_status
       post "removals/:id/ack", to: "removals#ack", as: :ack_removal
       put "clippings", to: "clippings#update", as: :clippings

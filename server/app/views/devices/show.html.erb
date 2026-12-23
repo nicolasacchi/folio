@@ -114,6 +114,13 @@
       <%= form.collection_select :main_user_id, readers, :id, :name,
             { include_blank: "— none —" } %>
     </span>
+    <% if @device.kind == "kindle" && children.any? %>
+      <span>
+        <%= form.label :leave_code, "Code to leave a child's profile" %>
+        <%= form.text_field :leave_code, inputmode: "numeric", pattern: "[0-9]{4}", maxlength: 4, size: 6,
+              autocomplete: "off", placeholder: "none", title: "Four digits, or nothing for no code" %>
+      </span>
+    <% end %>
     <span class="settings-check">
       <%= form.check_box :paused %>
       <%= form.label :paused, "Pause sync (the daemon does nothing until unpaused)" %>
@@ -164,11 +171,34 @@
     <em>Reader profiles</em> tells this Kindle who reads here (kindled 0.6.0 or newer shows them once there are
     two readers): each reader gets their own shelf of the books they sent, their reading numbers and, with the
     catalog and notes on, a highlight of the day, and the Kindle's catalog suggests books for whoever is reading. Nothing is
-    locked: everyone still sees and opens every book, and picks a reader on the Kindle with one tap. The main
+    locked between grown-ups: they see and open every book, and pick a reader on the Kindle with one tap. A child
+    sees only their own books (see <em>child</em> on the Users page). The main
     user is who the Kindle starts with. With <code>POSITIONS=1</code> in its config (kindled 0.7.0 or newer) each
     reader also keeps a bookmark, highlights and notes of their own in a book they share, and sees their own
     percent. Off, the Kindle is told about nobody and behaves as it did before.
   </p>
+  <% if @device.kind == "kindle" && children.any? %>
+    <p class="muted small" id="leave-code-help">
+      <em>Code to leave a child's profile</em>, four digits, is what Folio on this Kindle asks for before it
+      switches from a child to a grown-up; blank, one tap is enough, and from child to child it is never asked.
+      It keeps a child out of the rest of the catalog: those books cannot be browsed, searched or sent without
+      leaving the profile. It does not lock the books already on this Kindle: Close, and then Amazon's own
+      Library, lists and opens all of them. A new code reaches the Kindle with its next full sync (within half an
+      hour while it is awake) or with Sync now.
+    </p>
+    <% if !@device.reader_profiles? %>
+      <p class="small" id="children-warning">
+        <span class="stamp stamp--pending">children</span>
+        Reader profiles is off, so this Kindle does not know who is reading: a child sees the whole library too.
+      </p>
+    <% elsif !@device.children_supported? %>
+      <p class="small" id="children-warning">
+        <span class="stamp stamp--pending">children</span>
+        The catalog is filtered, but this kindled still shows a child every book on the Kindle and lets them switch
+        reader (kindled 0.10.0 or newer does not).
+      </p>
+    <% end %>
+  <% end %>
   <% if @device.catalog_enabled? %>
     <p class="muted small">
       Kindle side:

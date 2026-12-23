@@ -374,6 +374,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
         ("HOME", config.home),
         ("CATALOG", config.catalog),
         ("POSITIONS", config.positions),
+        ("RESUME", config.resume),
         ("FULLSCREEN", config.fullscreen),
     ] {
         out.push(Check::new("switch", Level::Ok, format!("{name}={}", u8::from(on))));
@@ -496,6 +497,10 @@ fn home_checks(config: &Config, env: &Env) -> Vec<Check> {
              closed; keep SDR_APPLY=0 while reader positions are on",
         ));
     }
+    // The website's page: a warning when the switch is on and the pages can
+    // never be compared.
+    let (resume_warn, resume) = crate::home::resume_text(config);
+    out.push(Check::new("resume", if resume_warn { Level::Warn } else { Level::Ok }, resume));
     // Whatever the switch says: a slot file that is there decides what may
     // be done with its book, and one this build cannot read stops all of it.
     for (id, path) in crate::positions::unreadable_slots(config) {
@@ -1267,6 +1272,18 @@ mod tests {
         let found = checks(&config, &machine, None);
         assert_eq!(level(&found, "fullscreen", "on: the X socket is there"), Level::Ok);
         assert_eq!(x.connections(), 0, "doctor only looks at the socket");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resume_without_reader_positions_is_warned_about() {
+        let (root, mut config) = fixture("resume");
+        let machine = env(&root, true);
+        assert_eq!(level(&checks(&config, &machine, None), "resume", "off (RESUME=0)"), Level::Ok);
+        config.resume = true;
+        (config.home, config.lipc) = (true, true);
+        let found = checks(&config, &machine, None);
+        assert_eq!(level(&found, "resume", "the website's page needs POSITIONS=1"), Level::Warn);
         fs::remove_dir_all(&root).unwrap();
     }
 

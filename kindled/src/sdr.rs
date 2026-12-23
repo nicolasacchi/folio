@@ -159,6 +159,19 @@ pub fn unpack_limited(
     dir: &Path,
     max_unpacked: u64,
 ) -> io::Result<Option<PathBuf>> {
+    unpack_prepared(bundle, dir, max_unpacked, &|_| Ok(()))
+}
+
+/// [`unpack_limited`], with `prepare` run on the unpacked files before they
+/// become the sidecar. When it fails, nothing of the bundle stays. The files
+/// are on disk before the rename: a sidecar that was there may go right after
+/// it, and a power cut must not leave empty files as the only copy.
+pub fn unpack_prepared(
+    bundle: &[u8],
+    dir: &Path,
+    max_unpacked: u64,
+    prepare: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
     validate_bundle(bundle, max_unpacked).map_err(|error| {
         logln!("sdr unpack for {} rejected: {error}", dir.display());
         error
@@ -180,7 +193,14 @@ pub fn unpack_limited(
     let _ = fs::remove_dir_all(&scratch);
     fs::create_dir(&scratch)?;
 
-    if let Err(error) = unpack_into(bundle, &scratch, max_unpacked) {
+    if let Err(error) =
+        // Once more after `prepare`, for the names and dates it gave. The
+        // bytes go first, so that no later flush of them moves a date.
+        unpack_into(bundle, &scratch, max_unpacked)
+            .and_then(|()| sync_tree(&scratch))
+            .and_then(|()| prepare(&scratch))
+            .and_then(|()| sync_tree(&scratch))
+    {
         let _ = fs::remove_dir_all(&scratch);
         logln!(
             "sdr unpack for {} failed ({error}); leaving existing sidecar untouched",
@@ -212,8 +232,29 @@ pub fn unpack_limited(
         let _ = fs::remove_dir_all(&scratch);
         return Err(error);
     }
+    sync_dir(parent);
 
     Ok(backup)
+}
+
+/// Every file under `dir` is on disk after this, and its directories too.
+fn sync_tree(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_tree(&entry.path())?;
+        } else {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    sync_dir(dir);
+    Ok(())
+}
+
+/// The names in `dir`. Not every filesystem can do this for a directory, and
+/// one that cannot writes them with the files.
+fn sync_dir(dir: &Path) {
+    let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
 }
 
 /// Infix of the backup directories [`unpack`] leaves beside a sidecar:
@@ -402,8 +443,8 @@ fn unpack_into(bundle: &[u8], scratch: &Path, max_unpacked: u64) -> io::Result<(
 /// entries on unpack (see its crate-level `# Security` docs), but that's
 /// "silently drop the bad entry and keep going" — this is a fail-closed
 /// check that rejects the whole bundle instead, before anything is written
-/// to disk.
-fn validate_bundle(bundle: &[u8], max_unpacked: u64) -> io::Result<()> {
+/// to disk. Returns the bytes it declares.
+fn validate_bundle(bundle: &[u8], max_unpacked: u64) -> io::Result<u64> {
     let mut archive = open_archive(bundle, max_unpacked);
     let entries = archive.entries()?;
     let mut declared: u64 = 0;
@@ -431,7 +472,14 @@ fn validate_bundle(bundle: &[u8], max_unpacked: u64) -> io::Result<()> {
             ));
         }
     }
-    Ok(())
+    Ok(declared)
+}
+
+/// How many bytes `bundle` unpacks to. An error is the bundle's own fault,
+/// whatever this Kindle has room for: it is damaged, over
+/// [`MAX_UNPACKED_BYTES`], or holds what no sidecar holds.
+pub fn unpacked_size(bundle: &[u8]) -> io::Result<u64> {
+    validate_bundle(bundle, MAX_UNPACKED_BYTES)
 }
 
 /// A relative path with no `..`/root/prefix component — i.e. one that,
@@ -452,6 +500,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kindled-sdr-{tag}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_brought_to_disk_leaves_the_sidecar_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root opens a file whatever its mode says.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = temp_dir("sync");
+        let sdr = root.join("Book.sdr");
+        fs::create_dir_all(sdr.join("deep")).unwrap();
+        fs::write(sdr.join("deep/Book.azw3r"), b"theirs").unwrap();
+        let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
+        fs::write(sdr.join("deep/Book.azw3r"), b"ours").unwrap();
+        let unpacked = unpack_prepared(&bundle, &sdr, MAX_UNPACKED_BYTES, &|files| {
+            // Out of reach for the sync that has to come before the rename.
+            fs::set_permissions(files.join("deep/Book.azw3r"), fs::Permissions::from_mode(0o000))
+        });
+        assert_eq!(unpacked.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(sdr.join("deep/Book.azw3r")).unwrap(), b"ours");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no scratch and no backup");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

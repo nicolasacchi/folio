@@ -2,16 +2,12 @@
 # sidecar directory and downloads the newest bundle across devices
 # (latest-modified-wins, as designed in the research notes).
 #
-# A reading state is one reader's (see ReadingState). A request says whose
-# with the optional header `X-Reader-Id: <user id>`, which a Kindle sends for
-# a book whose sidecar it holds for a named reader; without the header the
-# reader is the book's owner on the calling device (Delivery#owner), nobody
-# for a shared book. The header is taken at its word whether or not the
-# device's "Reader profiles" switch is on: the switch decides what the Kindle
-# shows, not whose data this is. A header that names no user is an error
-# (422, "unknown reader") and never falls back to the owner, so one reader's
-# sidecar cannot land on another's row.
+# A reading state is one reader's (see ReadingState); NamesReader says whose
+# a request is about. A header that names no user is an error, so one
+# reader's sidecar cannot land on another's row.
 class Api::V1::ReadingStatesController < Api::V1::BaseController
+  include NamesReader
+
   MAX_BUNDLE_BYTES = 20.megabytes
 
   # The newest bundle of the reader across devices; never another reader's.
@@ -61,24 +57,5 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
     ParseSidecarJob.perform_later(state.id)
 
     render json: { ok: true, mtime: state.content_mtime.to_i, sha256: state.sha256 }
-  end
-
-  private
-
-  def reader_id = request.headers["X-Reader-Id"]
-
-  # The user X-Reader-Id names; nil when it names nobody that exists.
-  def named_reader
-    return @named_reader if defined?(@named_reader)
-
-    @named_reader = reader_id.match?(ReaderProfiles::ID) ? User.find_by(id: reader_id.to_i) : nil
-  end
-
-  def reader_known? = reader_id.nil? || named_reader.present?
-
-  def reader_for(delivery) = reader_id.nil? ? delivery.owner : named_reader
-
-  def render_unknown_reader
-    render json: { error: "unknown reader" }, status: :unprocessable_content
   end
 end

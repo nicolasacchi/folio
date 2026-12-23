@@ -29,11 +29,13 @@ module Opds
 
     attr_reader :current_opds_user
 
-    # User.authenticate_by (has_secure_password, see app/models/user.rb) is
-    # the same method the web login form uses (SessionsController#create)
-    # and already runs a dummy bcrypt comparison when the email doesn't
-    # match anything, so a bad email and a bad password fail in the same
-    # amount of time — no separate constant-time handling needed here.
+    # User.authenticate_grown_up (app/models/user.rb) is the same method the
+    # web login form uses (SessionsController#create): a child cannot sign
+    # in here either, or the whole library would be theirs to download.
+    # The authenticate_by under it already runs a dummy bcrypt comparison
+    # when the email doesn't match anything, so a bad email and a bad
+    # password fail in the same amount of time — no separate constant-time
+    # handling needed here.
     def authenticate_opds_user!
       if auth_failure_throttled?
         response.set_header("Retry-After", AUTH_FAILURE_PERIOD.to_i.to_s)
@@ -42,7 +44,7 @@ module Opds
       end
 
       authenticate_or_request_with_http_basic(REALM) do |email, password|
-        @current_opds_user = User.authenticate_by(email_address: email, password: password)
+        @current_opds_user = User.authenticate_grown_up(email_address: email, password: password)
         record_auth_failure(email) unless @current_opds_user
         @current_opds_user.present?
       end

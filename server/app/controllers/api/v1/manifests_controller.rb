@@ -58,6 +58,17 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   #                       (Delivery#owner), null for a shared book or while
   #                       the switch is off.
   #
+  # Children (still version 4, optional for the reader; see ChildCatalog):
+  #   readers[].child   — true for a child: the Kindle then shows only the
+  #                       books that name them in home.children.
+  #   items[].home.children — the ids of the children whose catalog holds the
+  #                       book, [] for none. Left out while the "Reader
+  #                       profiles" switch is off.
+  #   leave_code        — SHA-256 (hex) of the four digits that leave a child's
+  #                       profile on this Kindle (Device#leave_code_digest);
+  #                       null when none are asked for, and while the switch is
+  #                       off.
+  #
   # Reader positions (still version 4, optional for the reader). A reading
   # state is one reader's (see ReadingState), so every member about reading
   # says whose it is:
@@ -82,6 +93,20 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   #                       position in the web reader. A reader with neither
   #                       is not listed; the owner is, like anybody else.
   #                       Left out while the switch is off.
+  #
+  # The website's place (still version 4, optional for the reader; see
+  # Reader::WebPlace):
+  #   items[].resume    — { "<reader id>": { position, length, percent, at,
+  #                       exact, sha256 } }: where each reader left the book
+  #                       on the website, as a byte offset into the text of
+  #                       exactly this item's file (sha256 is the item's),
+  #                       the length of that text, the percent the website
+  #                       shows and when it was saved. exact is false when
+  #                       the page itself was not found and the offset only
+  #                       goes by the percentage. A reader whose place is not
+  #                       worked out for this file is not listed. Left out
+  #                       while the "Reader profiles" switch is off, and for a
+  #                       daemon that did not report the feature `resume`.
   MANIFEST_VERSION = 4
 
   # Cover generations (libvips runs) allowed in one manifest request; cached
@@ -109,10 +134,15 @@ class Api::V1::ManifestsController < Api::V1::BaseController
     # device, the device's main user's for a shared book.
     @home_readers = deliveries.to_h { |delivery| [ delivery.book_id, delivery.user_id || current_device.main_user_id ] }
     @reader_profiles = current_device.reader_profiles?
+    @children_by_book = ChildCatalog.children_by_book(books.map(&:id)) if @reader_profiles
     # Their positions, in one query for all books, by book and then by user;
     # with reader profiles on, everybody's (home.readers lists each reader's
     # own).
-    web_positions = ReaderPosition.where(book_id: books.map(&:id)).select(:book_id, :user_id, :percent, :updated_at)
+    @resume = @reader_profiles && current_device.resumes?
+    web_positions = ReaderPosition.where(book_id: books.map(&:id)).select(
+      :id, :book_id, :user_id, :variant, :percent, :updated_at,
+      :kindle_position, :kindle_length, :kindle_exact, :kindle_sha256, :kindle_located_for
+    )
     web_positions = web_positions.where(user_id: @home_readers.values.compact.uniq) unless @reader_profiles
     @web_positions = web_positions.group_by(&:book_id).transform_values { |list| list.group_by(&:user_id) }
 
@@ -171,6 +201,7 @@ class Api::V1::ManifestsController < Api::V1::BaseController
         home: home_summary(book, delivery)
       }
       item[:reading_states] = reading_state_summaries(book) if @reader_profiles
+      item[:resume] = resume_offers(book, file, sha256) if @resume
       item
     end
 
@@ -205,6 +236,15 @@ class Api::V1::ManifestsController < Api::V1::BaseController
     end
   end
 
+  # Each reader's place on the website in the file with +sha256+, by reader
+  # id. One not worked out yet for the book's Kindle file is asked for here:
+  # it is on a later poll.
+  def resume_offers(book, file, sha256)
+    places = @web_positions.fetch(book.id, {}).values.flatten.select { |place| place.variant == Reader::WebPlace::VARIANT }
+    places.each { |place| LocateWebPositionJob.request(place) if Reader::WebPlace.stale?(place, file.delivery_sha256) }
+    places.to_h { |place| [ place.user_id.to_s, Reader::WebPlace.offer(place, sha256: sha256) ] }.compact
+  end
+
   def offered_states(book)
     book.reading_states.reject { |s| @hidden_state_devices.include?(s.device_id) }
   end
@@ -233,7 +273,10 @@ class Api::V1::ManifestsController < Api::V1::BaseController
       cover_large: cover_large,
       reader: @reader_profiles && delivery.user_id ? delivery.user_id.to_s : nil
     }
-    home[:readers] = home_readers_summary(states, web) if @reader_profiles
+    if @reader_profiles
+      home[:readers] = home_readers_summary(states, web)
+      home[:children] = @children_by_book.fetch(book.id, [])
+    end
     home
   end
 

@@ -1,0 +1,25 @@
+<%# What each child's Kindle catalog does with this book, and the parent's say
+    in it (see ChildCatalog). Only drawn where a reader is a child.
+
+    Locals: book, marks (this book's ChildBook rows by user id). %>
+<% if children.any? %>
+  <div class="child-standings">
+    <% children.each do |child| %>
+      <% mark = marks[child.id] %>
+      <% standing = ChildCatalog.standing(child, book, mark) %>
+      <div class="action-row">
+        <span class="small"><b><%= child.name %></b>: <%= child_standing_text(standing, book) %></span>
+        <% if mark %>
+          <%= button_to "Undo", child_book_path(mark), method: :delete, class: "btn btn--quiet",
+                "aria-label": "Undo what was said about this book for #{child.name}" %>
+        <% elsif standing %>
+          <%= button_to "Hide from #{child.name}", child_books_path(user_id: child.id, book_id: book.id, allowed: false),
+                class: "btn btn--quiet" %>
+        <% else %>
+          <%= button_to "Show to #{child.name}", child_books_path(user_id: child.id, book_id: book.id, allowed: true),
+                class: "btn btn--quiet" %>
+        <% end %>
+      </div>
+    <% end %>
+  </div>
+<% end %>

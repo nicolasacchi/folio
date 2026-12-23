@@ -32,6 +32,24 @@ RSpec.describe KindleWritebackJob do
     expect(Reader::KindleWriteback).to have_received(:call).with(hash_including(book: book, offset: expected_offset))
   end
 
+  it "counts in the half of the file that the bookmark it continues counts in" do
+    mobi6 = "<html><head><guide></guide></head>#{novel}</html>"
+    kindle_text_file(book, kf8: novel, mobi6: mobi6)
+    create(:reader_position, book: book, user: user, context: page_at(120))
+    state = create(:reading_state, book: book, device: create(:device), user: user, sidecar_files: [ "Book.azw3f", "Book.azw3r" ])
+    offsets = []
+    allow(Reader::KindleWriteback).to receive(:call) do |offset:, **|
+      offsets << offset
+      Reader::KindleWriteback::Result.new(written: true, reason: nil)
+    end
+
+    described_class.perform_now(book.id, user.id)
+    state.update!(sidecar_files: [ "Book.mbs" ])
+    described_class.perform_now(book.id, user.id)
+
+    expect(offsets).to eq([ offset_of(novel, 120), offset_of(mobi6, 120) ])
+  end
+
   it "does nothing when the reader position is gone" do
     expect(Reader::KindleWriteback).not_to receive(:call)
 

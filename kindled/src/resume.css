@@ -1,0 +1,9 @@
+.qs{flex:0 0 auto}
+.qs h1{font:bold 32px/38px serif}
+.qs p{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin:10px 0 28px;font:italic 20px/26px serif;overflow-wrap:break-word;word-break:break-word}
+.qs form{margin-bottom:16px}
+.qs button{height:110px;padding:0 24px;border:2px solid #000}
+.qs button b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:bold 34px/40px serif}
+.qs button span{display:block;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:17px/22px sans-serif}
+.qs form:first-of-type button{background:#000;color:#fff}
+.qs a{display:block;height:56px;font:bold 17px/56px sans-serif;text-align:center;text-decoration:underline}

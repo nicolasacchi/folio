@@ -317,6 +317,8 @@ struct Seen {
 struct Sent {
     id: String,
     title: String,
+    /// The reader who sent it; empty without reader profiles.
+    u: String,
     at: i64,
 }
 
@@ -425,7 +427,7 @@ impl Inner {
         store_pending(self.sent.iter().map(|sent| sent.id.clone()).collect());
     }
 
-    fn push_sent(&mut self, id: &str, unix: i64) {
+    fn push_sent(&mut self, id: &str, u: &str, unix: i64) {
         let title = self
             .seen
             .iter()
@@ -436,6 +438,7 @@ impl Inner {
         self.sent.push(Sent {
             id: id.to_string(),
             title,
+            u: u.to_string(),
             at: unix,
         });
         while self.sent.len() > SENT_MAX {
@@ -621,7 +624,7 @@ impl Shared {
         let outcome = interpret_reply(answer.status, &reply);
         if outcome == Outcome::Done && job.kind == MutKind::Send {
             let unix = (self.clock.unix)();
-            self.lock().push_sent(&job.id, unix);
+            self.lock().push_sent(&job.id, &job.u, unix);
             (self.wake)();
         }
         outcome
@@ -848,15 +851,16 @@ impl Catalog {
         self.shared.lock().has_cover(id, sha)
     }
 
-    /// `(id, title)` of books sent from this Kindle that are not on it yet.
-    pub fn sent(&self, arrived: &dyn Fn(&str) -> bool) -> Vec<(String, String)> {
+    /// `(id, title, reader)` of books sent from this Kindle that are not on it
+    /// yet; the reader is the one who sent it, empty without reader profiles.
+    pub fn sent(&self, arrived: &dyn Fn(&str) -> bool) -> Vec<(String, String, String)> {
         let unix = (self.shared.clock.unix)();
         let mut inner = self.shared.lock();
         inner.prune_sent(unix, arrived);
         inner
             .sent
             .iter()
-            .map(|sent| (sent.id.clone(), sent.title.clone()))
+            .map(|sent| (sent.id.clone(), sent.title.clone(), sent.u.clone()))
             .collect()
     }
 
@@ -1521,7 +1525,7 @@ mod tests {
         assert!(rig.catalog.is_seen(&id));
         // The handler waits 50 ms and gives up; the mutation is still in the worker.
         assert_eq!(
-            rig.catalog.mutate(MutKind::Send, &id, None, Duration::from_millis(50)),
+            rig.catalog.mutate(MutKind::Send, &id, Some("5"), Duration::from_millis(50)),
             Mutated::Waiting
         );
         entered.recv_timeout(LONG).unwrap();
@@ -1543,6 +1547,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, id);
         assert!(!sent[0].1.is_empty() && sent[0].1 != "A book");
+        assert_eq!(sent[0].2, "5", "the reader who sent it");
         assert!(rig.woken.load(Ordering::SeqCst) >= 1, "the sync loop was woken");
     }
 
@@ -1686,12 +1691,12 @@ mod tests {
         let mut inner = Inner::default();
         let now = 1_797_000_000;
         for n in 0..25 {
-            inner.push_sent(&format!("{n:020x}"), now);
+            inner.push_sent(&format!("{n:020x}"), "", now);
         }
         assert_eq!(inner.sent.len(), SENT_MAX);
         assert_eq!(inner.sent[0].id, format!("{:020x}", 5));
         // Sending the same book again does not duplicate it.
-        inner.push_sent(&format!("{:020x}", 24), now);
+        inner.push_sent(&format!("{:020x}", 24), "", now);
         assert_eq!(inner.sent.len(), SENT_MAX);
         // Arrived books leave; so do old ones.
         let gone = format!("{:020x}", 6);
@@ -1710,14 +1715,14 @@ mod tests {
         EXPECT_UNTIL.store(0, Ordering::SeqCst);
         store_pending(Vec::new());
         assert!(!expecting());
-        inner.push_sent(ID, now);
+        inner.push_sent(ID, "", now);
         assert!(expecting());
         assert_eq!(EXPECT_UNTIL.load(Ordering::SeqCst), now + EXPECT_SECS);
         // An empty sent list releases the hold.
         inner.prune_sent(now, &|id| id == ID);
         assert!(!expecting());
         // And so does the end of the twenty minutes.
-        inner.push_sent(ID, now - EXPECT_SECS - 1);
+        inner.push_sent(ID, "", now - EXPECT_SECS - 1);
         assert!(!expecting());
         store_pending(Vec::new());
         EXPECT_UNTIL.store(0, Ordering::SeqCst);
@@ -1728,7 +1733,7 @@ mod tests {
         let _held = statics();
         let mut inner = Inner::default();
         let now = unix_now();
-        inner.push_sent(ID, now);
+        inner.push_sent(ID, "", now);
         assert!(expecting());
         // A pass that placed some other book changes nothing.
         arrived(&|id| id == "ffffffffffffffffffff");

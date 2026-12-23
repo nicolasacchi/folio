@@ -16,12 +16,12 @@ RSpec.describe RefreshReaderPicksJob do
     create(:book_file, book: pick, format: "azw3")
     ReaderPosition.create!(book: seed, user: reader, percent: 20.0)
     allow(Library::Embeddings).to receive(:available?).and_return(true)
-    allow(Library::Embeddings).to receive(:nearest).with(book: seed, limit: KindleCatalog::Picks::NEIGHBOURS)
-      .and_return([ [ pick.id, 0.1 ] ])
+    allow(Library::Embeddings).to receive(:nearest)
+      .with(book: seed, limit: KindleCatalog::Picks::NEIGHBOURS, among: nil).and_return([ [ pick.id, 0.1 ] ])
 
     described_class.perform_now(reader.id)
 
-    expect(KindleCatalog::Picks.books(reader, create(:device))).to eq([ pick ])
+    expect(KindleCatalog::Picks.books(KindleCatalog::Audience.new(reader), create(:device))).to eq([ pick ])
   end
 
   it "does nothing for a user who is gone" do

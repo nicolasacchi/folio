@@ -145,6 +145,15 @@ pub struct Manifest {
     /// The reader whose Home it is until somebody chooses on the Kindle.
     #[serde(default, deserialize_with = "lenient_reader_id")]
     pub default_reader: Option<String>,
+    /// The digest of the code that leads from a child's profile to a
+    /// grown-up's (see `home_cache::leave_code_digest`). `None` from an older
+    /// server, without a code, and for anything that is no digest.
+    #[serde(default, deserialize_with = "lenient_leave_code")]
+    pub leave_code: Option<String>,
+    /// The device's clock (unix seconds) when this manifest arrived: what
+    /// `generated_at` is compared with by whoever reads it later in the pass.
+    #[serde(skip)]
+    pub received_at: Option<i64>,
 }
 
 impl Manifest {
@@ -205,6 +214,59 @@ pub struct ManifestItem {
     /// number did not change, so a 0.3.x daemon ignores it).
     #[serde(default, deserialize_with = "lenient_home")]
     pub home: Option<HomeInfo>,
+    /// Where each reader left this book on the website, by reader id (an
+    /// optional addition to manifest v4, sent only to a device that reports
+    /// the feature `resume`). Empty for any shape this build cannot read.
+    #[serde(default, deserialize_with = "lenient_resume")]
+    pub resume: BTreeMap<String, ResumeOffer>,
+}
+
+/// The page a reader left a book on at the website, as a place in the file
+/// this Kindle holds: the member of `items[].resume`, the answer of
+/// [`Client::resume`], and the shape `library.json` keeps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumeOffer {
+    /// The byte of the book's text that page begins at, and how many bytes
+    /// the text has.
+    pub position: u64,
+    pub length: u64,
+    /// The percent the website shows.
+    pub percent: f64,
+    /// When they were there, unix seconds.
+    pub at: i64,
+    /// False: the page was not found by its words, only by how far it is.
+    pub exact: bool,
+    /// The file all of this is about (`items[].sha256`).
+    pub sha256: String,
+}
+
+/// An offer that can be used, or `None`: another shape, a page outside the
+/// text, a percent that is none.
+fn resume_from(value: serde_json::Value) -> Option<ResumeOffer> {
+    // Only an object: serde would also read an array as the fields.
+    let offer = value
+        .is_object()
+        .then(|| serde_json::from_value::<ResumeOffer>(value).ok())??;
+    let whole = offer.position < offer.length
+        && (0.0..=100.0).contains(&offer.percent)
+        && offer.at > 0
+        && crate::home_page::valid_sha(&offer.sha256);
+    whole.then_some(offer)
+}
+
+/// Like `lenient_home`: whatever is no offer is left out, and never fails the
+/// manifest.
+fn lenient_resume<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ResumeOffer>, D::Error> {
+    let serde_json::Value::Object(entries) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter(|(id, _)| valid_reader_id(id))
+        .filter_map(|(id, value)| Some((id, resume_from(value)?)))
+        .collect())
 }
 
 /// Folio Home data of one item. Every member is optional.
@@ -232,6 +294,11 @@ pub struct HomeInfo {
     /// this build cannot read.
     #[serde(default, deserialize_with = "lenient_reader_progress")]
     pub readers: BTreeMap<String, ReaderProgress>,
+    /// The children this book suits, by reader id. Empty from an older
+    /// server, for a book that is for no child, and for any shape this build
+    /// cannot read: a child is then not shown the book.
+    #[serde(default, deserialize_with = "lenient_reader_ids")]
+    pub children: Vec<String>,
 }
 
 /// One reader's own progress in one book: the member of `home.readers` in
@@ -323,6 +390,10 @@ pub struct Reader {
     /// One highlight of the day from this reader's notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<Quote>,
+    /// A child: Folio Home and the catalog show them only the books that suit
+    /// them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub child: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +465,10 @@ fn reader_from(value: &serde_json::Value) -> Option<Reader> {
         week_minutes: stat("week_minutes"),
         finished_year: stat("finished_year"),
         quote,
+        child: value
+            .get("child")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -432,6 +507,33 @@ fn lenient_reader_id<'de, D: serde::Deserializer<'de>>(
     Ok(value
         .as_str()
         .filter(|id| valid_reader_id(id))
+        .map(str::to_string))
+}
+
+/// The reader ids of a list; whatever is not a reader id is left out, and
+/// anything that is not a list is nobody.
+fn lenient_reader_ids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|id| valid_reader_id(id))
+        .map(str::to_string)
+        .collect())
+}
+
+/// A SHA-256 in lower-case hex, or `None` for `null` and everything else.
+fn lenient_leave_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .filter(|digest| crate::home_page::valid_sha(digest))
         .map(str::to_string))
 }
 
@@ -715,7 +817,12 @@ impl<'a> Client<'a> {
             let (status, body) =
                 exchange(self.get("/api/v1/manifest"), MAX_MANIFEST_BYTES, "/api/v1/manifest")?;
             expect_ok(status, "/api/v1/manifest")?;
-            serde_json::from_slice(&body)
+            let received_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|since| i64::try_from(since.as_secs()).ok());
+            serde_json::from_slice::<Manifest>(&body)
+                .map(|manifest| Manifest { received_at, ..manifest })
                 .map_err(|e| ApiError::Http(format!("manifest parse: {e}")))
         })
     }
@@ -1127,6 +1234,26 @@ impl<'a> Client<'a> {
         Ok(Some(body))
     }
 
+    /// Where `reader` left the book on the website, asked right before it is
+    /// opened: one attempt, and no longer than `timeout_secs`. `Ok(None)`:
+    /// Folio has no page to offer. A server without the endpoint is a 404.
+    pub fn resume(
+        &self,
+        book_id: &str,
+        reader: &str,
+        timeout_secs: u64,
+    ) -> Result<Option<ResumeOffer>, ApiError> {
+        let path = format!("/api/v1/books/{book_id}/resume");
+        let request = self
+            .get(&path)
+            .with_header(READER_HEADER, reader)
+            .with_timeout(timeout_secs);
+        let (status, body) = exchange(request, MAX_SMALL_BYTES, &path)?;
+        expect_ok(status, &path)?;
+        let mut answer = confirmed_json(&body, &path)?;
+        Ok(answer.get_mut("resume").map(serde_json::Value::take).and_then(resume_from))
+    }
+
     /// Uploads the `.sdr` bundle, replacing whatever the server has for this
     /// book — safe to retry (same bytes, same mtime). A 2xx only counts when
     /// the answer says `"ok": true` and its `sha256` equals the SHA-256 of
@@ -1446,6 +1573,7 @@ mod tests {
             reading_state: None,
             reading_states: BTreeMap::new(),
             home: None,
+            resume: BTreeMap::new(),
         };
 
         let got = Client::new(&config).download_book_part(&item, &destination).unwrap();
@@ -1528,6 +1656,7 @@ mod tests {
                         text: "A highlight from this reader's notes.".into(),
                         title: "Stoner".into()
                     }),
+                    child: false,
                 },
                 Reader {
                     id: "2".into(),
@@ -1536,9 +1665,52 @@ mod tests {
                     week_minutes: None,
                     finished_year: None,
                     quote: None,
+                    child: false,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_child_and_the_code_are_read_only_when_they_are_what_they_should_be() {
+        let digest = "a".repeat(64);
+        let manifest = manifest_with(&format!(
+            r#", "readers": [
+                {{"id": "1", "name": "Nicola", "child": false}},
+                {{"id": "5", "name": "Egon", "child": true}},
+                {{"id": "6", "name": "Elmer", "child": "yes"}}
+            ], "leave_code": "{digest}""#
+        ));
+        let children: Vec<bool> = manifest.readers.iter().map(|reader| reader.child).collect();
+        assert_eq!(children, [false, true, false]);
+        assert_eq!(manifest.leave_code.as_deref(), Some(digest.as_str()));
+        // Never the code itself, and never a digest this build cannot compare.
+        for bad in ["null", "4711", r#""4711""#, "[]", &format!("\"{}\"", "A".repeat(64))] {
+            let manifest = manifest_with(&format!(", \"leave_code\": {bad}, \"paused\": true"));
+            assert_eq!(manifest.leave_code, None, "{bad}");
+            assert!(manifest.paused, "{bad}");
+        }
+        assert_eq!(manifest_with("").leave_code, None);
+    }
+
+    #[test]
+    fn a_book_suits_only_the_children_its_list_names() {
+        let children = |list: &str| {
+            manifest_with_home(&format!(
+                ", \"home\": {{\"progress_percent\": 42.5, \"children\": {list}}}"
+            ))
+            .items[0]
+                .home
+                .clone()
+                .expect("the rest of home is read as ever")
+                .children
+        };
+        assert_eq!(children(r#"["5", "7"]"#), ["5", "7"]);
+        assert_eq!(children(r#"["x", 5, "", null, "7"]"#), ["7"]);
+        for nobody in ["[]", "null", "\"5\"", "5", r#"{"5": true}"#] {
+            assert!(children(nobody).is_empty(), "{nobody}");
+        }
+        assert!(manifest_with_home("").items[1].home.as_ref().unwrap().children.is_empty());
     }
 
     #[test]
@@ -1790,7 +1962,8 @@ mod tests {
                 cover: None,
                 cover_large: None,
                 reader: None,
-                readers: BTreeMap::new()
+                readers: BTreeMap::new(),
+                children: vec![]
             })
         );
 
@@ -1828,6 +2001,81 @@ mod tests {
             more.items[0].home.as_ref().and_then(|h| h.progress_percent),
             Some(1.0)
         );
+    }
+
+    /// An offer as Folio writes it, with one member replaced.
+    fn offer_with(member: &str, value: serde_json::Value) -> serde_json::Value {
+        let mut offer = serde_json::json!({
+            "position": 36750, "length": 108211, "percent": 34, "at": 1_798_000_000,
+            "exact": true, "sha256": "a".repeat(64)
+        });
+        offer[member] = value;
+        offer
+    }
+
+    #[test]
+    fn the_websites_pages_are_read_by_reader_and_a_strange_one_is_left_out() {
+        let offers = |resume: serde_json::Value| {
+            manifest_with_home(&format!(", \"resume\": {resume}")).items[0].resume.clone()
+        };
+        assert!(manifest_with_home("").items[0].resume.is_empty(), "an older server");
+        let whole = offer_with("exact", serde_json::json!(false));
+        let read = offers(serde_json::json!({ "2": whole, "x": whole }));
+        assert_eq!(read.len(), 1);
+        assert_eq!(
+            read["2"],
+            ResumeOffer {
+                position: 36750,
+                length: 108_211,
+                percent: 34.0,
+                at: 1_798_000_000,
+                exact: false,
+                sha256: "a".repeat(64),
+            }
+        );
+        for (member, value) in [
+            ("position", serde_json::json!(-1)),
+            ("position", serde_json::json!(108_211)),
+            ("percent", serde_json::json!(101)),
+            ("percent", serde_json::json!("34")),
+            ("at", serde_json::json!(0)),
+            ("exact", serde_json::json!(null)),
+            ("sha256", serde_json::json!("abc")),
+        ] {
+            let strange = offer_with(member, value);
+            let read = offers(serde_json::json!({ "1": whole, "2": strange }));
+            assert!(read.contains_key("1") && !read.contains_key("2"), "{member}: {strange}");
+        }
+        for other in [serde_json::json!(null), serde_json::json!([1]), serde_json::json!("x")] {
+            assert!(offers(other).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_question_where_a_reader_is_names_them_and_understands_every_answer() {
+        let dir = std::env::temp_dir();
+        let ask = |status: &str, body: Vec<u8>| {
+            let (port, head) = one_answer(status, body);
+            let config = Config::defaults(&format!("http://127.0.0.1:{port}"), &dir, &dir);
+            let answer = Client::new(&config).resume("a", "2", 5);
+            (answer, head.recv().unwrap().to_lowercase())
+        };
+        let offer = offer_with("percent", serde_json::json!(34.5));
+        let body = serde_json::json!({ "ok": true, "v": 1, "resume": offer }).to_string();
+        let (answer, head) = ask("200 OK", body.into_bytes());
+        assert_eq!(answer.unwrap().unwrap().percent, 34.5);
+        assert!(head.starts_with("get /api/v1/books/a/resume "), "{head}");
+        assert!(head.contains("x-reader-id: 2"), "{head}");
+        let (answer, _) = ask("200 OK", br#"{"ok":true,"v":1,"resume":null}"#.to_vec());
+        assert_eq!(answer.unwrap(), None);
+        // An older server, a reader it does not know, a proxy's own page.
+        for (status, body) in [
+            ("404 Not Found", br#"{"error":"not found"}"#.as_slice()),
+            ("422 Unprocessable Content", br#"{"error":"unknown reader"}"#.as_slice()),
+            ("200 OK", b"<html></html>".as_slice()),
+        ] {
+            assert!(ask(status, body.to_vec()).0.is_err(), "{status}");
+        }
     }
 
     #[test]
@@ -2059,6 +2307,7 @@ mod tests {
             reading_state: None,
             reading_states: BTreeMap::new(),
             home: None,
+            resume: BTreeMap::new(),
         };
         let result = Client::new(&config).download_book_part(&item, &documents.join("T.azw3"));
         assert!(result.is_err());
@@ -2203,6 +2452,7 @@ mod tests {
             reading_state: None,
             reading_states: BTreeMap::new(),
             home: None,
+            resume: BTreeMap::new(),
         }
     }
 

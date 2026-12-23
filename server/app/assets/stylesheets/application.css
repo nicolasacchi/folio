@@ -919,6 +919,16 @@ a.stamp:hover { border-color: var(--accent); }
 
 .inline-user-form { display: flex; gap: .5rem; align-items: center; margin: 0; }
 .inline-user-form input[type="password"], .inline-user-form input[type="text"] { width: 10rem; }
+/* What a child sees: opens under the row's own fields, across its width. */
+.child-shelves { flex: 1 0 100%; }
+.child-shelves summary { cursor: pointer; }
+.child-shelves label { display: inline-block; margin: .3rem 1rem 0 0; }
+.child-shelves > a { display: block; margin-top: .6rem; }
+
+/* What a book, or a whole author or series, is to each child. */
+.child-standings { margin-top: 1rem; }
+.child-standings .action-row { margin-top: .3rem; }
+.child-offer { margin: 0 0 1rem; }
 
 /* Reading history: year heatmap + progress sparkline (inline SVG). */
 .heatmap-wrap { overflow-x: auto; margin: 0 0 .5rem; }

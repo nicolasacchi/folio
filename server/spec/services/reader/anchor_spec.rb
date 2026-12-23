@@ -3,9 +3,8 @@ require "rails_helper"
 RSpec.describe Reader::Anchor do
   # A small multi-paragraph MOBI6 text with: HTML entities (&quot; &amp;
   # &#39;), a repeated phrase with divergent continuations (for
-  # disambiguation), a multibyte UTF-8 character (café), and two
-  # 8+-char-token sentences with typo/smart-quote variants for the
-  # fuzzy path.
+  # disambiguation), a multibyte UTF-8 character (café), and two last
+  # sentences the page on the website spells differently.
   let(:sentences) do
     [
       %(It was the best of times, it was the &quot;worst&quot; of times.),
@@ -84,18 +83,34 @@ RSpec.describe Reader::Anchor do
       expect(located_first).to eq(first_offset)
       expect(located_second).to eq(second_offset)
     end
+
+    it "does not guess when two passages fit equally" do
+      refrain = "And so it went on, day after day, until the bell rang."
+      twice = build_mobi_book_file("<p>Before.</p><p>#{refrain}</p><p>After.</p>" * 2)
+
+      expect(described_class.locate(twice, refrain)).to be_nil
+      expect(described_class.locate(twice, refrain, before: "Before.", after: "After.")).to be_nil
+    end
   end
 
-  describe "fuzzy fallback" do
-    it "locates a typo'd query via the rarest long token" do
-      typo_query = "It was a wonderfull afternoon by teh old brigde, quite unlike any other day."
-      # "afternoon" is untouched by the typos and is the query's only 8+-char token
-      expected = raw.index("It was a wonderful afternoon")
+  describe "a page whose text is not the Kindle's letter for letter" do
+    it "finds it by the pieces that are, when a word in the middle differs" do
+      page = "It was a wonderful afternoon by teh old bridge, quite unlike any other day."
 
-      # The window is anchored on the token's offset *within the query*, which
-      # drifts a little when an earlier word's typo changes its length — a
-      # few bytes off is expected for the fuzzy path (unlike the exact path).
-      expect(described_class.locate(book_file, typo_query)).to be_within(10).of(expected)
+      expect(described_class.locate(book_file, page, after: "It's a lovely afternoon, isn't it?"))
+        .to eq(raw.index("It was a wonderful afternoon"))
+    end
+
+    it "finds a passage across a paragraph break the EPUB writes without a space" do
+      expect(described_class.locate(book_file, "near an old oak.Later, Alice said"))
+        .to eq(raw.index("near an old oak"))
+    end
+
+    it "finds it whatever the spaces, soft hyphens, and way of writing an accent" do
+      accents = build_mobi_book_file("<p>Era gi&agrave; tardi.</p><p>Il caffe\u0300 di fronte&nbsp;&nbsp;chiudeva.</p>")
+      stored = Library::Mobi.raw_text(accents.absolute_path)
+
+      expect(described_class.locate(accents, "Il caff\u00E8 di fron\u00ADte chiudeva")).to eq(stored.index("Il caffe"))
     end
 
     it "tolerates smart-quote differences" do
@@ -110,6 +125,34 @@ RSpec.describe Reader::Anchor do
     end
   end
 
+  describe "the file and the half the Kindle reads" do
+    let(:book) { create(:book) }
+    let(:kf8) { novel }
+    let(:mobi6) { "<html><head><guide></guide></head><body>#{novel.gsub(/<p[^>]*>/, '<p width="1em" align="justify">')}</body></html>" }
+    let(:passage) { page_at(120)["exact"] }
+
+    it "finds the page in the KF8 half of a joint file whose MOBI6 half differs" do
+      joint = kindle_text_file(book, kf8: kf8, mobi6: mobi6)
+      expect(offset_of(mobi6, 120)).to be > offset_of(kf8, 120) + 1000
+
+      expect(described_class.locate(joint, passage, half: :kf8)).to eq(offset_of(kf8, 120))
+      expect(described_class.locate(joint, passage, half: :mobi6)).to eq(offset_of(mobi6, 120))
+      # Told nothing, the half the Kindle's reader opens.
+      expect(described_class.locate(joint, passage)).to eq(offset_of(kf8, 120))
+      expect(described_class.snippet_at(joint, offset_of(kf8, 120), half: :kf8)[:exact]).to start_with("Paragraph 120 began")
+    end
+
+    it "looks in the copy the Kindle was given, not in the file it was made from" do
+      file = kindle_text_file(book, kf8: mobi6)
+      copy = Library::KindlePrep.root.join("#{book.public_id}.mobi")
+      MobiFixture.write_with_halves(copy, kf8: kf8, mobi6: mobi6)
+      file.update!(prepared_path: copy.relative_path_from(Library.base_root).to_s, prepared_sha256: Library.sha256(copy),
+                   prepared_source_sha256: file.sha256)
+
+      expect(described_class.locate(file, passage, half: :kf8)).to eq(offset_of(kf8, 120))
+    end
+  end
+
   describe "disk cache" do
     it "caches the offset map on disk, keyed by the book_file's sha256, and reuses it" do
       cache_path = described_class.cache_path(book_file.sha256)
@@ -120,6 +163,27 @@ RSpec.describe Reader::Anchor do
       2.times { described_class.snippet_at(book_file, 0) }
 
       expect(File).to exist(cache_path)
+    end
+
+    it "finds the same places from the stored map as from the book" do
+      page = "smiled at the café by the seashore"
+      looks = Array.new(2) { [ described_class.locate(book_file, page), described_class.snippet_at(book_file, raw.index("Alice")) ] }
+
+      expect(looks.first.first).to eq(raw.index("smiled at the caf\u00E9 by the seashore".b))
+      expect(looks.last).to eq(looks.first)
+    end
+
+    it "builds the map again when the stored one cannot be read" do
+      cache_path = described_class.cache_path(book_file.sha256)
+      expected = described_class.locate(book_file, "quite unlike any other day")
+      whole = File.binread(cache_path)
+
+      [ "", "not a map of any book", whole[0...-1] ].each do |damaged|
+        File.binwrite(cache_path, damaged)
+
+        expect(described_class.locate(book_file, "quite unlike any other day")).to eq(expected)
+        expect(File.binread(cache_path)).to eq(whole)
+      end
     end
   end
 end

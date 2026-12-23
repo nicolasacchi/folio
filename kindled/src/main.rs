@@ -38,12 +38,14 @@ mod home_cache;
 mod home_http;
 mod home_page;
 mod home_watch;
+mod krds;
 mod lastsync;
 mod launcher;
 mod lipc;
 mod lock;
 mod plan;
 mod positions;
+mod resume;
 mod screen;
 mod sdr;
 mod signals;
@@ -539,6 +541,18 @@ fn startup_notice(config: &Config) -> Vec<String> {
     };
     let mut lines = vec![first, lipc.to_string(), hardening, home_line, positions_line];
     // Said only when switched on.
+    if config.resume {
+        lines.push(if config.positions && config.home && config.lipc {
+            "resume: ENABLED (RESUME=1) — with two or more readers, a book opens where its reader \
+             left it on the website: the page in the reader's own position file is changed right \
+             before; a book delivered again gets its page and highlights back"
+                .to_string()
+        } else {
+            "resume: RESUME=1 — a book delivered again gets its page and highlights back; the \
+             website's page needs POSITIONS=1, HOME=1 and LIPC=1"
+                .to_string()
+        });
+    }
     if config.fullscreen {
         lines.push(match home::full_screen_needs(config) {
             None => format!(
@@ -554,7 +568,7 @@ fn startup_notice(config: &Config) -> Vec<String> {
     lines.push(
         format!(
             "features: AUTO_DOWNLOAD={} SDR_PUSH={} SDR_APPLY={} REMOVALS={} THUMBNAILS={} \
-             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}{}",
+             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}{}{}",
             u8::from(config.auto_download),
             u8::from(config.sdr_push),
             u8::from(config.sdr_apply),
@@ -565,6 +579,7 @@ fn startup_notice(config: &Config) -> Vec<String> {
             u8::from(config.home),
             u8::from(config.home_return),
             u8::from(config.positions),
+            if config.resume { " RESUME=1" } else { "" },
             if config.fullscreen { " FULLSCREEN=1" } else { "" }
         ),
     );
@@ -1399,6 +1414,14 @@ mod tests {
         assert!(on.contains("positions: ENABLED (POSITIONS=1)"), "{on}");
         assert!(on.contains("/positions"), "{on}");
         assert!(on.contains("HOME=1 HOME_RETURN=1 POSITIONS=1"), "{on}");
+
+        // The website's page: the same.
+        assert!(!off.contains("RESUME") && !off.contains("resume"), "{off}");
+        let alone = startup_notice(&load("RESUME=1")).join("\n");
+        assert!(alone.contains("the website's page needs POSITIONS=1, HOME=1 and LIPC=1"), "{alone}");
+        let on = startup_notice(&load("RESUME=1\nPOSITIONS=1\nHOME=1\nLIPC=1")).join("\n");
+        assert!(on.contains("resume: ENABLED (RESUME=1)"), "{on}");
+        assert!(on.contains("POSITIONS=1 RESUME=1"), "{on}");
 
         // Full screen: not a word while it is off, and what it needs or does
         // when it is on.

@@ -91,6 +91,7 @@
       <%= hidden_field_tag :category, @category if @category %>
       <%= hidden_field_tag :category_root, @category_root if @category_root %>
       <%= hidden_field_tag :reader, @reader.id if @reader %>
+      <%= hidden_field_tag :child, @child.id if @child %>
       <%= select_tag :sort,
             options_for_select([ [ "Recently added", "recent" ], [ "By title", "title" ], [ "By author", "author" ] ], @sort),
             onchange: "this.form.requestSubmit()", "aria-label": "Sort order" %>
@@ -172,7 +173,7 @@
                         external: @external.presence && "only", drmfree: @drm_free.presence && "download available",
                         year: @year, language: @language, added: @added,
                         category: @category, category_root: @category_root,
-                        reader: @reader&.name }.compact %>
+                        reader: @reader&.name, child: @child&.name }.compact %>
   <% if active_filters.any? %>
     <p class="chips">
       <% active_filters.each do |key, value| %>
@@ -182,6 +183,24 @@
         <% end %>
       <% end %>
     </p>
+  <% end %>
+
+  <% if @child %>
+    <p class="small muted">What <%= @child.name %> finds in the catalog on the Kindle. Open a book to hide it from them.</p>
+  <% end %>
+
+  <% if @showable %>
+    <div class="action-row child-offer">
+      <span class="small"><%= pluralize(@total, "book") %> <%= @showable[:names].key?(:author) ? "by this author" : "in this series" %></span>
+      <% @showable[:seen].each do |child, seen| %>
+        <% if seen < @total %>
+          <%= button_to "Show #{"all " if @total > 1}#{@total} to #{child.name}",
+                child_books_path(@showable[:names].merge(user_id: child.id, allowed: true)), class: "btn btn--quiet" %>
+        <% else %>
+          <span class="small muted"><%= child.name %> sees <%= @total == 1 ? "it" : "them all" %></span>
+        <% end %>
+      <% end %>
+    </div>
   <% end %>
 
   <% if @currently_reading.present? %>

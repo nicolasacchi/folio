@@ -18,8 +18,9 @@ RSpec.describe FailedJobs do
     it "groups the failures by kind of job, the last kind to fail first, with the newest error's first line" do
       dune = create(:book, title: "Dune")
       emma = create(:book, title: "Emma")
+      last_failure = 2.days.ago.change(usec: 0)
       fail_job(IndexBookJob.new(emma.id), at: 3.days.ago)
-      fail_job(IndexBookJob.new(dune.id), at: 2.days.ago,
+      fail_job(IndexBookJob.new(dune.id), at: last_failure,
                                           error: RuntimeError.new("\ndatabase is locked\nin line 12"))
       fail_job(EnrichBookJob.new(dune.id), at: 1.day.ago)
 
@@ -28,7 +29,7 @@ RSpec.describe FailedJobs do
       expect(enrichment).to have_attributes(job_class: "EnrichBookJob", count: 1, books: [ dune ])
       expect(indexing).to have_attributes(job_class: "IndexBookJob", count: 2, error: "database is locked",
                                           books: [ dune, emma ])
-      expect(indexing.last_failed_at).to be_within(1.second).of(2.days.ago)
+      expect(indexing.last_failed_at).to eq(last_failure)
     end
 
     it "finds the book behind a conversion, a Kindle's reading state and an upload meant for a book" do

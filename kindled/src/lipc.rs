@@ -31,6 +31,7 @@
 //!     (leave Folio for the Kindle's own home screen)
 //! Reader positions (POSITIONS=1) ask `activeApp` once more, before the
 //! sidecar of a book is swapped: not while the reader application is in front.
+//! So does the website's page (RESUME=1), before it is written into one.
 //! Verified on a Paperwhite 12 (firmware 5.18.5.0.1) by hand on 2026-12-20,
 //! NOT yet from kindled: the staged rollout in the runbook confirms them.
 //!

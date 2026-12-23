@@ -36,6 +36,12 @@
 //! sidecar, just swapped in, looks old. And a book whose file is being
 //! replaced under a new name is marked for that time (`being_replaced`):
 //! Folio Home opens it for nobody until its old sidecar is dealt with.
+//!
+//! With `RESUME=1` a book that comes to the device without a sidecar gets the
+//! server's back between the verified download and the placing of its file
+//! (`restore_plan`): every reader's own while reader positions are in force.
+//! That only fills empty places, so it does not need `SDR_APPLY`, which
+//! replaces what is there.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -46,7 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::api::{self, ApiError, Client, DeviceSettings, Manifest, ManifestItem, Removal};
+use crate::api::{self, ApiError, Client, DeviceSettings, Manifest, ManifestItem, Reader, Removal};
 use crate::config::Config;
 use crate::device::{self, DeviceInfo};
 use crate::guard::{self, FirmwareGate};
@@ -996,7 +1002,8 @@ fn run_actions(
             continue;
         }
         let sdr_before = state.books.get(&item.id).map(|book| sdr::sdr_dir_for(&book.path));
-        let result = place_item(config, client, halt, state, item, report).and_then(|placed| {
+        let readers = manifest.readers.as_slice();
+        let result = place_item(config, client, halt, state, item, readers, report).and_then(|placed| {
             if !placed {
                 return Ok(());
             }
@@ -1845,8 +1852,11 @@ pub fn features(config: &Config) -> serde_json::Value {
         "auto_download": config.auto_download,
         "hardening": config.hardening && hardening::COMPILED,
         "home": config.home,
+        // Folio Home narrows a child's pages; there is no switch of its own.
+        "children": config.home,
         "catalog": config.catalog,
         "positions": config.positions,
+        "resume": config.resume,
         "fullscreen": config.fullscreen,
     })
 }
@@ -2138,12 +2148,14 @@ pub fn reading_state_plan(
 
 /// The file side of one item: download, replace or adopt the book.
 /// `Ok(true)` when the book is now on the device because of this call.
+/// `readers`: the reader profiles of the manifest.
 fn place_item(
     config: &Config,
     client: &Client,
     halt: &Halt,
     state: &mut State,
     item: &ManifestItem,
+    readers: &[Reader],
     report: &mut SyncReport,
 ) -> Result<bool, ApiError> {
     let book_state = state.books.get(&item.id).cloned();
@@ -2250,7 +2262,7 @@ fn place_item(
                 report.skip(&item.id, Skip::FilenameCollision);
                 return Ok(false);
             }
-            download_item(config, client, halt, state, item, &destination, book_state, report)?;
+            download_item(config, client, halt, state, item, readers, &destination, book_state, report)?;
             Ok(true)
         }
     }
@@ -2278,6 +2290,362 @@ fn finish_item(
     sync_reading_state(config, client, halt, state, item, report, apply_ok)
 }
 
+/// One sidecar that comes from the server with its book (`RESUME=1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restore {
+    /// Whose it is; `None`: the book's one state, without reader positions.
+    pub reader: Option<String>,
+    /// It goes beside the book; otherwise it is put aside for its reader.
+    pub live: bool,
+    /// When it was last written, and the hash the server announced.
+    pub mtime: u64,
+    pub sha256: Option<String>,
+}
+
+/// The sidecars a book that is about to be placed at `destination` gets back
+/// from the server: a book that was removed and is delivered again would
+/// otherwise open at its beginning, and the first sidecar the reader
+/// application writes there would replace what the server has. Only what is
+/// not here: the live one when there is none beside `destination`, and with
+/// reader positions in force one for every other reader who has none.
+///
+/// The live one is the holder's, and without a slot the owner's. In a shared
+/// book nobody holds it is the latest reader's, who is then its holder: only
+/// a book with a holder finds the sidecars that were put aside. Without
+/// reader positions, and in a shared book the server names nobody's own of, it
+/// is the book's one state. A book gets nothing while its slot is unsettled,
+/// or while there is a live sidecar and nothing says whose it is. A live
+/// sidecar beside the file that is being replaced (`book`: the book as the
+/// state has it) counts as there: it goes along ([`goes_along`]). Read-only;
+/// shared with the dry-run.
+pub fn restore_plan(
+    config: &Config,
+    readers: &[Reader],
+    item: &ManifestItem,
+    book: Option<&BookState>,
+    destination: &Path,
+) -> Vec<Restore> {
+    if !config.resume {
+        return Vec::new();
+    }
+    let Some(seen) = positions::current(config, &item.id) else {
+        return Vec::new();
+    };
+    let missing = !still_there(&sdr::sdr_dir_for(destination))
+        && goes_along(config, book, destination).is_none();
+    let known = |id: &str| readers.iter().any(|reader| reader.id == id);
+    let whole = |summary: &api::ReadingStateSummary, reader: Option<&str>, live: bool| Restore {
+        reader: reader.map(str::to_string),
+        live,
+        mtime: summary.mtime,
+        sha256: summary.sha256.clone(),
+    };
+    let one = |live: bool| item.reading_state.as_ref().filter(|_| live).map(|state| whole(state, None, true));
+    if !positions::in_force(config, readers.len()) {
+        // What a book has under positions while they are not in force belongs
+        // to readers this pass does not know.
+        return one(missing && seen.holder.is_none()).into_iter().collect();
+    }
+    let theirs: Vec<(&str, &api::ReadingStateSummary)> = item
+        .reading_states
+        .iter()
+        .filter(|(id, _)| known(id))
+        .map(|(id, state)| (id.as_str(), state))
+        .collect();
+    let owner = item.home.as_ref().and_then(|home| home.reader.as_deref()).filter(|id| known(id));
+    let latest = || {
+        let latest = theirs.iter().max_by_key(|(_, state)| state.mtime)?;
+        missing.then_some(latest.0)
+    };
+    let Some(holder) = seen.holder.as_deref().or(owner).or_else(latest) else {
+        return one(missing).into_iter().collect();
+    };
+    let gone = |id: &str| {
+        if id == holder {
+            missing
+        } else {
+            positions::stash_dir(config, &item.id, id).is_some_and(|dir| !still_there(&dir))
+        }
+    };
+    theirs
+        .iter()
+        .filter(|&&(id, _)| gone(id))
+        .map(|&(id, state)| whole(state, Some(id), id == holder))
+        .collect()
+}
+
+/// The live sidecar that goes along with its book to a new file name
+/// (`RESUME=1`): the one beside the file that `destination` replaces, when
+/// there is anything in it. A book replaced under its old name keeps its
+/// sidecar, and to its reader this is the same book. Shared with the dry-run.
+pub fn goes_along(config: &Config, book: Option<&BookState>, destination: &Path) -> Option<PathBuf> {
+    let old = &book.filter(|_| config.resume)?.path;
+    if old == destination
+        || !old.exists()
+        || same_file(old, destination)
+        || !is_contained(&config.document_dir, old)
+    {
+        return None;
+    }
+    let sidecar = sdr::sdr_dir_for(old);
+    let another = sidecar != sdr::sdr_dir_for(destination);
+    (another && sdr::latest_mtime(&sidecar).is_some()).then_some(sidecar)
+}
+
+/// Copies the live sidecar `old` beside `destination`, its files named after
+/// the new book, before the book is placed there. The original stays until
+/// the old file goes. The copy is made from what is on this Kindle and not
+/// from the server: what was uploaded a moment ago is in no manifest yet, and
+/// what the server refused is nowhere else. An error leaves everything as it
+/// is for the next pass, the old book included.
+///
+/// A sidecar under the new name is what an earlier pass was cut short after:
+/// it is replaced (and kept as a backup), unless it was read in since.
+fn copy_along(
+    config: &Config,
+    halt: &Halt,
+    item: &ManifestItem,
+    old: &Path,
+    destination: &Path,
+) -> Result<(), ApiError> {
+    let failed = |why: &str| {
+        ApiError::Io(std::io::Error::other(format!(
+            "{} cannot go along to the new file name yet: {why}",
+            old.display()
+        )))
+    };
+    let new = sdr::sdr_dir_for(destination);
+    let Some(local) = sdr::latest_mtime(old) else {
+        return Ok(());
+    };
+    if sdr::latest_mtime(&new).is_some_and(|there| there > local) {
+        return Ok(());
+    }
+    let (Some(from), Some(to)) = (
+        old.file_stem().and_then(|stem| stem.to_str()),
+        destination.file_stem().and_then(|stem| stem.to_str()),
+    ) else {
+        return Err(failed("its name is not readable"));
+    };
+    let Some(seen) = positions::current(config, &item.id) else {
+        return Err(failed("whose it is cannot be told"));
+    };
+    let whose = Whose::Live(seen.holder.as_deref());
+    let bundle = match pack_sidecar(config, halt, &item.id, old, local, whose)? {
+        Packed::Bundle(bundle) => bundle,
+        Packed::TooLarge => return Err(failed("it is over the bundle cap")),
+        Packed::Changed | Packed::Moved => return Err(failed("it changed just now")),
+    };
+    let _lock = sidecar_lock(halt)?;
+    if halt.now() {
+        return Err(ApiError::Interrupted);
+    }
+    let still = positions::current(config, &item.id).is_some_and(|now| now.holder == seen.holder);
+    if !still {
+        return Err(failed("the book was opened by another reader just now"));
+    }
+    let budget = unpack_budget(config).unwrap_or(0);
+    let backup = sdr::unpack_prepared(&bundle, &new, budget, &|files| {
+        positions::rename_stem(files, from, to);
+        set_dir_mtimes(files, local);
+        Ok(())
+    })?;
+    if let Some(backup) = backup {
+        sdr::prune_backups(&new, &backup);
+    }
+    logln!("the reading state of {:?} goes along to {}", item.title, new.display());
+    Ok(())
+}
+
+/// Carries out [`restore_plan`], while the verified download still waits
+/// under its partial name, so that nobody can open the book without its page.
+/// Everything is fetched before anything is written: an error (the server did
+/// not answer or has a newer bundle than the manifest announced, the sidecar
+/// lock is busy, the disk is full or fails) leaves the download where it is
+/// for the next pass: the first open would begin a new sidecar, and its upload
+/// would replace the server's. Only a bundle that can never be unpacked here,
+/// because it is damaged, too large or no sidecar of this firmware, is logged,
+/// and the book does without it.
+///
+/// The marks of what came back go into `book`: a restored sidecar is a copy of
+/// the server's and is not sent back.
+#[allow(clippy::too_many_arguments)]
+fn restore_sidecars(
+    config: &Config,
+    client: &Client,
+    halt: &Halt,
+    item: &ManifestItem,
+    readers: &[Reader],
+    previous: Option<&BookState>,
+    destination: &Path,
+    book: &mut BookState,
+    report: &mut SyncReport,
+) -> Result<(), ApiError> {
+    let mut fetched: Vec<(Restore, Vec<u8>)> = Vec::new();
+    for wanted in restore_plan(config, readers, item, previous, destination) {
+        if halt.now() {
+            return Err(ApiError::Interrupted);
+        }
+        if let Some(bundle) = fetch_restore(client, item, &wanted)? {
+            fetched.push((wanted, bundle));
+        }
+    }
+    if fetched.is_empty() {
+        return Ok(());
+    }
+    // Whose the live sidecar is has to be written down before anything is put
+    // aside: the way back to it leads through the slot.
+    if positions::in_force(config, readers.len()) {
+        let live = fetched.iter().find(|(wanted, _)| wanted.live);
+        let owner = item.home.as_ref().and_then(|home| home.reader.as_deref());
+        let holder = live
+            .and_then(|(wanted, _)| wanted.reader.as_deref())
+            .or_else(|| owner.filter(|owner| readers.iter().any(|reader| reader.id == *owner)));
+        if let Some(holder) = holder {
+            positions::name_owner(config, halt.sdr_lock, SDR_LOCK_WAIT, &|| halt.now(), &item.id, holder)?;
+        }
+    }
+    // The marks in the state may still be those of the reader who held the
+    // book at the last pass: they go with that reader's sidecar before the
+    // live one gets its own.
+    if let Some(seen) = positions::current(config, &item.id) {
+        book.follow_holder(seen.holder.as_deref(), seen.first.as_deref());
+    }
+    for (wanted, bundle) in &fetched {
+        if !place_restore(config, halt, item, destination, wanted, bundle)? {
+            continue;
+        }
+        let whose = wanted.reader.as_deref();
+        logln!(
+            "{:?} gets its reading state{} back before the book is placed",
+            item.title,
+            whose.map(|reader| format!(" of reader {reader}")).unwrap_or_default()
+        );
+        let marks = Marks { applied_sdr_mtime: wanted.mtime, ..Marks::default() };
+        match whose.filter(|_| !wanted.live) {
+            Some(reader) => {
+                book.slots.insert(reader.to_string(), marks);
+            }
+            None => book.set_marks(marks),
+        }
+        report.applied_states += 1;
+    }
+    Ok(())
+}
+
+/// The bundle of one sidecar of [`restore_sidecars`]. `None`: the server has
+/// none after all or will not hand it out.
+fn fetch_restore(
+    client: &Client,
+    item: &ManifestItem,
+    wanted: &Restore,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let bundle = match client.fetch_reading_state(&item.id, wanted.reader.as_deref()) {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return Ok(None),
+        Err(error) if error.is_definitive_rejection() || matches!(error, ApiError::TooLarge(_)) => {
+            logln!("{:?} does without a reading state of the server: {error}", item.title);
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let actual = api::hex(&sha2::Sha256::digest(&bundle));
+    if wanted.sha256.as_deref().is_some_and(|promised| !promised.eq_ignore_ascii_case(&actual)) {
+        return Err(ApiError::ChecksumMismatch {
+            expected: wanted.sha256.clone().unwrap_or_default(),
+            actual,
+        });
+    }
+    Ok(Some(bundle))
+}
+
+/// Unpacks it where it belongs, under the sidecar lock and only while nothing
+/// is there. `Ok(false)`: it was not taken; the log says why when that is the
+/// bundle's fault.
+fn place_restore(
+    config: &Config,
+    halt: &Halt,
+    item: &ManifestItem,
+    destination: &Path,
+    wanted: &Restore,
+    bundle: &[u8],
+) -> Result<bool, ApiError> {
+    let whose = wanted.reader.as_deref();
+    let Some(stem) = destination.file_stem().and_then(|stem| stem.to_str()) else {
+        return Ok(false);
+    };
+    let _lock = sidecar_lock(halt)?;
+    // The requests can take a while.
+    if halt.now() {
+        return Err(ApiError::Interrupted);
+    }
+    let useless = |error: std::io::Error| {
+        logln!("not restoring a reading state of {:?}: {error}", item.title);
+        Ok(false)
+    };
+    let size = match sdr::unpacked_size(bundle) {
+        Ok(size) => size,
+        Err(error) => return useless(error),
+    };
+    let budget = unpack_budget(config)
+        .ok_or_else(|| std::io::Error::other("the free space of the userstore is not known"))?;
+    if size > budget {
+        return Err(ApiError::Io(std::io::Error::other(format!(
+            "no room for the reading state of {:?} yet",
+            item.title
+        ))));
+    }
+    let unpack = |dir: &Path| -> std::io::Result<()> {
+        sdr::unpack_prepared(bundle, dir, budget, &|files| {
+            name_after(files, stem)?;
+            set_dir_mtimes(files, wanted.mtime);
+            Ok(())
+        })
+        .map(|_| ())
+    };
+    let restored = if wanted.live {
+        let dir = sdr::sdr_dir_for(destination);
+        let still = positions::current(config, &item.id)
+            .is_some_and(|now| now.holder.as_deref() == whose);
+        if !still || still_there(&dir) {
+            return Ok(false);
+        }
+        unpack(&dir).map(|()| true)
+    } else {
+        positions::restore_aside(config, &item.id, whose.unwrap_or(""), stem, &unpack)
+    };
+    restored.or_else(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData => useless(error),
+        _ => Err(ApiError::Io(error)),
+    })
+}
+
+/// Names the files of an unpacked sidecar after the book as it is called now.
+/// The one position file says what they were named after; a bundle without one
+/// is not a sidecar this firmware opens a book with.
+fn name_after(files: &Path, stem: &str) -> std::io::Result<()> {
+    let mut old: Vec<String> = Vec::new();
+    for entry in fs::read_dir(files)? {
+        let name = entry?.file_name().into_string().unwrap_or_default();
+        old.extend(name.strip_suffix(".azw3f").map(str::to_string));
+    }
+    let [old] = old.as_slice() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the bundle has no position file (.azw3f), or several",
+        ));
+    };
+    if old != stem {
+        positions::rename_stem(files, old, stem);
+    }
+    let named = fs::symlink_metadata(files.join(format!("{stem}.azw3f")));
+    if named.is_ok_and(|meta| meta.is_file()) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the bundle's files could not be named after the book"))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn download_item(
     config: &Config,
@@ -2285,6 +2653,7 @@ fn download_item(
     halt: &Halt,
     state: &mut State,
     item: &ManifestItem,
+    readers: &[Reader],
     destination: &Path,
     book_state: Option<BookState>,
     report: &mut SyncReport,
@@ -2401,10 +2770,11 @@ fn download_item(
                 return Err(error);
             }
         }
-        // The sidecar a server state was restored into is about to go; the
-        // new stem starts without one. Both watermarks restart too: the
+        // The sidecar a server state was restored into is about to go, and
+        // the new stem starts without one. Both watermarks restart too: the
         // newest server state may be this device's own push (just made), and
-        // it has to be restorable next to the new file.
+        // SDR_APPLY has to be able to bring it back next to the new file.
+        // With RESUME=1 the sidecar goes along below, and these marks with it.
         discarded_marks = Some(carried.marks());
         carried.applied_sdr_mtime = 0;
         carried.pushed_sdr_mtime = 0;
@@ -2421,6 +2791,19 @@ fn download_item(
         return Err(ApiError::Interrupted);
     }
 
+    if config.resume {
+        let previous = book_state.as_ref();
+        let along = goes_along(config, previous, destination);
+        restore_sidecars(
+            config, client, halt, item, readers, previous, destination, &mut carried, report,
+        )?;
+        if let Some(old_sdr) = along {
+            copy_along(config, halt, item, &old_sdr, destination)?;
+            if let Some(marks) = discarded_marks {
+                carried.set_marks(marks);
+            }
+        }
+    }
     place_part(config, &part, destination)?;
     report.downloaded += 1;
     state.books.insert(
@@ -2468,7 +2851,7 @@ fn download_item(
 ///
 /// While the book is still held by `pushed_holder`, the reader whose sidecar
 /// got its final push, the sidecar is deleted: the new stem starts without
-/// one. Folio Home opens no book that is being replaced, so that is the
+/// one, or (`RESUME=1`) has its copy by now. Folio Home opens no book that is being replaced, so that is the
 /// rule. The exception is a book that changed hands all the same (a Folio
 /// Home of another kindled process does not see this pass's mark): what
 /// sits beside the old file is then the new holder's sidecar and was never
@@ -3067,6 +3450,7 @@ mod tests {
             reading_state: state_mtime.map(|mtime| crate::api::ReadingStateSummary { mtime, sha256: None }),
             reading_states: std::collections::BTreeMap::new(),
             home: None,
+            resume: std::collections::BTreeMap::new(),
         }
     }
 
@@ -7020,8 +7404,11 @@ mod tests {
     fn the_status_report_features_carry_home() {
         let mut config = Config::defaults("http://h:1", Path::new("/x"), Path::new("/x/d"));
         assert_eq!(features(&config)["home"], false);
+        assert_eq!(features(&config)["children"], false);
         config.home = true;
         assert_eq!(features(&config)["home"], true);
+        // The website warns while a Kindle does not say this.
+        assert_eq!(features(&config)["children"], true);
     }
 
     #[test]
@@ -7974,7 +8361,7 @@ mod tests {
         let mut report = SyncReport::default();
         let known = state.books.get("a").cloned();
         let replaced = download_item(
-            &fixture.config, &client, &halt, &mut state, item, &destination, known, &mut report,
+            &fixture.config, &client, &halt, &mut state, item, &[], &destination, known, &mut report,
         );
         // The book he is reading is left as it is: no download, nothing
         // deleted, and the pass says why without an error.
@@ -8353,5 +8740,403 @@ mod tests {
         for (reader, text) in sent {
             assert_eq!(Some(text), reader.map(|reader| format!("reader-{reader}")));
         }
+    }
+
+    // ---- a book delivered again gets its page back (RESUME=1) ----
+
+    #[test]
+    fn the_status_report_says_whether_resume_is_switched_on() {
+        let mut config = Config::defaults("http://h:1", Path::new("/x"), Path::new("/x/d"));
+        assert_eq!(features(&config)["resume"], false);
+        config.resume = true;
+        assert_eq!(features(&config)["resume"], true);
+    }
+
+    const LEFT: u64 = 1_790_000_000;
+
+    /// The bundle of a sidecar named after `stem`, left on `page`, with
+    /// `whose` highlights in it.
+    fn page_bundle(tag: &str, stem: &str, page: u64, whose: &str) -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!("kindled-bundle-{tag}-{whose}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{stem}.azw3f")), crate::krds::samples::left_on(page, LEFT as i64)).unwrap();
+        fs::write(dir.join(format!("{stem}.azw3r")), format!("{whose}'s highlights")).unwrap();
+        let bundle = sdr::pack(&dir, sdr::MAX_BUNDLE_BYTES).unwrap().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        bundle
+    }
+
+    fn summary(bundle: &[u8], mtime: u64) -> serde_json::Value {
+        serde_json::json!({ "mtime": mtime, "sha256": sha256_hex(bundle) })
+    }
+
+    /// Book `a` on its way to a Kindle of Nicola (1) and Serena (2): it is
+    /// `owner`'s, and both have read it.
+    fn again(owner: Option<&str>, nicolas: &[u8], serenas: &[u8]) -> serde_json::Value {
+        let mut manifest = one_book_manifest();
+        manifest["readers"] = serde_json::json!([
+            {"id": "1", "name": "Nicola"}, {"id": "2", "name": "Serena"}
+        ]);
+        let item = &mut manifest["items"][0];
+        item["home"] = serde_json::json!({ "reader": owner });
+        item["reading_state"] = summary(nicolas, LEFT);
+        item["reading_states"] = serde_json::json!({
+            "1": summary(nicolas, LEFT), "2": summary(serenas, LEFT + 60)
+        });
+        manifest
+    }
+
+    /// Only what restoring needs is on: `SDR_APPLY` stays off.
+    fn restoring(tag: &str, url: &str, positions: bool) -> Fixture {
+        let mut fixture = Fixture::new(tag, url, false);
+        fixture.config.sdr_apply = false;
+        fixture.config.resume = true;
+        fixture.config.positions = positions;
+        fixture.config.home = positions;
+        fixture.config.lipc = positions;
+        fixture
+    }
+
+    /// The page and the highlights in a sidecar whose files are named after
+    /// `Book`.
+    fn page_in(dir: &Path) -> (Option<u64>, String) {
+        let page = fs::read(dir.join("Book.azw3f")).ok();
+        (
+            page.and_then(|bytes| crate::krds::position(&bytes)),
+            fs::read_to_string(dir.join("Book.azw3r")).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_book_delivered_again_has_its_page_and_highlights_before_it_can_be_opened() {
+        let nicolas = page_bundle("both", "Book", 31_000, "Nicola");
+        // The book was called something else when she read it.
+        let serenas = page_bundle("both", "Wharf -- old", 12_000, "Serena");
+        let manifest = again(Some("1"), &nicolas, &serenas);
+        let silent = Arc::new(AtomicU16::new(500));
+        let status = Arc::clone(&silent);
+        let server = TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/manifest") => json(manifest.clone()),
+            ("GET", p) if p.ends_with("/file") => (200, BOOK_BYTES.to_vec()),
+            ("GET", p) if p.ends_with("/reading_state") => match request.reader.as_deref() {
+                Some("1") => (200, nicolas.clone()),
+                Some("2") => (status.load(Ordering::SeqCst), serenas.clone()),
+                _ => (404, br#"{"error":"no reading state"}"#.to_vec()),
+            },
+            ("PUT", _) => put_reply(200, request),
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        let fixture = restoring("again", &server.url, true);
+
+        // The server fails before everything is back: the book is not placed.
+        let report = fixture.run();
+        assert_eq!((report.downloaded, report.errors.len()), (0, 1), "{:?}", report.errors);
+        assert!(!fixture.docs().join("Book.azw3").exists());
+        assert!(fixture.names().contains(&".Book.azw3.kindled-part".to_string()));
+
+        // The next pass goes on from there.
+        silent.store(200, Ordering::SeqCst);
+        let report = fixture.run();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(server.count("GET", "/api/v1/books/a/file"), 1, "not downloaded twice");
+        let live = fixture.docs().join("Book.sdr");
+        let aside = positions::stash_dir(&fixture.config, "a", "2").unwrap();
+        assert_eq!(page_in(&live), (Some(31_000), "Nicola's highlights".into()));
+        assert_eq!(page_in(&aside), (Some(12_000), "Serena's highlights".into()));
+        assert_eq!(
+            slot_text(&fixture, "a"),
+            r#"{"version":1,"holder":"1","first":"1","stems":{"2":"Book"}}"#
+        );
+        assert_eq!(positions::opened_at(&fixture.config, "a"), Some(0), "nobody opened it");
+
+        // They carry the server's date: nothing is sent back, now or later.
+        assert_eq!(sdr::latest_mtime(&live), Some(LEFT));
+        assert_eq!(sdr::latest_mtime(&aside), Some(LEFT + 60));
+        fixture.run();
+        assert_eq!(server.count("PUT", "/api/v1/books/a/reading_state"), 0);
+        // Serena opens it and is on her page.
+        let book = fixture.docs().join("Book.azw3");
+        let options = home_options(&fixture.lock_paths);
+        let held = positions::hold(&fixture.config, &options, &|| false, "a", &book, "2", Some("1"));
+        assert_eq!(held, Ok(Held::Swapped));
+        assert_eq!(page_in(&live), (Some(12_000), "Serena's highlights".into()));
+    }
+
+    #[test]
+    fn without_reader_positions_the_books_one_state_comes_back() {
+        let nicolas = page_bundle("one", "Book", 31_000, "Nicola");
+        let manifest = again(Some("1"), &nicolas, &nicolas);
+        let server = readers_server(
+            manifest,
+            move |reader| reader.is_none().then(|| nicolas.clone()),
+            |_| 200,
+        );
+        let fixture = restoring("again-one", &server.url, false);
+        let report = fixture.run();
+        assert!(report.errors.is_empty() && report.skipped.is_empty(), "{report:?}");
+        assert_eq!(page_in(&fixture.docs().join("Book.sdr")).0, Some(31_000));
+        assert_eq!(fetches(&server), [None]);
+        assert!(!positions::root(&fixture.config).exists());
+        assert_eq!(uploads_made(&server), 0);
+    }
+
+    fn uploads_made(server: &TestServer) -> usize {
+        server.count("PUT", "/api/v1/books/a/reading_state")
+    }
+
+    #[test]
+    fn a_bundle_that_is_damaged_or_no_sidecar_of_this_firmware_is_not_restored() {
+        // Without the position file it is another firmware's sidecar.
+        let foreign = {
+            let dir = std::env::temp_dir().join(format!("kindled-foreign-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Book.mbp1"), b"old").unwrap();
+            let bundle = sdr::pack(&dir, sdr::MAX_BUNDLE_BYTES).unwrap().unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            bundle
+        };
+        for (case, sent) in [("no position file", foreign), ("not a bundle", b"junk".to_vec())] {
+            let mut manifest = again(None, &sent, &sent);
+            manifest["readers"] = serde_json::json!([]);
+            let server = readers_server(manifest, move |_| Some(sent.clone()), |_| 200);
+            let fixture = restoring("again-foreign", &server.url, false);
+            let report = fixture.run();
+            assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
+            // The book is there without a sidecar, and nothing else is.
+            assert_eq!((report.downloaded, report.applied_states), (1, 0), "{case}");
+            assert_eq!(fixture.names(), ["Book.azw3"], "{case}");
+        }
+    }
+
+    #[test]
+    fn a_bundle_that_is_newer_than_the_manifest_waits_for_the_next_pass() {
+        let announced = page_bundle("stale", "Book", 12_000, "Nicola");
+        let newest = page_bundle("newest", "Book", 31_000, "Nicola");
+        let mut manifest = again(None, &announced, &announced);
+        manifest["readers"] = serde_json::json!([]);
+        let server = readers_server(manifest, move |_| Some(newest.clone()), |_| 200);
+        let fixture = restoring("again-newer", &server.url, false);
+        let report = fixture.run();
+        assert_eq!((report.downloaded, report.errors.len()), (0, 1), "{:?}", report.errors);
+        assert_eq!(fixture.names(), [".Book.azw3.kindled-part"]);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_take_a_reading_state_holds_the_book_back_until_it_does() {
+        // Root writes whatever the mode of a directory says.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let bundles = [page_bundle("disk", "Book", 31_000, "Nicola"), page_bundle("disk", "Book", 12_000, "Serena")];
+        let manifest = again(Some("1"), &bundles[0], &bundles[1]);
+        let server = readers_server(
+            manifest,
+            move |reader| Some(bundles[usize::from(reader == Some("2"))].clone()),
+            |_| 200,
+        );
+        let mut fixture = restoring("again-disk", &server.url, true);
+        slot(&fixture, "a", r#"{"version":1,"holder":"1","first":"1"}"#);
+        let kept = positions::book_dir(&fixture.config, "a").unwrap();
+        let mode = |mode| fs::set_permissions(&kept, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let report = fixture.run();
+        mode(0o755);
+        assert_eq!((report.downloaded, report.errors.len()), (0, 1), "{:?}", report.errors);
+        assert!(!fixture.docs().join("Book.azw3").exists(), "nobody opens it without her page");
+
+        // No room: the same bundle is as good as ever.
+        let sent = page_bundle("room", "Book", 12_000, "Serena");
+        let reserve = std::mem::replace(&mut fixture.config.min_free_mb, u64::MAX / 2);
+        let item = manifest_of(again(Some("1"), &sent, &sent)).items.remove(0);
+        let wanted = Restore { reader: Some("2".into()), live: false, mtime: LEFT, sha256: None };
+        let options = fixture.options();
+        let halt = Halt::new(&fixture.config, &options);
+        let book = fixture.docs().join("Book.azw3");
+        let placed = place_restore(&fixture.config, &halt, &item, &book, &wanted, &sent);
+        assert!(matches!(placed, Err(ApiError::Io(_))), "{placed:?}");
+        fixture.config.min_free_mb = reserve;
+
+        let report = fixture.run();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.downloaded, 1);
+        let aside = positions::stash_dir(&fixture.config, "a", "2").unwrap();
+        assert_eq!(page_in(&fixture.docs().join("Book.sdr")).0, Some(31_000));
+        assert_eq!(page_in(&aside), (Some(12_000), "Serena's highlights".into()));
+    }
+
+    #[test]
+    fn a_restored_sidecar_does_not_hide_what_the_reader_before_has_not_sent_yet() {
+        let serenas = page_bundle("marks", "Book", 12_000, "Serena");
+        let manifest = again(None, b"his older one", &serenas);
+        let sent = serenas.clone();
+        let server = readers_server(
+            manifest,
+            move |reader| (reader == Some("2")).then(|| sent.clone()),
+            |_| 200,
+        );
+        let fixture = restoring("again-marks", &server.url, true);
+        // Offline Nicola read, then Serena opened the book; then its file was
+        // deleted on the Kindle. No pass has run since.
+        let book = current_book(&fixture, None, |book| {
+            book.live_reader = Some("1".into());
+            book.pushed_sdr_mtime = LEFT - 500;
+        });
+        fs::remove_file(book).unwrap();
+        slot(&fixture, "a", r#"{"version":1,"holder":"2","first":"1","stems":{"1":"Book"}}"#);
+        // Hers on Folio is later than his here.
+        put_aside(&fixture, "a", "1", "his unsent page", LEFT + 30);
+
+        for _ in 0..2 {
+            let report = fixture.run();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        }
+        assert_eq!(page_in(&fixture.docs().join("Book.sdr")).0, Some(12_000));
+        assert_eq!(uploads(&fixture, &server), [named("1", "his unsent page")]);
+        let book = fixture.state().books["a"].clone();
+        assert_eq!((book.live_reader.as_deref(), book.applied_sdr_mtime), (Some("2"), LEFT + 60));
+        assert_eq!(book.slots["1"].pushed_sdr_mtime, LEFT + 30);
+    }
+
+    #[test]
+    fn a_book_that_never_left_is_not_restored_and_with_resume_off_nothing_is() {
+        let bundle = page_bundle("off", "Book", 31_000, "Nicola");
+        let sent = bundle.clone();
+        let server = readers_server(again(Some("1"), &bundle, &bundle), move |_| Some(sent.clone()), |_| 200);
+        let mut fixture = restoring("again-off", &server.url, true);
+        fixture.config.resume = false;
+        let report = fixture.run();
+        assert_eq!(report.downloaded, 1);
+        assert!(fetches(&server).is_empty());
+        assert_eq!(fixture.names(), ["Book.azw3"]);
+        // Switched on later, for a book that is there: its next open is its
+        // first, as ever.
+        fixture.config.resume = true;
+        fixture.run();
+        assert!(fetches(&server).is_empty());
+    }
+
+    #[test]
+    fn restoring_takes_only_what_is_not_there_and_knows_whose_it_is() {
+        let fixture = restoring("again-plan", "http://127.0.0.1:1", true);
+        let destination = fixture.docs().join("Book.azw3");
+        let plan = |owner: Option<&str>| -> Vec<(Option<String>, bool)> {
+            let manifest = manifest_of(again(owner, b"n", b"s"));
+            restore_plan(&fixture.config, &manifest.readers, &manifest.items[0], None, &destination)
+                .into_iter()
+                .map(|wanted| (wanted.reader, wanted.live))
+                .collect()
+        };
+        let of = |reader: &str, live: bool| (Some(reader.to_string()), live);
+        assert_eq!(plan(Some("1")), [of("1", true), of("2", false)]);
+        assert_eq!(plan(Some("2")), [of("1", false), of("2", true)]);
+        // A shared book: whoever read it last holds it, so the other finds
+        // theirs too.
+        assert_eq!(plan(None), [of("1", false), of("2", true)]);
+        // Somebody held it when its file went away.
+        slot(&fixture, "a", r#"{"version":1,"holder":"1"}"#);
+        assert_eq!(plan(None), [of("1", true), of("2", false)]);
+        let aside = put_aside(&fixture, "a", "2", "hers", LEFT);
+        assert_eq!(plan(None), [of("1", true)]);
+        fs::create_dir_all(fixture.docs().join("Book.sdr")).unwrap();
+        assert!(plan(None).is_empty());
+        // A live sidecar of a shared book nobody holds: nobody knows whose.
+        fs::remove_dir_all(&aside).unwrap();
+        fs::remove_file(positions::slot_file(&fixture.config, "a").unwrap()).unwrap();
+        assert!(plan(None).is_empty());
+        // An unfinished swap is settled first.
+        slot(&fixture, "a", r#"{"version":1,"holder":"1","swap":{"from":"1","to":"2"}}"#);
+        assert!(plan(Some("1")).is_empty());
+    }
+
+    /// `Old.azw3` as book `a` with a sidecar the server has not seen yet, on a
+    /// Kindle where it is to become `Book.mobi`. Returns the old book.
+    fn old_book_on(fixture: &Fixture, page: u64, at: u64) -> PathBuf {
+        let old = fixture.docs().join("Old.azw3");
+        fs::write(&old, b"old").unwrap();
+        let live = sdr::sdr_dir_for(&old);
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("Old.azw3f"), crate::krds::samples::left_on(page, at as i64)).unwrap();
+        fs::write(live.join("Old.azw3r"), "her highlights").unwrap();
+        set_dir_mtimes(&live, at);
+        fixture.track("a", &old);
+        old
+    }
+
+    /// The manifest that renames it. It was made before the pass, so the
+    /// server's newest state is not the one this pass uploads.
+    fn renaming(states: serde_json::Value) -> serde_json::Value {
+        let older = page_bundle("renaming", "Old", 7_000, "her older");
+        let mut manifest = again(None, &older, &older);
+        manifest["items"][0]["filename"] = serde_json::json!("Book.mobi");
+        manifest["items"][0]["reading_states"] = states;
+        manifest
+    }
+
+    #[test]
+    fn a_book_replaced_under_a_new_file_name_keeps_the_page_and_highlights_uploaded_just_now() {
+        for (case, positions) in [("held", true), ("one-state", false)] {
+            let older = page_bundle("renaming", "Old", 7_000, "her older");
+            let states = serde_json::json!({ "2": summary(&older, LEFT) });
+            let server = readers_server(renaming(states), move |_| Some(older.clone()), |_| 200);
+            let fixture = restoring(&format!("rename-{case}"), &server.url, positions);
+            let old = old_book_on(&fixture, 48_000, LEFT + 500);
+            if positions {
+                slot(&fixture, "a", r#"{"version":1,"holder":"2","first":"2"}"#);
+            }
+
+            let report = fixture.run();
+            assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
+            assert_eq!((report.downloaded, uploads_made(&server)), (1, 1), "{case}");
+            assert!(!old.exists() && !sdr::sdr_dir_for(&old).exists(), "{case}");
+            assert_eq!(fixture.names(), ["Book.mobi", "Book.sdr"], "{case}");
+            let new = fixture.docs().join("Book.sdr");
+            assert_eq!(page_in(&new), (Some(48_000), "her highlights".into()), "{case}");
+            // The server has it: it is not sent a second time.
+            assert_eq!(sdr::latest_mtime(&new), Some(LEFT + 500), "{case}");
+            assert_eq!(fixture.state().books["a"].pushed_sdr_mtime, LEFT + 500, "{case}");
+            fixture.run();
+            assert_eq!(uploads_made(&server), 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_book_takes_its_sidecar_along_also_when_the_server_names_no_state_of_the_reader() {
+        let server = accepting(renaming(serde_json::json!({})));
+        let mut fixture = restoring("rename-first", &server.url, true);
+        // Nothing is uploaded, so the old sidecar is not deleted either.
+        fixture.config.sdr_push = false;
+        old_book_on(&fixture, 48_000, LEFT + 500);
+        slot(&fixture, "a", r#"{"version":1,"holder":"2","first":"2"}"#);
+        // What a pass that was cut short left under the new name.
+        let new = fixture.docs().join("Book.sdr");
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("Book.azw3f"), crate::krds::samples::left_on(3_000, LEFT as i64)).unwrap();
+        set_dir_mtimes(&new, LEFT);
+
+        let report = fixture.run();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(page_in(&new), (Some(48_000), "her highlights".into()));
+        assert!(fixture.docs().join("Old.sdr").exists());
+    }
+
+    #[test]
+    fn a_sidecar_that_cannot_go_along_keeps_the_old_book_where_it_is() {
+        // Root writes and renames whatever a mode says; a link is refused.
+        let server = accepting(renaming(serde_json::json!({})));
+        let mut fixture = restoring("rename-refused", &server.url, true);
+        fixture.config.sdr_push = false;
+        let old = old_book_on(&fixture, 48_000, LEFT + 500);
+        slot(&fixture, "a", r#"{"version":1,"holder":"2","first":"2"}"#);
+        std::os::unix::fs::symlink("/etc/hostname", sdr::sdr_dir_for(&old).join("odd")).unwrap();
+        set_dir_mtimes(&sdr::sdr_dir_for(&old), LEFT + 500);
+
+        let report = fixture.run();
+        assert_eq!((report.downloaded, report.errors.len()), (0, 1), "{:?}", report.errors);
+        assert!(old.exists() && !fixture.docs().join("Book.mobi").exists());
+        assert_eq!(fixture.state().books["a"].path, old);
     }
 }

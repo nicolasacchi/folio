@@ -25,6 +25,15 @@ RSpec.describe BookSearch do
       expect(described_class.search("kyoto").map { |hit| hit[:book_id] }).to eq([ book.id ])
     end
 
+    it "looks only among the books it is told, and finds nothing in an empty list" do
+      other = create(:book, title: "Cranes")
+      described_class.index_book!(other)
+
+      expect(described_class.search("cranes", limit: 1).map { |hit| hit[:book_id] }).to eq([ other.id ])
+      expect(described_class.search("cranes", limit: 1, book_ids: [ book.id ]).map { |hit| hit[:book_id] }).to eq([ book.id ])
+      expect(described_class.search("cranes", book_ids: [])).to eq([])
+    end
+
     it "does not raise on hostile input" do
       expect { described_class.search('") OR 1=1 --') }.not_to raise_error
     end

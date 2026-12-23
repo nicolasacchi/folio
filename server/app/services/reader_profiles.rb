@@ -31,11 +31,15 @@ module ReaderProfiles
 
   def id_of(user) = user.id.to_s
 
-  # The manifest's two members. default_reader is who kindled starts with
+  # The manifest's three members. default_reader is who kindled starts with
   # when nobody was chosen on the Kindle: the main user when there is one.
+  # leave_code is what the Kindle compares the digits with that are typed to
+  # leave a child's profile (Device#leave_code_digest); null when none are
+  # asked for.
   def manifest(device)
     list = readers(device)
-    { readers: list.map { |reader| card(reader, device) }, default_reader: list.first && id_of(list.first) }
+    { readers: list.map { |reader| card(reader, device) }, default_reader: list.first && id_of(list.first),
+      leave_code: device.reader_profiles? ? device.leave_code_digest : nil }
   end
 
   # A highlight is only sent where the Kindle may show highlights at all: the
@@ -43,14 +47,17 @@ module ReaderProfiles
   # device page says, has no effect while the catalog is off).
   def card(reader, device)
     { id: id_of(reader), name: reader.name, stats: ReadingHistory.reader_summary(reader),
-      quote: device.catalog_available? && device.catalog_notes? ? quote(reader) : nil }
+      quote: device.catalog_available? && device.catalog_notes? ? quote(reader) : nil, child: reader.child? }
   end
 
   # { text:, title: } of one highlight, the same all local day and another
   # the next; nil for a reader with no highlights. Kept in Rails.cache for the
-  # day, so a highlight arriving at noon does not change today's.
+  # day, so a highlight arriving at noon does not change today's. A child's is
+  # kept with the highlighted books it was chosen from: once one of them is no
+  # longer in their catalog, for whatever reason, another is chosen.
   def quote(reader, date = ReadingSample.local_date(Time.current))
-    Rails.cache.fetch([ "reader-quote", 2, reader.id, date.iso8601 ], expires_in: 1.day, skip_nil: true) do
+    books = highlights(reader).distinct.pluck(:book_id).sort.join("-") if reader.child?
+    Rails.cache.fetch([ "reader-quote", 2, reader.id, date.iso8601, books ].compact, expires_in: 1.day, skip_nil: true) do
       pick_quote(reader, date)
     end
   end
@@ -75,12 +82,13 @@ module ReaderProfiles
   # A reader's notes: the highlights they made, and nobody's highlights (no
   # sidecar says whose they are) of the books that are or were theirs on a
   # Kindle, or that they opened in the web reader. Never a highlight that is
-  # another reader's.
+  # another reader's, and for a child only those in the books of their catalog.
   def highlights(reader)
     base = Annotation.highlights.with_content
     nobodys = base.where(user_id: nil)
-    base.where(user_id: reader.id)
+    mine = base.where(user_id: reader.id)
       .or(nobodys.where(book_id: Delivery.where(user_id: reader.id).select(:book_id)))
       .or(nobodys.where(book_id: ReaderPosition.where(user_id: reader.id).select(:book_id)))
+    reader.child? ? mine.where(book_id: ChildCatalog.books(reader).select(:id)) : mine
   end
 end

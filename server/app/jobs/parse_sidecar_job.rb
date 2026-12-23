@@ -9,30 +9,35 @@ class ParseSidecarJob < ApplicationJob
     return unless state && File.exist?(state.absolute_path)
 
     result = Library::SidecarProgress.parse(state.absolute_path)
-    state.update!(
+    state.assign_attributes(
       sidecar_files: result.files,
       last_position: result.last_position,
       annotation_count: result.annotation_count,
       progress_source: result.source,
-      progress_percent: estimate_percent(state.book, result.last_position),
       parsed_at: Time.current
     )
+    state.progress_percent = estimate_percent(state)
+    state.save!
     ReadingSample.record_from_state(state)
     Library::SidecarAnnotations.import_bundle(state)
   end
 
   private
 
-  # Sidecar positions are offsets into the uncompressed text, so prefer
-  # the MOBI header's text_length as denominator; the file size fallback
-  # (markup/images included) stays rough — hence the "~" in the UI.
-  def estimate_percent(book, position)
+  # Sidecar positions are offsets into the uncompressed text of the file on
+  # that Kindle, and of the half of it the reader opened, so that text's
+  # length is the denominator; the file size fallback (markup/images
+  # included) stays rough — hence the "~" in the UI.
+  def estimate_percent(state)
+    position = state.last_position
     return nil unless position&.positive?
 
-    file = book.kindle_file
+    file = state.book.kindle_file
     return nil unless file
 
-    denominator = Library::Mobi.text_length(file.absolute_path) || file.size.to_i
+    variant = Delivery.find_by(book_id: state.book_id, device_id: state.device_id)&.variant || "auto"
+    denominator = Library::Mobi.text_length(file.delivery_path(variant: variant), half: state.text_half) ||
+                  file.delivery_size(variant: variant).to_i
     return nil unless denominator.positive?
 
     ((position.to_f / denominator) * 100).clamp(0.0, 100.0).round(1)

@@ -89,17 +89,6 @@
       "confidence": "Weak"
     },
     {
-      "warning_type": "Remote Code Execution",
-      "warning_code": 25,
-      "fingerprint": "215674e99073c5ff3f53ac415a996ad9907547178473fdc92cebdf90ec7c259f",
-      "check_name": "Deserialize",
-      "message": "Use of `Marshal.load` may be dangerous",
-      "file": "app/services/reader/anchor.rb",
-      "line": 89,
-      "note": "Loads a Marshal cache this same service wrote (anchor.rb writes it with Marshal.dump), keyed by book_file.sha256 under the app's own cache dir. The data is app-generated, never remote input; exploiting it requires arbitrary write to the cache dir, which is a prior compromise.",
-      "confidence": "Weak"
-    },
-    {
       "warning_type": "File Access",
       "warning_code": 16,
       "fingerprint": "c378de3ab204c5287d08c51968fbc9e5af2ea0129362181b7057b357eb989447",

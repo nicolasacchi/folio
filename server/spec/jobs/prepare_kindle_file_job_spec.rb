@@ -61,6 +61,16 @@ RSpec.describe PrepareKindleFileJob do
     expect(file.reload.prepared_source_sha256).to eq("new-sha")
   end
 
+  it "has the readers' places on the website found again in the new copy" do
+    place = create(:reader_position, book: book)
+    file
+    create(:delivery, book: book, device: create(:device, daemon_features: { "resume" => true }))
+
+    expect { described_class.perform_now(book.id) }
+      .to have_enqueued_job(LocateWebPositionJob).with(book.id, place.user_id).once
+    expect { described_class.perform_now(book.id) }.not_to have_enqueued_job(LocateWebPositionJob)
+  end
+
   it "tolerates a book that no longer exists" do
     expect { described_class.perform_now(-1) }.not_to raise_error
   end

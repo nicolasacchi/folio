@@ -22,6 +22,7 @@ module CatalogHelper
     "IndexBookJob" => "Search index",
     "IngestUploadJob" => "Upload",
     "KindleWritebackJob" => "Web reader's position for the Kindle",
+    "LocateWebPositionJob" => "Web reader's page in the Kindle's copy",
     "OcrBookJob" => "OCR of a scanned PDF",
     "ParseSidecarJob" => "Reading state from a Kindle",
     "PrepareKindleFileJob" => "Copy for a Kindle",

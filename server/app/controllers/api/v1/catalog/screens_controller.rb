@@ -13,8 +13,8 @@ class Api::V1::Catalog::ScreensController < Api::V1::Catalog::BaseController
   end
 
   def show
-    screen = KindleCatalog::Screen.call(device: current_device, key: string_param(:k), page: string_param(:p),
-                                        query: string_param(:q), reader: current_reader,
+    screen = KindleCatalog::Screen.call(device: current_device, audience: current_audience, key: string_param(:k),
+                                        page: string_param(:p), query: string_param(:q),
                                         size: KindleCatalog::PageSize.for(string_param(:rows)),
                                         choosing: string_param(:choice) == "1")
     render json: screen

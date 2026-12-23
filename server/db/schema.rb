@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_22_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_23_120000) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -114,6 +114,16 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_22_120000) do
     t.index ["title"], name: "index_books_on_title"
   end
 
+  create_table "child_books", force: :cascade do |t|
+    t.integer "user_id", null: false
+    t.integer "book_id", null: false
+    t.boolean "allowed", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["book_id"], name: "index_child_books_on_book_id"
+    t.index ["user_id", "book_id"], name: "index_child_books_on_user_id_and_book_id", unique: true
+  end
+
   create_table "conversions", force: :cascade do |t|
     t.integer "book_file_id", null: false
     t.integer "book_id", null: false
@@ -200,6 +210,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_22_120000) do
     t.boolean "catalog_enabled", default: false, null: false
     t.boolean "catalog_notes", default: false, null: false
     t.boolean "reader_profiles", default: true, null: false
+    t.string "leave_code"
+    t.integer "queue_mark", default: 0, null: false
     t.index ["kind"], name: "index_devices_on_kind"
     t.index ["main_user_id"], name: "index_devices_on_main_user_id"
     t.index ["token_digest"], name: "index_devices_on_token_digest", unique: true
@@ -256,6 +268,11 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_22_120000) do
     t.datetime "updated_at", null: false
     t.integer "user_id", null: false
     t.string "variant", default: "", null: false
+    t.integer "kindle_position"
+    t.integer "kindle_length"
+    t.boolean "kindle_exact"
+    t.string "kindle_sha256"
+    t.datetime "kindle_located_for"
     t.index ["book_id", "user_id", "variant"], name: "index_reader_positions_on_book_id_and_user_id_and_variant", unique: true
     t.index ["book_id"], name: "index_reader_positions_on_book_id"
     t.index ["user_id"], name: "index_reader_positions_on_user_id"
@@ -331,6 +348,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_22_120000) do
     t.text "reader_preferences", default: "{}", null: false
     t.datetime "updated_at", null: false
     t.string "name", default: "", null: false
+    t.boolean "child", default: false, null: false
+    t.text "child_categories", default: "[\"fiction/kids_ya\"]", null: false
     t.index ["email_address"], name: "index_users_on_email_address", unique: true
     t.index ["preferred_device_id"], name: "index_users_on_preferred_device_id"
   end
@@ -356,6 +375,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_22_120000) do
   add_foreign_key "annotations", "devices"
   add_foreign_key "annotations", "users", on_delete: :nullify
   add_foreign_key "book_files", "books"
+  add_foreign_key "child_books", "books"
+  add_foreign_key "child_books", "users"
   add_foreign_key "conversions", "book_files"
   add_foreign_key "conversions", "books"
   add_foreign_key "deliveries", "books"

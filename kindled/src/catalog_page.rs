@@ -1219,9 +1219,14 @@ fn note_item(model: &PageModel, item: &NoteItem, origin: &Origin) -> String {
 
 /// Whose notes the page lists, as tabs like the Library's. What was chosen is
 /// in the key of the page, so the pager, a book's way back and the header's
-/// handle keep it like any other list.
+/// handle keep it like any other list. A child has nobody else's to choose.
 fn choice_tabs(model: &PageModel, text: &Text) -> String {
-    let Some(people) = model.people.as_ref().filter(|_| !text.choice.is_empty()) else {
+    let child = home_page::active_reader(model).is_some_and(|reader| reader.child);
+    let Some(people) = model
+        .people
+        .as_ref()
+        .filter(|_| !child && !text.choice.is_empty())
+    else {
         return String::new();
     };
     // As in the Library: narrower from the tab of a fifth reader on.
@@ -1409,11 +1414,19 @@ fn book_body(
             "<div class='ix'><a href='{href}'>Check again</a></div>\n"
         ));
     }
+    // Which page of the website the percent above is, as on Home's buttons.
+    let said = model
+        .books
+        .iter()
+        .find(|local| local.id == book.id)
+        .and_then(|local| local.web_of(active.map(|reader| reader.id.as_str())))
+        .map(|at| hidden("w", &at.to_string()))
+        .unwrap_or_default();
     let button = match plan.button {
         Some(Button::Open) if can_open => Some(form(
             token,
             "open",
-            &format!("{}{}{}", hidden("id", &book.id), hidden("v", "home"), hidden("p", "1")),
+            &format!("{}{}{}{said}", hidden("id", &book.id), hidden("v", "home"), hidden("p", "1")),
             "<span class='cta'>Open</span>",
         )),
         Some(Button::Open) | None => None,
@@ -1737,6 +1750,8 @@ mod tests {
             available: true,
             owner: None,
             places: None,
+            web: None,
+            children: vec![],
         }
     }
 
@@ -1766,6 +1781,9 @@ mod tests {
             catalog: true,
             on_way: 2,
             people: None,
+            leave: home_page::Leave::Free,
+            question: None,
+            undone: None,
             shelf: Shelf::Mine,
             sort: Sort::Recent,
         }
@@ -3205,6 +3223,7 @@ mod tests {
             week_minutes: None,
             finished_year: None,
             quote: None,
+            child: false,
         }
     }
 
@@ -3789,6 +3808,26 @@ mod tests {
     }
 
     #[test]
+    fn open_carries_the_websites_page_it_showed_like_the_buttons_of_home() {
+        let theirs = screen(fixture!("book-on-device-theirs.json"));
+        let p = params(&format!("k=book:{ID}"));
+        let mut m = positions_model(Some(place("1", Some(34.0), 0)));
+        let plain = render_screen(&m, &facts(), &p, &theirs);
+        assert!(plain.contains("<span class='cta'>Open</span>") && !plain.contains("name='w'"));
+        let at = NOW - 600;
+        for book in m.books.iter_mut().filter(|book| book.id == ID) {
+            book.web = Some(home_page::WebPlace { reader: "1".into(), percent: 34.0, at });
+        }
+        let field = format!("<input type='hidden' name='w' value='{at}'>");
+        let page = render_screen(&m, &facts(), &p, &theirs);
+        assert_eq!(page.replace(&field, ""), plain);
+        assert_eq!(page.matches(&field).count(), 1);
+        // The website's page is Nicola's, not Serena's.
+        m.people.as_mut().unwrap().active = 1;
+        assert!(!render_screen(&m, &facts(), &p, &theirs).contains("name='w'"));
+    }
+
+    #[test]
     fn a_started_book_of_another_reader_matches_the_checked_in_snapshot() {
         let m = positions_model(Some(place("1", Some(9.0), 0)));
         let theirs = screen(fixture!("book-on-device-theirs.json"));
@@ -3838,6 +3877,107 @@ mod tests {
                 book
             })
             .collect()
+    }
+
+    /// A title on its way to `owner`.
+    fn pending(title: &str, owner: Option<&str>) -> Pending {
+        Pending {
+            title: title.into(),
+            owner: owner.map(str::to_string),
+            children: vec![],
+        }
+    }
+
+    /// Writes the pages of a child to `$CATALOG_PAGES_DIR`, as
+    /// `child-*.html` for the stock window and `full-child-*.html` for the
+    /// whole screen: Home with three books and with nine, the Library, Who's
+    /// reading?, More, the keypad (fresh, two digits typed, after a wrong
+    /// code) and the front of the catalog.
+    #[test]
+    fn write_the_childs_pages_for_the_screenshots() {
+        let Some(dir) = std::env::var_os("CATALOG_PAGES_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut egon = reader("5", "Egon");
+        egon.child = true;
+        egon.week_minutes = Some(45);
+        egon.finished_year = Some(3);
+        let mut elmer = reader("6", "Elmer");
+        elmer.child = true;
+        let people = People {
+            readers: vec![reader("1", "Nicola"), reader("2", "Serena"), egon, elmer],
+            active: 2,
+        };
+        // Title, author, percent, days since it was read, the owner's id.
+        let shelf: [(&str, &str, f64, i64, &str); 9] = [
+            ("Pinocchio", "Carlo Collodi", 34.0, 0, "5"),
+            ("The Secret Garden", "Frances Hodgson Burnett", 12.0, 3, "1"),
+            ("The Wind in the Willows", "Kenneth Grahame", 0.0, 0, ""),
+            ("Alice's Adventures in Wonderland", "Lewis Carroll", 100.0, 9, "5"),
+            ("Treasure Island", "Robert Louis Stevenson", 0.0, 0, "1"),
+            ("Heidi", "Johanna Spyri", 100.0, 30, "5"),
+            ("The Railway Children", "E. Nesbit", 0.0, 0, "2"),
+            ("Black Beauty", "Anna Sewell", 0.0, 0, ""),
+            ("Peter Pan", "J. M. Barrie", 0.0, 0, "5"),
+        ];
+        let kindle = |count: usize, view: View, leave: home_page::Leave| -> PageModel {
+            let books = shelf
+                .iter()
+                .take(count)
+                .enumerate()
+                .map(|(n, &(title, author, percent, days, owner))| {
+                    let mut book = book_view(&format!("{n:020x}"), title);
+                    book.author = Some(author.to_string());
+                    book.owner = (!owner.is_empty()).then(|| owner.to_string());
+                    book.children = vec!["5".into()];
+                    if percent > 0.0 {
+                        book.progress = Some(percent);
+                        book.last_read = Some((NOW - 86_400 * days - 3_600) as u64);
+                    }
+                    book
+                })
+                .collect();
+            let mut m = model_with(books);
+            m.pending = vec![Pending {
+                children: vec!["5".into()],
+                ..pending("Little Women", Some("2"))
+            }];
+            m.on_way = 1;
+            m.people = Some(people.clone());
+            m.view = view;
+            m.leave = leave;
+            m
+        };
+        let locked = || home_page::Leave::Locked;
+        let asking = |typed: usize| home_page::Leave::Asking { name: "Nicola".into(), typed };
+        let mut wrong = kindle(3, View::Code, asking(0));
+        wrong.notice = Some(home_page::Notice::WrongCode);
+        for (name, m) in [
+            ("home", kindle(3, View::Home, locked())),
+            ("home-9", kindle(9, View::Home, locked())),
+            ("home-empty", kindle(0, View::Home, locked())),
+            ("library", kindle(9, View::Library, locked())),
+            ("who", kindle(9, View::Who, locked())),
+            ("who-no-code", kindle(9, View::Who, home_page::Leave::Free)),
+            ("more", kindle(9, View::More, locked())),
+            ("code", kindle(3, View::Code, asking(0))),
+            ("code-two-digits", kindle(3, View::Code, asking(2))),
+            ("code-wrong", wrong),
+        ] {
+            for (prefix, frame) in [("", Frame::Stock), ("full-", Frame::Full)] {
+                let page = home_page::render(&in_frame(&m, frame));
+                assert!(!page.contains('"'), "{name}");
+                std::fs::write(dir.join(format!("{prefix}child-{name}.html")), page).unwrap();
+            }
+        }
+        let front = screen(fixture!("front-reader.json"));
+        for (prefix, frame) in [("", Frame::Stock), ("full-", Frame::Full)] {
+            let m = in_frame(&kindle(9, View::Home, locked()), frame);
+            let page = render_screen(&m, &facts(), &params(""), &front);
+            std::fs::write(dir.join(format!("{prefix}child-front.html")), page).unwrap();
+        }
     }
 
     /// Writes the pages of the reader profiles to `$CATALOG_PAGES_DIR`, next
@@ -3904,9 +4044,9 @@ mod tests {
             let mut m = model_with(shelf_books(count));
             m.version = "0.6.0+abc1234".into();
             m.pending = vec![
-                Pending { title: "The Dispossessed".into(), owner: Some("1".into()) },
-                Pending { title: "Tutti i nostri ieri".into(), owner: Some("2".into()) },
-                Pending { title: "Ficciones".into(), owner: None },
+                pending("The Dispossessed", Some("1")),
+                pending("Tutti i nostri ieri", Some("2")),
+                pending("Ficciones", None),
             ];
             m.links = vec![crate::config::HomeLink::plain(
                 1,
@@ -3972,7 +4112,7 @@ mod tests {
         no_catalog.catalog = false;
         put("people-home-empty-no-catalog", home(no_catalog));
         let mut arriving = nothing_shared(kindle(14, Some(active(&three, 2))));
-        arriving.pending.push(Pending { title: "Menzogna e sortilegio".into(), owner: Some("3".into()) });
+        arriving.pending.push(pending("Menzogna e sortilegio", Some("3")));
         put("people-home-empty-on-the-way", home(arriving));
 
         // People.

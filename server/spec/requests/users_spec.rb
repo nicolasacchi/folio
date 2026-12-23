@@ -165,6 +165,91 @@ RSpec.describe "User management", type: :request do
       expect(reader.sessions.count).to eq(1)
     end
 
+    describe "a child" do
+      let!(:egon) { create(:user, email_address: "egon@example.com", name: "Egon") }
+
+      def catalog_of_egon
+        Nokogiri::HTML(response.body).at_css("a[href='#{root_path(child: egon.id)}']")
+      end
+
+      it "marking a child signs everybody else out" do
+        theirs = egon.sessions.create!(ip_address: "1.1.1.1", user_agent: "tablet")
+        theirs.update!(user: create(:user, email_address: "other@example.com"))
+        mine = Session.find_by!(user: admin)
+
+        patch user_path(egon), params: { user: { child: "1", password: "" } }
+
+        expect(egon.reload).to be_child
+        expect(Session.all).to contain_exactly(mine)
+      end
+
+      it "saving a child again signs nobody out" do
+        egon.update!(child: true)
+        elsewhere = admin.sessions.create!(ip_address: "3.3.3.3", user_agent: "phone")
+
+        patch user_path(egon), params: { user: { name: "Egon", child: "1", password: "" } }
+
+        expect(Session.where(id: elsewhere.id)).to exist
+      end
+
+      it "starts from the children's shelf, and shows what else the library could give them" do
+        create(:book, category: "fiction/kids_ya")
+        2.times { create(:book, category: "fiction/fantasy") }
+        create(:book, category: "_inbox")
+        create(:book)
+        get users_path
+        expect(response.body).not_to include("What Egon sees")
+
+        egon.update!(child: true)
+        get users_path
+
+        page = Nokogiri::HTML(response.body)
+        boxes = page.css(".child-shelves label").to_h { |label| [ label.text.squish, label.at_css("input")["checked"].present? ] }
+        expect(boxes).to eq("Fiction / Fantasy (2)" => false, "Fiction / Ragazzi e YA (1)" => true)
+        expect(catalog_of_egon.text).to eq("See Egon's catalog (1 book)")
+      end
+
+      it "sees the categories an admin chose, and with none only what was added" do
+        egon.update!(child: true)
+        fantasy = create(:book, category: "fiction/fantasy")
+        create(:book, category: "fiction/kids_ya")
+
+        patch user_path(egon), params: { user: { child: "1", child_categories: [ "", "fiction/fantasy" ] } }
+        expect(ChildCatalog.books(egon.reload)).to eq([ fantasy ])
+
+        patch user_path(egon), params: { user: { child: "1", child_categories: [ "" ] } }
+        expect(ChildCatalog.books(egon.reload)).to eq([])
+      end
+
+      it "an admin cannot be a child, and nobody makes themselves one" do
+        other_admin = create(:user, email_address: "second@example.com", admin: true)
+
+        patch user_path(other_admin), params: { user: { child: "1", password: "" } }
+        expect(other_admin.reload).not_to be_child
+        expect(flash[:alert]).to include("An admin cannot be a child")
+
+        patch user_path(admin), params: { user: { child: "1", password: "" } }
+        expect(admin.reload).not_to be_child
+      end
+
+      it "is added without showing a password that opens nothing" do
+        post users_path, params: { user: { name: "Elmer", email_address: "elmer@example.com", password: "", child: "1" } }
+
+        expect(response).to redirect_to(users_path)
+        expect(User.find_by(email_address: "elmer@example.com")).to be_child
+      end
+
+      it "takes what was said about books along when removed" do
+        egon.update!(child: true)
+        ChildBook.create!(user: egon, book: create(:book), allowed: true)
+
+        delete user_path(egon)
+
+        expect(User.exists?(egon.id)).to be(false)
+        expect(ChildBook.count).to eq(0)
+      end
+    end
+
     it "refuses to demote the last admin" do
       # The self-edit guard already strips :admin; simulate a second admin
       # demoting path where the target is the only admin.

@@ -101,20 +101,25 @@ module BookSearch
   # scope :metadata restricts matching to title/author/series (the default
   # search experience); :all also looks inside the description and the
   # extracted fulltext, and returns a highlighted snippet.
-  def search(query, limit: 100, scope: :all, marks: :html)
+  #
+  # book_ids: the only books to look among (nil: all of them). The index leaves
+  # the others out before it takes the best +limit+, so a book is found however
+  # many better matches there are outside the list.
+  def search(query, limit: 100, scope: :all, marks: :html, book_ids: nil)
     match = match_expression(query)
     return [] if match.blank?
     match = "{title author series category} : (#{match})" if scope == :metadata
 
     open_mark, close_mark = MARKS.fetch(marks)
     snippet_sql = scope == :metadata ? "NULL" : "snippet(book_search, 6, '#{open_mark}', '#{close_mark}', '…', 12)"
+    among_sql = "AND book_id IN (SELECT value FROM json_each(?))" if book_ids
     rows = with_db do |db|
-      db.execute(<<~SQL, [ match, limit ])
+      db.execute(<<~SQL, [ match, book_ids&.to_json, limit ].compact)
         SELECT book_id,
                #{snippet_sql} AS snippet,
                bm25(book_search, 0, 10.0, 8.0, 4.0, 3.0, 2.0, 1.0) AS rank
         FROM book_search
-        WHERE book_search MATCH ?
+        WHERE book_search MATCH ? #{among_sql}
         ORDER BY rank
         LIMIT ?
       SQL

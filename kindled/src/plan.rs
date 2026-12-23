@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use crate::api::{Client, Manifest};
 use crate::config::Config;
 use crate::guard;
-use crate::state::{BookState, State};
+use crate::state::{BookState, Marks, State};
 use crate::sync::{self, DownloadPlan, Mode, PushPlan, ThumbnailPlan};
 use crate::{device, positions, sdr};
 
@@ -169,6 +169,26 @@ pub fn describe(
                     item.size,
                     if config.lipc { " (+ lipc rescan)" } else { "" }
                 ));
+                // A book that comes without a sidecar of its own gets it back
+                // from the server first; what came back is not exchanged again.
+                if sync::goes_along(config, existing, &destination).is_some() {
+                    out.push("  sidecar: goes along to the new file name".into());
+                }
+                for wanted in sync::restore_plan(config, &manifest.readers, item, existing, &destination) {
+                    let whose = wanted.reader.as_deref();
+                    out.push(format!(
+                        "  sidecar: restore the server's reading state{} {} (mtime {})",
+                        whose.map(|reader| format!(" of reader {reader}")).unwrap_or_default(),
+                        if wanted.live { "before the book is placed" } else { "and put it aside" },
+                        wanted.mtime
+                    ));
+                    if wanted.live {
+                        book.set_marks(Marks {
+                            applied_sdr_mtime: wanted.mtime,
+                            ..Marks::default()
+                        });
+                    }
+                }
                 if !synced.contains(item.id.as_str()) {
                     book.path = destination.clone();
                     item_lines(&mut out, config, None, &book, item, clock_trusted, None);
@@ -536,6 +556,33 @@ mod tests {
         fs::write(&file, b"progress").unwrap();
         let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime);
         fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn the_plan_names_the_reading_states_that_come_back_with_a_book() {
+        let (root, mut config) = fixture("restore");
+        let json = serde_json::json!({
+            "version": 4, "generated_at": 0,
+            "readers": [{"id": "1", "name": "Nicola"}, {"id": "2", "name": "Serena"}],
+            "items": [{
+                "id": "a", "title": "A", "format": "azw3", "filename": "A.azw3", "size": 10,
+                "sha256": "aa", "url": "/a", "home": {"reader": "1"},
+                "reading_state": {"mtime": 100},
+                "reading_states": {"1": {"mtime": 100}, "2": {"mtime": 90}}
+            }]
+        });
+        let lines = |config: &Config| {
+            describe(config, &manifest(json.clone()), &State::default(), None, 0).join("\n")
+        };
+        let off = lines(&config);
+        assert!(!off.contains("restore") && off.contains("  sidecar: SKIP sdr_apply_off"), "{off}");
+        (config.home, config.lipc, config.positions, config.resume) = (true, true, true, true);
+        let on = lines(&config);
+        let live = "  sidecar: restore the server's reading state of reader 1 before the book is placed (mtime 100)";
+        let aside = "  sidecar: restore the server's reading state of reader 2 and put it aside (mtime 90)";
+        assert!(on.contains(live) && on.contains(aside), "{on}");
+        assert!(!on.contains("SKIP sdr_apply_off"), "{on}");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

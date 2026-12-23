@@ -17,7 +17,7 @@ class Api::V1::DeviceStatusesController < Api::V1::BaseController
   ].freeze
   FEATURES = %w[
     sdr_push sdr_apply removals thumbnails lipc clippings auto_download hardening home catalog positions
-    fullscreen
+    fullscreen children resume
   ].freeze
 
   def create
