@@ -26,6 +26,8 @@ class Book < ApplicationRecord
   has_many :annotations, dependent: :nullify
   has_many :reader_positions, dependent: :destroy
   has_many :vocab_entries, dependent: :nullify
+  # What parents said about the book for a child (see ChildCatalog).
+  has_many :child_books, dependent: :delete_all
 
   # Assigned eagerly (not at validation) because the storage path of an
   # about-to-be-ingested file already depends on it.
@@ -85,8 +87,10 @@ class Book < ApplicationRecord
 
   # FTS5-ranked search. Returns SearchHit structs so views can show the
   # matching fulltext snippet next to each book.
-  def self.search(query, scope: :all, marks: :html)
-    hits = BookSearch.search(query, scope: scope, marks: marks)
+  #
+  # within: a relation of the only books to look among (nil: all of them).
+  def self.search(query, scope: :all, marks: :html, within: nil)
+    hits = BookSearch.search(query, scope: scope, marks: marks, book_ids: within&.pluck(:id))
     books = where(id: hits.map { |hit| hit[:book_id] }).index_by(&:id)
     hits.filter_map do |hit|
       book = books[hit[:book_id]]

@@ -1,19 +1,18 @@
-# Maps between raw byte offsets in Library::Mobi.raw_text's output (what
-# KRDS `lpr`/`fpr` position strings index into) and human-locatable text
-# snippets the in-browser reader (foliate-js) can search for.
+# Maps between a Kindle position (a byte offset into the uncompressed markup
+# of the file on that Kindle, see Library::Mobi) and text a person can see,
+# which is what the in-browser reader knows a place by.
 #
-# Pipeline, run once per book_file and cached on disk:
-#   raw html bytes -> strip tags -> decode entities -> collapse whitespace
-#     -> stripped_text (a UTF-8 String) + offsets (Array<Integer>, one
-#        raw byte offset per stripped_text char, monotonically
-#        non-decreasing so raw-offset -> stripped-index can binary-search
-#        it — this one array is the "offset_map" in both directions:
-#        offsets[stripped_index] for the forward direction,
-#        stripped_index_for_offset(offsets, raw_offset) for the reverse).
+# Everything works on the file the Kindle is given (BookFile#delivery_path),
+# not on the file it was made from: a prepared copy is another container with
+# other markup, and the same passage sits at another offset in it.
 #
-# snippet_at is the Kindle -> web direction (KRDS offset -> text the
-# client can search for); locate is the reverse (client selection/search
-# result -> a raw offset Library::Krds.update_positions can write back).
+# snippet_at is the Kindle -> web direction (offset -> text the client can
+# search for); locate is the reverse (text of a page on the website -> the
+# offset Library::Krds writes into a sidecar).
+#
+# The website usually shows the EPUB, whose text differs from the Kindle's in
+# everything that is not a letter: white space between paragraphs, quotes,
+# dashes, soft hyphens. So places are looked up by letters and digits alone.
 module Reader
   module Anchor
     # Namespaced by environment so the test suite's book_file fixtures
@@ -23,210 +22,223 @@ module Reader
     CACHE_ROOT = Rails.root.join("tmp", "cache", "reader_anchor", Rails.env)
 
     EXACT_LENGTH = 120
-    FUZZY_MIN_TOKEN = 8
-    FUZZY_THRESHOLD = 0.85
 
-    ENTITY_PATTERN = '&(?:amp|lt|gt|quot|#(\d+)|#x([0-9a-fA-F]+));'
-    ENTITY_ANCHORED = /\A#{ENTITY_PATTERN}/
-    ENTITY_GLOBAL = /#{ENTITY_PATTERN}/
-    TAG_RE = /<[^>]*>/m
+    # Letters of the page searched for as they are.
+    NEEDLE_LENGTH = 80
+    # When those are not in the book word for word: the length of the pieces
+    # looked up one by one, and how far apart two of them may place the page
+    # and still agree.
+    WINDOW_LENGTH = 24
+    WINDOW_DRIFT = 10
+
+    TAG = /<[^>]*>/m
+    ENTITY = /&(?:#(\d{1,7})|#[xX](\h{1,6})|(amp|lt|gt|quot|apos|nbsp));/
+    NAMED = { "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => " " }.freeze
+    WORD = /[\p{L}\p{M}\p{Nd}]+/
+    SPACE = /[[:space:]]+/
+    OTHER = /[^<&\p{L}\p{M}\p{Nd}[:space:]]+|[<&]/
     WHITESPACE_RE = /\s/
+
+    # One text, ready to be looked up. +text+ is what a person reads (tags
+    # gone, entities decoded, white space collapsed), with the byte offset in
+    # the markup of each of its characters in +text_offsets+. +letters+ is
+    # its letters and digits only, folded (see .fold) and binary, with the
+    # offset of each of its BYTES in +letter_offsets+, so that a search
+    # needs no character counting. Offsets are packed, four bytes each.
+    Index = Struct.new(:text, :text_offsets, :letters, :letter_offsets)
 
     module_function
 
     # {before:, exact:, after:} stripped-text snippet anchored at the raw
     # byte offset (clamped to EOF; offsets that land inside a tag map to
     # the nearest actual text).
-    def snippet_at(book_file, offset, radius: 300)
-      stripped_text, offsets = load_or_build(book_file)
-      return { before: "", exact: "", after: "" } if stripped_text.empty?
+    def snippet_at(book_file, offset, half: nil, radius: 300)
+      index = load_or_build(book_file, half)
+      text = index.text
+      return { before: "", exact: "", after: "" } if text.empty?
 
-      start = stripped_index_for_offset(offsets, offset)
-      exact_end = trim_trailing_partial_word(stripped_text, [ start + EXACT_LENGTH, stripped_text.length ].min)
+      start = nearest_character(index.text_offsets, offset)
+      exact_end = trim_trailing_partial_word(text, [ start + EXACT_LENGTH, text.length ].min)
       exact_end = start if exact_end < start
 
-      before_start = trim_leading_partial_word(stripped_text, [ start - radius / 2, 0 ].max)
-      after_end = trim_trailing_partial_word(stripped_text, [ exact_end + radius / 2, stripped_text.length ].min)
+      before_start = trim_leading_partial_word(text, [ start - radius / 2, 0 ].max)
+      after_end = trim_trailing_partial_word(text, [ exact_end + radius / 2, text.length ].min)
 
       {
-        before: stripped_text[before_start...start].to_s,
-        exact: stripped_text[start...exact_end].to_s,
-        after: stripped_text[exact_end...after_end].to_s
+        before: text[before_start...start].to_s,
+        exact: text[start...exact_end].to_s,
+        after: text[exact_end...after_end].to_s
       }
     end
 
-    # Raw byte offset of `exact`'s start within book_file's text, or nil.
-    # 1) exact substring search, disambiguated by before/after context
-    #    when it isn't unique; 2) fuzzy fallback keyed on the rarest
-    #    long token, accepted only above FUZZY_THRESHOLD similarity.
-    def locate(book_file, exact, before: nil, after: nil)
-      stripped_text, offsets = load_or_build(book_file)
-      query = normalize(exact)
-      return nil if query.empty? || stripped_text.empty?
-
-      occurrences = find_all(stripped_text, query)
-      index =
-        if occurrences.size <= 1
-          occurrences.first
-        else
-          disambiguate(stripped_text, query, occurrences, normalize(before.to_s), normalize(after.to_s))
-        end
-      return offsets[index] if index
-
-      fuzzy_locate(stripped_text, offsets, query)
+    # Byte offset of the start of the passage `exact` in the file's text, or
+    # nil when it is not there or nothing says which of several it is.
+    def locate(book_file, exact, before: nil, after: nil, half: nil)
+      locate_in(load_or_build(book_file, half), exact, before: before, after: after)
     end
 
-    # Same normalization stripped_text was built with, applied to a plain
-    # query string so the two sides are comparable.
-    def normalize(text)
-      text.to_s.gsub(TAG_RE, "").gsub(ENTITY_GLOBAL) { decode_entity(Regexp.last_match) }.gsub(/\s+/, " ").strip
+    # The same in an index already at hand. The first NEEDLE_LENGTH letters
+    # are searched for as they are, and of several places the one whose
+    # surroundings match longest is taken. A passage that differs somewhere
+    # is looked up piece by piece.
+    def locate_in(index, exact, before: nil, after: nil)
+      exact = letters_of(exact)
+      return nil if exact.empty?
+
+      before = letters_of(before)
+      after = letters_of(after)
+      needle = exact[0, NEEDLE_LENGTH].b
+      hits = find_all(index.letters, needle)
+      at = if hits.empty?
+        locate_by_windows(index.letters, before, exact, after)
+      elsif hits.one?
+        hits.first
+      else
+        best_hit(index.letters, needle, hits, before.b, (exact + after).b.byteslice(needle.bytesize..))
+      end
+      at && offset_at(index.letter_offsets, at)
     end
 
-    # -- disk cache, content-addressed by book_file's sha256 -------------
+    # -- disk cache, content-addressed by the delivered file's sha256 ------
 
-    def load_or_build(book_file)
+    def load_or_build(book_file, half)
       # Never reads a DRM-protected file's text: no snippet, no anchor.
-      return [ "", [] ] if book_file.drm_protected?
+      return build("") if book_file.drm_protected?
 
-      path = cache_path(book_file.sha256)
-      return Marshal.load(File.binread(path)) if File.exist?(path)
-
-      pair = build(book_file)
-      write_cache(path, pair)
-      pair
+      path = cache_path(book_file.delivery_sha256, half)
+      read_cache(path) || build(Library::Mobi.raw_text(book_file.delivery_path, half: half)).tap { |index| write_cache(path, index) }
     end
 
-    def build(book_file)
-      build_offset_pair(Library::Mobi.raw_text(book_file.absolute_path))
+    # The number is the shape of the entry; an entry of another shape has
+    # another name and is never read.
+    def cache_path(sha256, half = nil)
+      CACHE_ROOT.join("#{sha256}-#{half || "opened"}-2.bin")
     end
 
-    def cache_path(sha256)
-      CACHE_ROOT.join("#{sha256}.bin")
+    # The file is the byte lengths of the index's four parts, four bytes each,
+    # and then the parts. nil when there is none, or not a whole one.
+    def read_cache(path)
+      File.open(path, "rb") do |io|
+        lengths = io.read(16).to_s.unpack("N4").compact
+        next unless lengths.size == 4 && io.size == 16 + lengths.sum
+
+        text, *others = lengths.map { |length| io.read(length) }
+        Index.new(text.force_encoding(Encoding::UTF_8), *others)
+      end
+    rescue SystemCallError
+      nil
     end
 
-    def write_cache(path, pair)
+    def write_cache(path, index)
       FileUtils.mkdir_p(path.dirname)
       tmp = Pathname.new("#{path}.tmp-#{SecureRandom.hex(8)}")
-      File.binwrite(tmp, Marshal.dump(pair))
+      parts = index.to_a.map(&:b)
+      File.binwrite(tmp, parts.map(&:bytesize).pack("N4") + parts.join)
       File.rename(tmp, path)
     rescue SystemCallError
       nil # best-effort — a failed cache write shouldn't break anchoring
     end
 
-    # -- building stripped_text + offsets ---------------------------------
+    # -- building the index -----------------------------------------------
 
-    def build_offset_pair(raw_text)
-      detagged, byte_offsets = strip_tags(raw_text.to_s.b)
-      chars, char_offsets = split_chars(detagged, byte_offsets)
-      decode_entities_and_collapse(chars, char_offsets)
-    end
+    # Walks the markup once, token by token, noting where each character and
+    # each letter came from.
+    def build(raw)
+      # Bytes that are not UTF-8 become as many spaces: every offset after
+      # them stays true.
+      markup = raw.dup.force_encoding(Encoding::UTF_8).scrub { |bytes| " " * bytes.bytesize }
+      scanner = StringScanner.new(markup)
+      text = +""
+      text_offsets = []
+      letters = +"".b
+      letter_offsets = []
+      folded = Hash.new { |folds, cluster| folds[cluster] = fold(cluster).b }
 
-    # Removes <...> tag spans, keeping a parallel array of each surviving
-    # byte's offset in the original (still-binary) raw string.
-    def strip_tags(raw)
-      detagged = +"".b
-      offsets = []
-      pos = 0
-      raw.scan(TAG_RE) do
-        match = Regexp.last_match
-        if match.begin(0) > pos
-          detagged << raw.byteslice(pos, match.begin(0) - pos)
-          offsets.concat((pos...match.begin(0)).to_a)
-        end
-        pos = match.end(0)
-      end
-      if pos < raw.bytesize
-        detagged << raw.byteslice(pos, raw.bytesize - pos)
-        offsets.concat((pos...raw.bytesize).to_a)
-      end
-      [ detagged, offsets ]
-    end
+      until scanner.eos?
+        at = scanner.pos
+        next if scanner.skip(TAG)
 
-    # Regroups the (still-binary) detagged bytes into UTF-8 characters —
-    # each character's own offset is its first byte's original offset.
-    # each_char groups multibyte sequences correctly even over invalid
-    # UTF-8 (it falls back to one byte per "char" there), so the byte
-    # accounting stays correct either way.
-    def split_chars(detagged, byte_offsets)
-      text = detagged.dup.force_encoding("UTF-8")
-      chars = []
-      offsets = []
-      cursor = 0
-      text.each_char do |char|
-        chars << char
-        offsets << byte_offsets[cursor]
-        cursor += char.bytesize
-      end
-      [ chars, offsets ]
-    end
+        if scanner.skip(ENTITY)
+          run = decode_entity(scanner)
+          next unless run
 
-    # Decodes HTML entities (each always collapses to exactly one output
-    # char) and collapses whitespace runs to a single space, in one pass
-    # over the per-char arrays from split_chars.
-    def decode_entities_and_collapse(chars, offsets)
-      out = +""
-      out_offsets = []
-      i = 0
-      n = chars.size
-      last_was_space = false
-
-      while i < n
-        lookahead = chars[i, [ 12, n - i ].min].join
-        if (match = ENTITY_ANCHORED.match(lookahead))
-          out << decode_entity(match)
-          out_offsets << offsets[i]
-          last_was_space = false
-          i += match[0].length
-        elsif chars[i].match?(WHITESPACE_RE)
-          unless last_was_space
-            out << " "
-            out_offsets << offsets[i]
-            last_was_space = true
-          end
-          i += 1
+          step = 0 # all of it sits where the entity starts
         else
-          out << chars[i]
-          out_offsets << offsets[i]
-          last_was_space = false
-          i += 1
+          run = scanner.scan(WORD) || scanner.scan(SPACE) || scanner.scan(OTHER)
+          step = 1 # bytes in the markup for each byte of the run
+        end
+
+        if run.match?(SPACE)
+          next if text.end_with?(" ")
+
+          text << " "
+          text_offsets << at
+          next
+        end
+
+        text << run
+        if run.ascii_only? && step == 1
+          offsets = (at...at + run.bytesize).to_a
+          text_offsets.concat(offsets)
+          next unless run.match?(WORD)
+
+          letters << run.downcase
+          letter_offsets.concat(offsets)
+        else
+          word = run.match?(WORD)
+          run.each_grapheme_cluster do |cluster|
+            if word
+              letters << folded[cluster]
+              letter_offsets.concat([ at ] * folded[cluster].bytesize)
+            end
+            cluster.each_char do |char|
+              text_offsets << at
+              at += char.bytesize * step
+            end
+          end
         end
       end
 
-      [ out, out_offsets ]
+      Index.new(text, text_offsets.pack("N*"), letters, letter_offsets.pack("N*"))
     end
 
-    def decode_entity(match)
-      case match[0]
-      when "&amp;" then "&"
-      when "&lt;" then "<"
-      when "&gt;" then ">"
-      when "&quot;" then "\""
-      else
-        codepoint = match[1] ? match[1].to_i : match[2]&.to_i(16)
-        codepoint ? [ codepoint ].pack("U") : match[0]
-      end
+    # The character an entity stands for; nil for a number that is none.
+    def decode_entity(scanner)
+      return NAMED[scanner[3]] if scanner[3]
+
+      char = [ scanner[1] ? scanner[1].to_i : scanner[2].hex ].pack("U")
+      char if char.valid_encoding?
     rescue RangeError
-      match[0] # malformed numeric ref (out of Unicode range) — leave as-is
+      nil
     end
 
-    # -- offset <-> index -------------------------------------------------
+    # Letters and digits as they are compared: one form for characters that
+    # can be written in several (ligatures, combining accents), no case.
+    def fold(string)
+      string.ascii_only? ? string.downcase : string.unicode_normalize(:nfkc).downcase
+    end
 
-    # Nearest stripped-text char index for a raw byte offset. `offsets` is
-    # non-decreasing, so this binary-searches for the closest neighbor —
-    # covers both "past EOF" (clamps to the last index) and "inside a
-    # removed tag span" (picks whichever surviving char is numerically
-    # closest in raw bytes).
-    def stripped_index_for_offset(offsets, raw_offset)
-      lo = 0
-      hi = offsets.size
-      while lo < hi
-        mid = (lo + hi) / 2
-        offsets[mid] < raw_offset ? lo = mid + 1 : hi = mid
-      end
-      return offsets.size - 1 if lo >= offsets.size
-      return lo if lo.zero?
+    # The folded letters and digits of a plain text, cluster by cluster as
+    # .build folds them.
+    def letters_of(text)
+      text.to_s.scrub("").scan(WORD).flat_map(&:grapheme_clusters).map { |cluster| fold(cluster) }.join
+    end
 
-      (raw_offset - offsets[lo - 1]) <= (offsets[lo] - raw_offset) ? lo - 1 : lo
+    # -- offsets ------------------------------------------------------------
+
+    def offset_at(packed, position)
+      packed.unpack1("N", offset: position * 4)
+    end
+
+    # The character of the text nearest to a byte offset in the markup: the
+    # last one past the end, and the closer neighbour inside a removed tag.
+    def nearest_character(packed, raw_offset)
+      count = packed.bytesize / 4
+      after = (0...count).bsearch { |position| offset_at(packed, position) >= raw_offset }
+      return count - 1 unless after
+      return after if after.zero?
+
+      raw_offset - offset_at(packed, after - 1) <= offset_at(packed, after) - raw_offset ? after - 1 : after
     end
 
     # -- word-boundary trimming --------------------------------------------
@@ -249,110 +261,60 @@ module Reader
       to
     end
 
-    # -- exact + fuzzy search ----------------------------------------------
+    # -- searching the letters (all strings binary, all positions bytes) ----
 
-    def find_all(text, query)
-      occurrences = []
+    def find_all(letters, needle)
+      hits = []
       from = 0
-      while (i = text.index(query, from))
-        occurrences << i
-        from = i + 1
+      while (at = letters.index(needle, from))
+        hits << at
+        from = at + 1
       end
-      occurrences
+      hits
     end
 
-    # Picks the occurrence whose surrounding text best matches the given
-    # before/after context (longest matching suffix/prefix). Both sides
-    # are compared with whitespace trimmed — callers won't generally
-    # preserve the exact single-space seam snippet_at's own output has
-    # at the query boundary. With no context, every candidate scores 0
-    # and the first occurrence wins.
-    def disambiguate(text, query, occurrences, before, after)
-      before = before.strip
-      after = after.strip
-      occurrences.max_by do |index|
-        actual_before = text[[ index - before.length - 5, 0 ].max...index].to_s.strip
-        actual_after = text[(index + query.length)...(index + query.length + after.length + 5)].to_s.strip
-        suffix_overlap(actual_before, before) + prefix_overlap(actual_after, after)
-      end
+    # The hit with the longest run of the same letters around it, +before+ it
+    # and +following+ the needle; nil when two do equally well.
+    def best_hit(letters, needle, hits, before, following)
+      best, second = hits.map { |at|
+        [ common_suffix(letters, at, before) + common_prefix(letters, at + needle.bytesize, following), at ]
+      }.max(2)
+      best.last unless best.first == second.first
     end
 
-    def suffix_overlap(a, b)
-      [ a.length, b.length ].min.downto(1) { |n| return n if a[-n..] == b[-n..] }
-      0
+    # How many bytes ending at +stop+ are those +other+ ends with.
+    def common_suffix(letters, stop, other)
+      count = 0
+      limit = [ stop, other.bytesize ].min
+      count += 1 while count < limit && letters.getbyte(stop - count - 1) == other.getbyte(-count - 1)
+      count
     end
 
-    def prefix_overlap(a, b)
-      [ a.length, b.length ].min.downto(1) { |n| return n if a[0, n] == b[0, n] }
-      0
+    # How many bytes from +start+ are those +other+ starts with.
+    def common_prefix(letters, start, other)
+      count = 0
+      count += 1 while count < other.bytesize && letters.getbyte(start + count) == other.getbyte(count)
+      count
     end
 
-    def fuzzy_locate(text, offsets, query)
-      token = rarest_token(text, query)
-      return nil unless token
+    # Where the page starts according to pieces of it and of its
+    # surroundings that occur once in the book: the estimate of the piece
+    # nearest to the start that a second piece agrees with, else nil.
+    def locate_by_windows(letters, before, exact, after)
+      passage = before + exact + after
+      estimates = (0..passage.length - WINDOW_LENGTH).step(WINDOW_LENGTH).filter_map do |first|
+        window = passage[first, WINDOW_LENGTH].b
+        hit = letters.index(window)
+        next if hit.nil? || letters.index(window, hit + 1)
 
-      token_offset = query.index(token)
-      positions = find_all(text, token)
-      return nil if positions.empty?
-
-      best_index = nil
-      best_similarity = 0.0
-      positions.each do |position|
-        window_start = [ position - token_offset, 0 ].max
-        window = text[window_start, query.length].to_s
-        score = similarity(window, query)
-        if score > best_similarity
-          best_similarity = score
-          best_index = window_start
-        end
+        from_start = passage[0, first].bytesize - before.bytesize
+        [ from_start.abs, hit - from_start ]
       end
 
-      return nil unless best_index && best_similarity >= FUZZY_THRESHOLD
-
-      offsets[best_index]
-    end
-
-    # Rarest (fewest occurrences in text) token of at least FUZZY_MIN_TOKEN
-    # chars, falling back to the single longest token when the query has
-    # none that long. A token the typo/OCR error landed on has zero
-    # literal occurrences — trivially "rarest" but useless as a search
-    # anchor, so tokens that actually occur are preferred over ones that
-    # don't; only fall through to a non-occurring token if every
-    # candidate is absent.
-    def rarest_token(text, query)
-      words = query.scan(/\S+/)
-      tokens = words.select { |word| word.length >= FUZZY_MIN_TOKEN }
-      tokens = words.sort_by { |word| -word.length }.first(1) if tokens.empty?
-      return nil if tokens.empty?
-
-      present = tokens.select { |token| text.include?(token) }
-      (present.presence || tokens).min_by { |token| text.scan(token).size }
-    end
-
-    def similarity(a, b)
-      max_len = [ a.length, b.length ].max
-      return 1.0 if max_len.zero?
-
-      1 - (levenshtein(a, b).to_f / max_len)
-    end
-
-    # Bounded by construction: only ever called on fixed, ~snippet-length
-    # windows (never the full document), so plain O(n*m) DP is cheap.
-    def levenshtein(a, b)
-      a_chars = a.chars
-      b_chars = b.chars
-      previous = (0..b_chars.size).to_a
-
-      a_chars.each_with_index do |a_char, i|
-        current = [ i + 1 ]
-        b_chars.each_with_index do |b_char, j|
-          cost = a_char == b_char ? 0 : 1
-          current << [ previous[j + 1] + 1, current[j] + 1, previous[j] + cost ].min
-        end
-        previous = current
+      _, start = estimates.sort.find do |_, estimate|
+        estimates.count { |_, other| (other - estimate).abs <= WINDOW_DRIFT } > 1
       end
-
-      previous.last
+      start&.clamp(0, letters.bytesize - 1)
     end
   end
 end

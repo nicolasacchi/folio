@@ -44,6 +44,36 @@ RSpec.describe Library::Embeddings do
     expect(hits.size).to eq(2)
   end
 
+  describe "among a given list of books" do
+    # Books on a quarter circle: the further along, the further from the first.
+    def at_angle(radians)
+      [ Math.cos(radians), Math.sin(radians) ] + [ 0.0 ] * (described_class::DIMENSIONS - 2)
+    end
+
+    let!(:books) { (0..30).map { |n| create(:book, title: "Book #{n}") } }
+
+    before do
+      angles = books.each_with_index.to_h { |book, n| [ described_class.text_for(book), n * 0.05 ] }
+      allow(described_class).to receive(:embed) { |texts| texts.map { |text| at_angle(angles.fetch(text)) } }
+      described_class.index_books!(books)
+    end
+
+    def nearest_titles(**options)
+      ids = described_class.nearest(book: books.first, **options).map(&:first)
+      ids.map { |id| books.find { |book| book.id == id }.title }
+    end
+
+    it "finds the nearest of them, though nearer books outside the list would fill the answer" do
+      expect(nearest_titles(limit: 2)).to eq([ "Book 1", "Book 2" ])
+      expect(nearest_titles(limit: 2, among: books.values_at(30, 28, 25).map(&:id))).to eq([ "Book 25", "Book 28" ])
+    end
+
+    it "leaves the book itself out when it is on the list, and finds nothing in an empty one" do
+      expect(nearest_titles(limit: 2, among: books.values_at(0, 28, 25).map(&:id))).to eq([ "Book 25", "Book 28" ])
+      expect(nearest_titles(limit: 2, among: [])).to eq([])
+    end
+  end
+
   it "re-embedding a book replaces its vector instead of duplicating it" do
     book = create(:book, title: "Original")
     described_class.index_book!(book)

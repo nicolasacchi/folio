@@ -44,8 +44,8 @@ RSpec.describe "API v1 manifest (reader profiles)", type: :request do
       expect(readers.map { |entry| entry["id"] }).to all(match(/\A[0-9]{1,9}\z/))
     end
 
-    it "gives every reader exactly the four members" do
-      expect(readers.map(&:keys)).to all(contain_exactly("id", "name", "stats", "quote"))
+    it "gives every reader exactly the five members" do
+      expect(readers.map(&:keys)).to all(contain_exactly("id", "name", "stats", "quote", "child"))
     end
 
     it "puts the device's main user first, then by id" do
@@ -61,7 +61,7 @@ RSpec.describe "API v1 manifest (reader profiles)", type: :request do
 
       expect(body["version"]).to eq(4)
       expect(body.keys).to include("paused", "generated_at", "items", "removals", "status_url", "clippings_url",
-                                   "device_settings", "readers", "default_reader")
+                                   "device_settings", "readers", "default_reader", "leave_code")
     end
 
     it "is empty, with no default, while the device's Reader profiles switch is off" do
@@ -292,7 +292,7 @@ RSpec.describe "API v1 manifest (reader profiles)", type: :request do
 
       expect(device.catalog_notes).to be(true)
       expect(readers.map { |entry| entry["quote"] }).to eq([ nil, nil ])
-      expect(reader(serena).keys).to contain_exactly("id", "name", "stats", "quote")
+      expect(reader(serena).keys).to contain_exactly("id", "name", "stats", "quote", "child")
     end
 
     it "is cleaned like every text that crosses, and cut to 280 and 120 characters" do

@@ -51,8 +51,11 @@ class BooksController < ApplicationController
       # active delivery they own, on any device). "On my Kindle" is this
       # with the signed-in reader.
       @reader = readers.find { |reader| reader.id.to_s == params[:reader].to_s }
+      # ?child=<user id>: what that child finds in the Kindle's catalog, for a
+      # parent to look through.
+      @child = children.find { |child| child.id.to_s == params[:child].to_s }
 
-      scope = Book.all
+      scope = @child ? ChildCatalog.books(@child) : Book.all
       scope = scope.where(id: @reader.deliveries.active.select(:book_id)) if @reader
       scope = scope.where(author: @author) if @author
       scope = scope.where(series: @series) if @series
@@ -108,6 +111,7 @@ class BooksController < ApplicationController
       # grid below responds to filters/paging. Merges web + Kindle progress.
       @currently_reading = Book.keep_reading_for(Current.user, limit: 10)
       @on_my_kindle = Current.user.deliveries.active.distinct.count(:book_id) if reader_profiles?
+      @showable = showable_set
     end
   end
 
@@ -122,6 +126,7 @@ class BooksController < ApplicationController
     @devices = devices
     @preferred_device_id = preferred_id
     @deliveries = @book.deliveries.includes(:owner).index_by(&:device_id)
+    @child_marks = @book.child_books.index_by(&:user_id)
     @annotations = @book.annotations.with_content.includes(:device, :user).recent.limit(100)
     @history = ReadingHistory.new(@book.reading_samples.visible_to(Current.user), window: nil)
     @vocab_entries = @book.vocab_entries.where(user: Current.user).includes(:book).recent.limit(50)
@@ -285,6 +290,17 @@ class BooksController < ApplicationController
 
   def set_book
     @book = Book.find(params[:id])
+  end
+
+  # An author or a series, shown whole and on its own, can be added to a
+  # child's catalog in one go (ChildBooksController): what names it, and how
+  # many of its books each child already sees. nil on any other page.
+  def showable_set
+    names = { author: @author, series: @series }.compact
+    others = [ @format, @drm, @external, @drm_free, @year, @language, @added, @category, @category_root, @reader, @child ]
+    return if names.size != 1 || others.any? || @total.zero? || children.empty?
+
+    { names: names, seen: children.to_h { |child| [ child, ChildCatalog.books(child).where(names).count ] } }
   end
 
   def parse_date(value)

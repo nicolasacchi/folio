@@ -12,10 +12,10 @@ module KindleCatalog
 
     module_function
 
-    def call(name)
+    def call(name, audience)
       raise NotFound unless TITLES.key?(name)
 
-      counts = letter_counts(name)
+      counts = letter_counts(name, audience)
       cells = (Keys::LETTERS + [ Keys::OTHER ]).map do |letter|
         count = counts.fetch(letter, 0)
         { k: count.positive? ? "#{name}:#{letter}" : nil, label: Keys.letter_label(letter), count: count }
@@ -25,11 +25,11 @@ module KindleCatalog
     end
 
     # letter => number of authors, series or books under it.
-    def letter_counts(name)
+    def letter_counts(name, audience)
       case name
-      when "authors" then names_by_letter(Index.authors).transform_values(&:size)
-      when "series" then names_by_letter(Index.series).transform_values(&:size)
-      else Book.group(Arel.sql(TITLE_LETTER_SQL)).count
+      when "authors" then names_by_letter(Index.authors(audience)).transform_values(&:size)
+      when "series" then names_by_letter(Index.series(audience)).transform_values(&:size)
+      else audience.books.group(Arel.sql(TITLE_LETTER_SQL)).count
       end
     end
 

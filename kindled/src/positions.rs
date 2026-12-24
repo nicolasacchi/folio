@@ -30,6 +30,11 @@
 //!     table), once the book is at rest.
 //!   * [`follow_rename`] takes a live sidecar along to the book's new file
 //!     name, for the one replacement during which the book changed hands.
+//!   * [`edit_live`] is the way in for the one change that is made INSIDE a
+//!     sidecar: with `RESUME=1` the page in the holder's position file
+//!     (resume.rs), right before Folio Home opens the book for them.
+//!   * [`restore_aside`] puts a reader's sidecar aside that came from the
+//!     server, with `RESUME=1` and a book that is delivered again.
 //!
 //! A live sidecar is only ever moved while the book is at rest: the reader
 //! application is not in front and the sidecar was not written a moment ago.
@@ -38,9 +43,10 @@
 //!
 //! The rules of every write here: under the sidecar lock (`lock.rs`); the
 //! local pause and the userstore are checked again right before; sidecars
-//! are only ever renamed, never copied and never deleted; nothing is created
-//! outside `<base>/positions`, and the base directory itself is never
-//! created. Only a removal of the book deletes its directory here
+//! are only ever renamed, never deleted, and what is in them stays as it is
+//! but for the page [`edit_live`] is for; nothing is created outside
+//! `<base>/positions` but that one file, and the base directory itself is
+//! never created. Only a removal of the book deletes its directory here
 //! ([`remove_book`]), after every sidecar in it reached the server.
 
 #![cfg_attr(
@@ -300,6 +306,38 @@ pub fn current(config: &Config, book_id: &str) -> Option<Seen> {
     }
 }
 
+/// Where `reader`'s own sidecar of the book is right now, and the stem its
+/// files are named after: beside the book when they hold it (and while nobody
+/// does, when `owner` is them or nobody), else put aside. `Ok(None)`: they
+/// have none on this Kindle. An error when that cannot be told: a swap is
+/// unfinished, the slot cannot be read, or something else is in the place of
+/// a sidecar. Nothing is locked and nothing is written; [`hold`] looks again.
+pub fn own_sidecar(
+    config: &Config,
+    book_id: &str,
+    book_path: &Path,
+    reader: &str,
+    owner: Option<&str>,
+) -> io::Result<Option<(PathBuf, String)>> {
+    let book = Book::new(config, book_id, book_path)
+        .ok_or_else(|| other(format!("{} is not a book of ours", book_path.display())))?;
+    let slot = match slot_state(config, book_id) {
+        SlotState::Absent => None,
+        SlotState::Present(slot) if slot.swap.is_none() => Some(slot),
+        SlotState::Present(_) => return Err(other(format!("a swap of {book_id} is unfinished"))),
+        SlotState::Unreadable => return Err(other(format!("the slot of {book_id} cannot be read"))),
+    };
+    let holder = slot.as_ref().and_then(|slot| slot.holder.as_deref());
+    let owner = owner.filter(|owner| api::valid_reader_id(owner));
+    let (dir, stem) = if holder.or(owner).unwrap_or(reader) == reader {
+        (book.live, book.stem)
+    } else {
+        let stem = slot.as_ref().and_then(|slot| slot.stems.get(reader).cloned());
+        (book.stash(reader)?, stem.unwrap_or(book.stem))
+    };
+    Ok(dir_there(&dir)?.then_some((dir, stem)))
+}
+
 /// The readers whose sidecar of `book_id` is put aside, with the newest
 /// content mtime of each. Symbolic links are never followed.
 fn stashed(config: &Config, book_id: &str) -> Vec<(String, Option<u64>)> {
@@ -350,7 +388,7 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-fn exists(path: &Path) -> bool {
+pub(crate) fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
@@ -379,7 +417,7 @@ fn other(message: String) -> io::Error {
 
 /// `path` as a real directory: created (one level, never its parents) when
 /// nothing is there, refused when something else is.
-fn real_dir_or_create(path: &Path) -> io::Result<()> {
+pub(crate) fn real_dir_or_create(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(other(format!("{} is not a directory", path.display()))),
@@ -414,6 +452,9 @@ enum Stamp {
     /// Nothing is being opened (a pass names the book's owner, a swap cut
     /// short is settled): the mtime is the epoch.
     Unopened,
+    /// Nothing is being opened and it says when that last was: the mtime is
+    /// this one.
+    Since(std::time::SystemTime),
 }
 
 /// Replaces the book's slot: a temporary file beside it (`O_NOFOLLOW`),
@@ -428,12 +469,17 @@ fn write_slot(config: &Config, book_id: &str, slot: &Slot, stamp: Stamp) -> io::
     let mut file = state::create_nofollow(&tmp)?;
     file.write_all(&serde_json::to_vec(slot)?)?;
     file.sync_all()?;
-    if stamp == Stamp::Unopened {
+    let date = match stamp {
+        Stamp::Opened => None,
+        Stamp::Unopened => Some(std::time::UNIX_EPOCH),
+        Stamp::Since(opened) => Some(opened),
+    };
+    if let Some(date) = date {
         // After the bytes are on disk, so that no later flush of them moves
         // the date again. A stamp that cannot be set, or that a power cut
         // loses, costs a pass one wait of BOOK_IN_USE_SECS on this book and
         // nothing else.
-        if let Err(error) = state::set_file_time(&file, std::time::UNIX_EPOCH) {
+        if let Err(error) = state::set_file_time(&file, date) {
             logln!("positions: could not stamp the slot of {book_id} as unopened ({error})");
         }
     }
@@ -501,7 +547,7 @@ impl<'a> Book<'a> {
 /// new stem is left alone, so running it twice changes nothing. A file that
 /// cannot be renamed is logged and left: the reader then starts that part of
 /// the sidecar afresh, and nothing is lost.
-fn rename_stem(dir: &Path, old: &str, new: &str) {
+pub(crate) fn rename_stem(dir: &Path, old: &str, new: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -818,6 +864,41 @@ fn at_rest(live: &Path, started: Instant, wait: Duration) -> bool {
     }
 }
 
+/// Is the book closed, so that its live sidecar may be touched? The reader
+/// application is not in front, and the sidecar was not written a moment ago.
+fn closed(config: &Config, options: &SwapOptions, book: &Book) -> Result<(), Refusal> {
+    let started = Instant::now();
+    match options.foreground(config, options.rest_wait) {
+        Some(app) if app == lipc::APP_READER => return Err(Refusal::Saving),
+        Some(_) => {}
+        None => {
+            logln!(
+                "positions: appmgrd did not say which app is in front; the sidecar of \
+                 {} is not touched",
+                book.id
+            );
+            return Err(Refusal::Failed);
+        }
+    }
+    if at_rest(&book.live, started, options.rest_wait) {
+        Ok(())
+    } else {
+        Err(Refusal::Saving)
+    }
+}
+
+/// The sidecar lock, for as long as the file stays open.
+fn locked(options: &SwapOptions) -> Result<fs::File, Refusal> {
+    match lock::acquire_sdr(&options.lock_paths, options.lock_wait) {
+        SdrLock::Held(file) => Ok(file),
+        SdrLock::Busy => Err(Refusal::Saving),
+        SdrLock::Unavailable => {
+            logln!("positions: no usable sidecar lock file (/var/run, /tmp); nothing is touched");
+            Err(Refusal::Failed)
+        }
+    }
+}
+
 /// Makes `reader` the holder of the live sidecar of the book at `book_path`
 /// before Folio Home opens it for them (contract 6.2). `owner` is the book's
 /// owner as the cache knows it, `None` for a shared book; `halted` is the
@@ -877,36 +958,16 @@ pub fn hold(
     };
     if moves {
         // The live sidecar must be at rest before it is moved.
-        let started = Instant::now();
-        match options.foreground(config, options.rest_wait) {
-            Some(app) if app == lipc::APP_READER => return Err(Refusal::Saving),
-            Some(_) => {}
-            None => {
-                logln!(
-                    "positions: appmgrd did not say which app is in front; the sidecar of \
-                     {book_id} is not moved"
-                );
-                return Err(Refusal::Failed);
-            }
-        }
-        if !at_rest(&book.live, started, options.rest_wait) {
-            return Err(Refusal::Saving);
-        }
+        closed(config, options, &book)?;
     }
 
-    let _lock = match lock::acquire_sdr(&options.lock_paths, options.lock_wait) {
-        SdrLock::Held(file) => file,
-        SdrLock::Busy => return Err(Refusal::Saving),
-        SdrLock::Unavailable => {
-            logln!("positions: no usable sidecar lock file (/var/run, /tmp); nothing is moved");
-            return Err(Refusal::Failed);
-        }
-    };
+    let _lock = locked(options)?;
     if halted() {
         return Err(Refusal::Paused);
     }
-    // Asked again now that the lock is held: see above.
-    if options.replacing(book_id) {
+    // Asked again now that the lock is held: see above. A replacement or a
+    // removal that ended meanwhile took the file with it.
+    if options.replacing(book_id) || !exists(book_path) {
         return Err(Refusal::Saving);
     }
     let mut settled_now = false;
@@ -961,6 +1022,93 @@ pub fn hold(
     swap(&book, slot, &from, reader)
         .map(|()| Held::Swapped)
         .map_err(|error| failed("the swap", error))
+}
+
+/// A live sidecar as [`edit_live`] hands it to its edit.
+pub struct Live {
+    /// `<stem>.sdr`; there is none yet when the holder has not opened the
+    /// book on this Kindle.
+    pub dir: PathBuf,
+    pub stem: String,
+    /// `<base>/positions/<book id>`, for what the edit keeps.
+    pub kept: PathBuf,
+}
+
+/// Runs `edit` on the live sidecar of a book that `reader` holds, right
+/// before Folio Home opens it for them. The conditions are those of a swap
+/// ([`hold`]): the book is closed, no pass is replacing its file, the sidecar
+/// lock is held, and the pause and the userstore are looked at under it. The
+/// slot is dated first, so that a pass leaves the book alone from here on; a
+/// slot that cannot be written ends it with nothing changed. The edit itself
+/// must change the sidecar in one step, its last.
+pub fn edit_live(
+    config: &Config,
+    options: &SwapOptions,
+    halted: &dyn Fn() -> bool,
+    book_id: &str,
+    book_path: &Path,
+    reader: &str,
+    edit: &dyn Fn(&Live) -> io::Result<()>,
+) -> Result<(), Refusal> {
+    let Some(book) = Book::new(config, book_id, book_path) else {
+        return Err(Refusal::Failed);
+    };
+    if options.replacing(book_id) {
+        return Err(Refusal::Saving);
+    }
+    closed(config, options, &book)?;
+    let _lock = locked(options)?;
+    if halted() {
+        return Err(Refusal::Paused);
+    }
+    if options.replacing(book_id) || !exists(book_path) {
+        return Err(Refusal::Saving);
+    }
+    let slot = match slot_state(config, book_id) {
+        SlotState::Present(slot)
+            if slot.swap.is_none() && slot.holder.as_deref() == Some(reader) =>
+        {
+            slot
+        }
+        // It changed hands since it was made this reader's.
+        _ => return Err(Refusal::Saving),
+    };
+    write_slot(config, book_id, &slot, Stamp::Opened)
+        .and_then(|()| ensure_book_dir(config, book_id))
+        .and_then(|kept| edit(&Live { dir: book.live, stem: book.stem, kept }))
+        .map_err(|error| {
+            logln!("positions: the page of {book_id} for reader {reader} was not set: {error}");
+            Refusal::Failed
+        })
+}
+
+/// Puts a sidecar aside for `reader` that the server had, while the book's
+/// file is not there yet: `unpack` makes the directory it is given, with its
+/// files named after `stem`. `Ok(false)`, and nothing is done, unless the book
+/// has a holder who is somebody else and `reader` has nothing here. The caller
+/// holds the sidecar lock and has checked the pause and the userstore.
+pub fn restore_aside(
+    config: &Config,
+    book_id: &str,
+    reader: &str,
+    stem: &str,
+    unpack: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    let SlotState::Present(mut slot) = slot_state(config, book_id) else {
+        return Ok(false);
+    };
+    let Some(dir) = stash_dir(config, book_id, reader) else {
+        return Ok(false);
+    };
+    let theirs = slot.holder.as_deref().is_none_or(|holder| holder == reader);
+    if slot.swap.is_some() || theirs || exists(&dir) {
+        return Ok(false);
+    }
+    unpack(&dir)?;
+    slot.stems.insert(reader.to_string(), stem.to_string());
+    let opened = Duration::from_secs(opened_at(config, book_id).unwrap_or(0));
+    let opened = std::time::UNIX_EPOCH.checked_add(opened).unwrap_or(std::time::UNIX_EPOCH);
+    write_slot(config, book_id, &slot, Stamp::Since(opened)).map(|()| true)
 }
 
 /// What a pass step on a book starts with: an unfinished swap is finished

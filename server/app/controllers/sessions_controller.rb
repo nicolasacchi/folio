@@ -6,7 +6,7 @@ class SessionsController < ApplicationController
   end
 
   def create
-    if user = User.authenticate_by(params.permit(:email_address, :password))
+    if user = User.authenticate_grown_up(params.permit(:email_address, :password))
       start_new_session_for user
       redirect_to after_authentication_url
     else
@@ -20,7 +20,9 @@ class SessionsController < ApplicationController
   # session row itself changes user, so the cookie and its age stay as they
   # are, and the reader lands back on the page they were on. A session
   # therefore says nothing about who signed in: removing a user or changing a
-  # password ends all of them (UsersController, PasswordsController).
+  # password ends all of them (UsersController, PasswordsController). A child
+  # cannot sign in for the same reason, but a grown-up may read as one here, and
+  # then still sees the whole library.
   def update
     reader = User.find(params[:user_id])
     Current.session.update!(user: reader)

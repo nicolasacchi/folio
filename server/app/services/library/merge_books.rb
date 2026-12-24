@@ -50,9 +50,26 @@ class Library::MergeBooks
     if source.book_files.none?
       # Reading history is the owner's long-term record: it follows the book.
       source.reading_samples.update_all(book_id: target.id)
+      move_child_books(source, target)
       source.reload.destroy!
     end
     BookSearch.index_book!(target)
     moved
   end
+
+  # What a parent said about the book for each child follows it too. Hidden
+  # wins: whichever of the two was hidden from a child, the merged book is.
+  # The target's marks are read afresh, never from its loaded association: a
+  # group of duplicates is merged one by one into the same target object.
+  def self.move_child_books(source, target)
+    marks = ChildBook.where(book_id: target.id).index_by(&:user_id)
+    source.child_books.each do |mark|
+      if (kept = marks[mark.user_id])
+        kept.update!(allowed: false) if kept.allowed? && !mark.allowed?
+      else
+        mark.update!(book: target)
+      end
+    end
+  end
+  private_class_method :move_child_books
 end

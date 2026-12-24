@@ -8,6 +8,9 @@
 # in the query string (see ReaderProfiles). Absent, malformed or unknown, the
 # call is made for nobody and the answer is the one from before profiles.
 #
+# For a child, a book outside their catalog (ChildCatalog) does not exist: every
+# route answers 404 not_found, the same as for an unknown id.
+#
 # Answers are JSON with `ok`. Failures are `{ ok: false, error: <code> }`; the
 # two shapes the API has always had (401 unauthorized, 503 database busy) are
 # unchanged. Checks run in order: Rack::Attack, the token (401), the device's
@@ -41,9 +44,13 @@ class Api::V1::Catalog::BaseController < Api::V1::BaseController
   end
 
   def find_book
-    book = Book.find_by(public_id: params[:public_id].to_s)
+    book = current_audience.find(params[:public_id].to_s)
     render_error("not_found", :not_found) unless book
     book
+  end
+
+  def current_audience
+    @current_audience ||= KindleCatalog::Audience.new(current_reader)
   end
 
   # The reader the call is made for, or nil. Read from the query string only,

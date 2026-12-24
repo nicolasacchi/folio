@@ -123,6 +123,19 @@ class Conversion < ApplicationRecord
     swept
   end
 
+  # Pending again after a failure or a worker that died, so that its job,
+  # which passes over every conversion that is not pending, does the work when
+  # it runs once more. Stays as it is once completed, or while another
+  # conversion of the book to the same format is active (the database allows
+  # only one).
+  def requeue!
+    return if completed? || pending?
+
+    update!(status: "pending", started_at: nil, finished_at: nil, error: nil)
+  rescue ActiveRecord::RecordNotUnique
+    nil
+  end
+
   def mark_running!
     update!(status: "running", started_at: Time.current, error: nil)
   end

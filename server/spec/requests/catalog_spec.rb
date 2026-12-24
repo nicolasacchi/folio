@@ -5,21 +5,6 @@ RSpec.describe "Catalog", type: :request do
 
   before do
     post session_path, params: { email_address: user.email_address, password: "password" }
-    # cancel_queued queries SolidQueue::{Ready,Scheduled,Blocked}Execution
-    # directly, but (as in library_scan_progress_spec) the test database has
-    # no queue database configured (see config/database.yml), so those
-    # tables don't exist here. Normally rspec-rails' AR integration would
-    # let a plain `allow(RealClass).to ...` through without touching the
-    # DB, but this suite's verify_partial_doubles = true (spec_helper.rb)
-    # makes it eagerly load the mocked class's schema to validate the
-    # double — which fails against a table that doesn't exist. Disable
-    # verification just long enough to stub these three classes' queries
-    # to a no-op chain.
-    RSpec::Mocks.configuration.verify_partial_doubles = false
-    [ SolidQueue::ReadyExecution, SolidQueue::ScheduledExecution, SolidQueue::BlockedExecution ].each do |executions|
-      allow(executions).to receive(:joins).and_return(double(where: double(find_each: nil)))
-    end
-    RSpec::Mocks.configuration.verify_partial_doubles = true
   end
 
   describe "POST /catalog/cancel_queued" do

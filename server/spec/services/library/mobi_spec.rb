@@ -35,9 +35,72 @@ RSpec.describe Library::Mobi do
     expect(described_class.text_length(Rails.root.join("tmp/nope.mobi"))).to be_nil
   end
 
+  describe "the two halves of a joint file" do
+    let(:path) { Rails.root.join("tmp", "mobi-halves-#{SecureRandom.hex(4)}.mobi") }
+    # Longer than one text record each.
+    let(:kf8) { "<p class=\"calibre\">caff\u00E8 e pioggia</p>" * 300 }
+    let(:mobi6) { "<p width=\"0\">caff\u00E8 e pioggia</p>" * 250 }
+
+    after { FileUtils.rm_f(path) }
+
+    it "reads the text of each, without the style sheets that follow the KF8 one" do
+      MobiFixture.write_with_halves(path, kf8: kf8, mobi6: mobi6, styles: "p { margin: 0 }" * 500)
+
+      expect(described_class.raw_text(path, half: :kf8)).to eq(kf8.b)
+      expect(described_class.raw_text(path, half: :mobi6)).to eq(mobi6.b)
+      expect(described_class.text_length(path, half: :kf8)).to eq(kf8.bytesize)
+      expect(described_class.text_length(path, half: :mobi6)).to eq(mobi6.bytesize)
+    end
+
+    it "takes the half the Kindle's reader opens when it is not told which" do
+      MobiFixture.write_with_halves(path, kf8: kf8, mobi6: mobi6)
+
+      expect(described_class.raw_text(path)).to eq(kf8.b)
+      expect(described_class.text_length(path)).to eq(kf8.bytesize)
+    end
+
+    # Stored: the empty page of a section, then its content. The Kindle's
+    # positions count with the content inside the page.
+    it "puts the content of each KF8 section inside its page" do
+      page = ->(content) { "<?xml version=\"1.0\"?>\n<html><head/><body>#{content}</body>\n</html>\n" }
+      stored = "#{page.("")}<p>One</p><p>caff\u00E8</p>#{page.("")}<p>Two</p>#{page.("")}"
+      MobiFixture.write_with_halves(path, kf8: stored)
+
+      expect(described_class.raw_text(path)).to eq("#{page.("<p>One</p><p>caff\u00E8</p>")}#{page.("<p>Two</p>")}#{page.("")}".b)
+      expect(described_class.text_length(path)).to eq(stored.bytesize)
+    end
+
+    it "does not pass one half off as the other in a file that has only one" do
+      MobiFixture.write_with_halves(path, kf8: kf8)
+      expect(described_class.raw_text(path, half: :kf8)).to eq(kf8.b)
+      expect(described_class.text_length(path, half: :mobi6)).to be_nil
+      expect { described_class.raw_text(path, half: :mobi6) }.to raise_error(Library::Mobi::Unsupported)
+
+      MobiFixture.write_with_text(path, compression: 1, text_length: mobi6.bytesize, text_records: [ mobi6.b ])
+      expect(described_class.raw_text(path, half: :mobi6)).to eq(mobi6.b)
+      expect(described_class.text_length(path, half: :kf8)).to be_nil
+      expect { described_class.raw_text(path, half: :kf8) }.to raise_error(Library::Mobi::Unsupported)
+    end
+  end
+
   describe ".raw_text" do
     def tmp_path
       Rails.root.join("tmp", "mobi-rawtext-#{SecureRandom.hex(4)}.mobi")
+    end
+
+    # The flags are written here by hand, two bytes at 0xF2 of record 0, into
+    # the shortest header that has them (its length field says 0xE4).
+    it "reads the trailing flags where the MOBI header has them" do
+      path = tmp_path
+      records = [ "abcd", "efgh" ].map { |text| text.b + MobiFixture.trailing_entry(1) }
+      bytes = MobiFixture.build_with_text(compression: Library::Mobi::COMPRESSION_NONE, text_length: 8,
+        text_records: records, mobi_header_length: 0xE4)
+      bytes[bytes[78, 4].unpack1("N") + 0xF2, 2] = "\x00\x02".b
+      File.binwrite(path, bytes)
+
+      expect(described_class.raw_text(path)).to eq("abcdefgh".b)
+    ensure
+      FileUtils.rm_f(path)
     end
 
     # A single-byte 0x80/0xBF back-reference: distance/length packed

@@ -119,6 +119,16 @@ RSpec.describe "Kindle catalog contract", type: :request do
         expect_answer("text-notes-book", 200)
       end
 
+      it "text-notes-choice.json" do
+        reader = create(:user, email_address: "nik@example.com", name: "Nicola")
+        serena = create(:user, email_address: "serena@example.com", name: "Serena")
+        2.times { create(:annotation, book: series_two, device: device, user: reader) }
+        create(:annotation, book: series_two, device: device, user: serena)
+        screen("notes", u: reader.id.to_s, choice: "1")
+        expect_answer("text-notes-choice", 200)
+        expect(json["choice"].map { |tab| tab["label"] }).to eq(%w[Everybody Nicola Serena])
+      end
+
       it "text-notes-empty.json" do
         screen("notes")
         expect_answer("text-notes-empty", 200)

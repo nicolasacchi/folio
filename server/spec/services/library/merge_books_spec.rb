@@ -29,6 +29,50 @@ RSpec.describe Library::MergeBooks do
     expect(target.reading_samples.pluck(:progress_percent)).to eq([ 5.0 ])
   end
 
+  describe "what a parent said about either book for a child" do
+    let(:egon) { create(:user, email_address: "egon@example.com", name: "Egon", child: true) }
+    let(:target) { create(:book, title: "Dune", category: "fiction/kids_ya") }
+    let(:source) { create(:book, title: "Dune", category: "fiction/kids_ya") }
+
+    before { create(:book_file, :on_disk, book: source, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3") }
+
+    def say(book, allowed) = ChildBook.create!(user: egon, book: book, allowed: allowed)
+
+    def seen = ChildCatalog.books(egon.reload)
+
+    it "a merge keeps a hidden book hidden, whichever of the two was, even where the other was added" do
+      say(source, false)
+      described_class.call(source, target)
+      expect(seen).not_to include(target)
+
+      again = create(:book, title: "Dune")
+      create(:book_file, :on_disk, book: again, format: "mobi", path: "#{SecureRandom.hex(4)}/dune.mobi")
+      say(again, true)
+      described_class.call(again, target)
+
+      expect(Book.exists?(again.id)).to be(false)
+      expect(seen).not_to include(target)
+    end
+
+    it "hides the target when it was added and the source hidden" do
+      say(target, true)
+      say(source, false)
+
+      described_class.call(source, target)
+
+      expect(seen).not_to include(target)
+    end
+
+    it "keeps an added book added" do
+      target.update!(category: nil)
+      say(source, true)
+
+      described_class.call(source, target)
+
+      expect(seen).to eq([ target ])
+    end
+  end
+
   it "keeps the source book when a conflicting managed file cannot move" do
     target = create(:book, title: "Dune")
     source = create(:book, title: "Dune")

@@ -27,8 +27,10 @@ RSpec.describe KindleCatalog::Picks do
 
   # nearest(book:) answers from this table: seed id => ids, nearest first.
   def stub_nearest(table)
-    allow(Library::Embeddings).to receive(:nearest) do |book:, limit:|
-      table.fetch(book.id, []).first(limit).each_with_index.map { |id, rank| [ id, rank / 100.0 ] }
+    allow(Library::Embeddings).to receive(:nearest) do |book:, limit:, among:|
+      ids = table.fetch(book.id, [])
+      ids &= among if among
+      ids.first(limit).each_with_index.map { |id, rank| [ id, rank / 100.0 ] }
     end
   end
 
@@ -220,6 +222,41 @@ RSpec.describe KindleCatalog::Picks do
 
       expect(entry[:book_ids]).to eq([])
       expect(described_class.stale?(entry, reader)).to be(false)
+    end
+  end
+
+  describe "a child's picks" do
+    let(:egon) { create(:user, email_address: "egon@example.com", name: "Egon", child: true) }
+    let(:audience) { KindleCatalog::Audience.new(egon) }
+    let(:seed) { kids_book(title: "Seed") }
+
+    def kids_book(**attributes) = book(category: "fiction/kids_ya", **attributes)
+
+    before { ReaderPosition.create!(book: seed, user: egon, percent: 30.0) }
+
+    it "a child's picks come from their own books, however many nearer ones the library has" do
+      nearer = (1..described_class::NEIGHBOURS + 5).map { create(:book) }
+      suits = kids_book(title: "The Paper Fleet")
+      stub_nearest(seed.id => nearer.map(&:id) + [ suits.id ])
+
+      described_class.refresh!(egon)
+
+      expect(described_class.books(audience, device)).to eq([ suits ])
+    end
+
+    it "drop a book at once when a parent hides it, and are then worked out again" do
+      kept = kids_book(title: "The Paper Fleet")
+      gone = kids_book(title: "Saltwater Catechism")
+      stub_nearest(seed.id => [ gone.id, kept.id ])
+      described_class.refresh!(egon)
+      expect { expect(described_class.books(audience, device)).to eq([ gone, kept ]) }
+        .not_to have_enqueued_job(RefreshReaderPicksJob)
+
+      travel(1.minute) { ChildBook.create!(user: egon, book: gone, allowed: false) }
+      later = KindleCatalog::Audience.new(User.find(egon.id))
+
+      expect { expect(described_class.books(later, device)).to eq([ kept ]) }
+        .to have_enqueued_job(RefreshReaderPicksJob).with(egon.id).exactly(:once)
     end
   end
 

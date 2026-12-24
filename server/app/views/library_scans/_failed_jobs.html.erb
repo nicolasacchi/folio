@@ -1,0 +1,34 @@
+<p class="section-label">Failed jobs</p>
+<p class="muted small">
+  Background work that stopped with an error. <b>Try again</b> runs the jobs of a
+  row once more, one after another and after the other work of their queue;
+  <b>Dismiss</b> forgets them.
+</p>
+<% groups.each do |group| %>
+  <% label = job_label(group.job_class) %>
+  <% fields = { job_class: group.job_class, newest_id: group.newest_id } %>
+  <div class="file-row">
+    <span class="stamp stamp--failed"><%= number_with_delimiter(group.count) %> failed</span>
+    <span class="grow small">
+      <b><%= label %></b>
+      <span class="muted">· last one <%= time_ago_in_words(group.last_failed_at) %> ago</span>
+      <% if group.error %>
+        <br><code class="small" style="word-break: break-word;"><%= truncate(group.error, length: 160) %></code>
+      <% end %>
+      <% if group.operations.any? %>
+        <br><span class="muted"><%= group.operations.map { |operation| catalog_operation_label(operation) }.join(" · ") %></span>
+      <% end %>
+      <% if group.books.any? %>
+        <br><%= safe_join(group.books.map { |book| link_to(book.title, book_path(book)) }, " · ") %>
+        <% if group.more? %><span class="muted">· and older ones</span><% end %>
+      <% end %>
+    </span>
+    <span class="row-actions">
+      <%= button_to "Try again", try_again_failed_jobs_path, params: fields, class: "btn btn--quiet",
+            aria: { label: "Try again: #{label}" } %>
+      <%= button_to "Dismiss", dismiss_failed_jobs_path, params: fields, class: "btn btn--danger",
+            aria: { label: "Dismiss: #{label}" },
+            form: { data: { turbo_confirm: "Forget #{pluralize(group.count, "failed job")} (#{label})? The work is not done, and nothing runs it again by itself." } } %>
+    </span>
+  </div>
+<% end %>

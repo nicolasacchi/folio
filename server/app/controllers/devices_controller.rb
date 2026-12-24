@@ -115,7 +115,7 @@ class DevicesController < ApplicationController
   def device_settings_params
     permitted = params.expect(device: [ :name, :low_space_threshold_mb, :auto_evict,
                                         :modern_reader_pinned, :freeze_experiments, :reader_writeback, :paused,
-                                        :main_user_id, :catalog_enabled, :catalog_notes, :reader_profiles ])
+                                        :main_user_id, :catalog_enabled, :catalog_notes, :reader_profiles, :leave_code ])
     permitted[:main_user_id] = nil if permitted[:main_user_id].blank?
     permitted
   end

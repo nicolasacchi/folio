@@ -9,9 +9,10 @@
 > the Kindle's KRDS annotation cache (v2), no offline/PWA book cache, book
 > content iframe is same-origin (CSP nonce mitigates scripts; full origin
 > isolation would need a separate host), solid_queue worker path for
-> KindleWritebackJob proven via perform_now only. The MOBI6-vs-KF8 position
-> unit hypothesis still wants a one-off live-device check before enabling
-> devices.reader_writeback on the real Kindle.
+> KindleWritebackJob proven via perform_now only. The position unit is
+> measured (`bin/rails reading:measure_positions`): positions made by the
+> Paperwhite 12 count in the KF8 text of the delivered file, 6 highlights of 6
+> at 0 bytes. devices.reader_writeback itself has not run on the real Kindle.
 
 In-browser ebook reader inside Folio with Kindle parity: full-screen reading,
 notes & highlights, word lookup, mobile-first navigation, and **two-way
@@ -36,12 +37,14 @@ native MOBI/KF8). Vendored snapshot under `public/reader/foliate-js-<sha>/`
 the commit-hash dir name), entry modules pinned in the importmap.
 
 Position mapping web↔Kindle is **text-anchor based** (never offset arithmetic
-across formats): the server extracts the MOBI6 text stream (PalmDoc decompress
-in Ruby — Calibre never writes HUFF/CDIC), maps KRDS offset → snippet → the
-client locates it via foliate-js search → CFI, and the reverse for write-back.
-Working hypothesis (supported by existing `progress_percent` math): KRDS
-positions on this firmware index the MOBI6 stream of the joint file. To be
-re-verified live on the device; the mapping layer is unit-agnostic.
+across formats): the server extracts the text of the file the Kindle was given
+(PalmDoc decompress in Ruby — Calibre never writes HUFF/CDIC), maps KRDS offset
+→ snippet → the client locates it via foliate-js search → CFI, and the reverse
+for write-back. KRDS positions on this firmware are byte offsets into the KF8
+text of a joint file, not the MOBI6 one, counted with each section's content
+inside its page (`Library::Mobi::Text#assembled`); a sidecar with `.mbs` files
+counts in the MOBI6 text. Going by the percentage alone is off by 0.81% of the
+book at most.
 
 ## Architecture
 
@@ -60,7 +63,8 @@ Web" Device row owns the web-side `reading_states` bundles; `annotations` gains
 Services: `Library::Krds` (full typed-stream parser/serializer, round-trip
 byte-identical on the real fixtures in `spec/fixtures/sidecars/`),
 `Library::PalmDoc`, `Library::Mobi.raw_text`, `Reader::Anchor`
-(offset↔snippet, exact then fuzzy locate), `Reader::KindleWriteback` (rebuild
+(offset↔snippet; a passage is looked up by its letters and digits alone, first
+word for word, then piece by piece), `Reader::KindleWriteback` (rebuild
 tar.gz bundle from latest physical bundle, rewrite positions only, abort if
 basis went stale), `Dictionary` (+ ETL script).
 

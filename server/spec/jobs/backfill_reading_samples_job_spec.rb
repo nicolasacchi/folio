@@ -50,6 +50,41 @@ RSpec.describe ParseSidecarJob, "reading samples" do
   end
 end
 
+RSpec.describe ParseSidecarJob, "percent" do
+  let(:book) { create(:book) }
+  let(:state) { create(:reading_state, book: book) }
+
+  before do
+    FileUtils.mkdir_p(state.absolute_path.dirname)
+    File.binwrite(state.absolute_path, "bundle")
+    allow(Library::SidecarAnnotations).to receive(:import_bundle)
+  end
+
+  def percent_at(position, files)
+    allow(Library::SidecarProgress).to receive(:parse).and_return(
+      Library::SidecarProgress::Result.new(files: files, last_position: position, annotation_count: 0, source: "krds")
+    )
+    described_class.perform_now(state.id)
+    state.reload.progress_percent
+  end
+
+  it "is how far the position is in the text the Kindle opened, not in the other half of the file" do
+    kindle_text_file(book, kf8: "k" * 1000, mobi6: "m" * 2000)
+
+    expect(percent_at(340, [ "Book.azw3f" ])).to eq(34.0)
+    expect(percent_at(340, [ "Book.mbs" ])).to eq(17.0)
+  end
+
+  it "counts in the copy made for the Kindle, not in the file it was made from" do
+    file = kindle_text_file(book, kf8: "k" * 4000)
+    copy = Library::KindlePrep.root.join("#{book.public_id}.mobi")
+    MobiFixture.write_with_halves(copy, kf8: "k" * 1000, mobi6: "m" * 2000)
+    file.update!(prepared_path: copy.relative_path_from(Library.base_root).to_s, prepared_source_sha256: file.sha256)
+
+    expect(percent_at(340, [ "Book.azw3f" ])).to eq(34.0)
+  end
+end
+
 RSpec.describe ParseSidecarJob, "annotations" do
   it "imports annotations from the synced bundle" do
     require "rubygems/package"

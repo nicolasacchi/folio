@@ -60,11 +60,6 @@ class ReaderController < ApplicationController
     "pdf"  => "application/pdf"
   }.freeze
 
-  # Formats Reader::Anchor can index (it shells out to Library::Mobi.raw_text,
-  # a MOBI6-stream reader) — the subset of Book::KINDLE_FORMATS with an
-  # actual text stream to anchor into (excludes kfx/txt/pdf).
-  ANCHOR_FORMATS = %w[azw3 azw mobi prc].freeze
-
   # book.language is free text (Calibre metadata / OPF dc:language) — maps
   # the handful of forms we expect for the two Dictionary::SUPPORTED_LANGS
   # down to the lookup card's default lang; anything else (including blank)
@@ -82,12 +77,10 @@ class ReaderController < ApplicationController
   # The client's own CONTEXT_EXACT_CHARS/CONTEXT_BEFORE_CHARS/
   # CONTEXT_AFTER_CHARS (reader_controller.js) target 100-150 chars each;
   # this is a generous multiple of that, not a tight bound — just enough to
-  # stop a buggy or adversarial client from handing
-  # Reader::Anchor.fuzzy_locate's O(query_length x window_length)
-  # Levenshtein DP (run inside the KindleWritebackJob background worker) an
-  # effectively unbounded query. Truncates rather than rejects so an
-  # oversized context still degrades to "worse anchoring", not a dropped
-  # write-back.
+  # stop a buggy or adversarial client from handing Reader::Anchor, which
+  # looks a passage up piece by piece, an effectively unbounded query.
+  # Truncates rather than rejects so an oversized context still degrades to
+  # "worse anchoring", not a dropped write-back.
   CONTEXT_FIELD_MAX_CHARS = 2000
 
   # How long the "preparing a readable copy" screen (reader/show.html.erb's
@@ -205,6 +198,7 @@ class ReaderController < ApplicationController
   def update_position
     position = find_or_update_position!
     record_web_sample(position)
+    LocateWebPositionJob.request(position)
     render json: { writeback: writeback_decision(position) }
   end
 
@@ -344,8 +338,8 @@ class ReaderController < ApplicationController
   def writeback_decision(position)
     return "disabled" unless writeback_enabled?
     # A "text"-variant position has nothing to anchor into on the
-    # physical Kindle: Reader::Anchor only understands the book's own
-    # MOBI/AZW3 text stream (ANCHOR_FORMATS above), never the separate
+    # physical Kindle: Reader::Anchor only understands the text of the
+    # book's own MOBI/AZW3 file, never the separate
     # text-companion .txt (see Library::TextCompanion) — and
     # KindleWritebackJob only ever reads the "" row anyway (see its own
     # comment there). Never worth an enqueue.
@@ -385,26 +379,20 @@ class ReaderController < ApplicationController
       content_mtime: state.content_mtime,
       position: state.last_position,
       percent: state.progress_percent,
-      snippet: kindle_snippet(state.last_position)
+      snippet: kindle_snippet(state)
     }
   end
 
-  # Best-effort: any failure to locate a source file or decode its text
-  # (including Library::Mobi::Unsupported for HUFF/KFX) just means no
+  # Best-effort: any failure to read the Kindle's file or decode its text
+  # (including Library::Mobi::Unsupported for a PDF or a KFX) just means no
   # snippet — never a 500 on the state endpoint.
-  def kindle_snippet(position)
-    return nil unless position
+  def kindle_snippet(state)
+    file = @book.kindle_file
+    return nil unless file && state.last_position
 
-    source = anchor_source_file
-    return nil unless source
-
-    Reader::Anchor.snippet_at(source, position)
+    Reader::Anchor.snippet_at(file, state.last_position, half: state.text_half)
   rescue StandardError
     nil
-  end
-
-  def anchor_source_file
-    ANCHOR_FORMATS.filter_map { |format| @book.usable_file_for(format) }.first
   end
 
   # Mirrors ConversionsController#create's source-picking, minus the

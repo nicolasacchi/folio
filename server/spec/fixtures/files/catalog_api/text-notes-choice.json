@@ -1,0 +1,78 @@
+{
+  "ok": true,
+  "v": 1,
+  "screen": "text",
+  "key": "notes:1",
+  "title": "Notes",
+  "meta": "214 notes",
+  "up": {
+    "k": "front",
+    "label": "Catalog"
+  },
+  "page": 1,
+  "pages": 54,
+  "total": 214,
+  "empty": null,
+  "choice": [
+    {
+      "k": "notes:all",
+      "label": "Everybody",
+      "count": 312,
+      "on": false
+    },
+    {
+      "k": "notes:1",
+      "label": "Nicola",
+      "count": 214,
+      "on": true
+    },
+    {
+      "k": "notes:2",
+      "label": "Serena",
+      "count": 96,
+      "on": false
+    }
+  ],
+  "items": [
+    {
+      "kind": "highlight",
+      "quote": "A coast is an argument between two maps, and the sea has never once conceded.",
+      "note": null,
+      "source": "A Lantern for the Drowned",
+      "book": "e7b5786676cad3a14fd9",
+      "where": "loc. 1203",
+      "when": 1797110040,
+      "who": "Nicola"
+    },
+    {
+      "kind": "highlight",
+      "quote": "What a river remembers is not the water. It is the shape the water was allowed.",
+      "note": null,
+      "source": "How Rivers Remember",
+      "book": "0715b90958c2f7fa6b99",
+      "where": "page 48",
+      "when": 1796277600,
+      "who": "Nicola"
+    },
+    {
+      "kind": "highlight",
+      "quote": "The map was wrong in one place only, and it was the place we were standing.",
+      "note": "He says the same of the tide tables.",
+      "source": "How Rivers Remember",
+      "book": "0715b90958c2f7fa6b99",
+      "where": "page 51",
+      "when": 1796277000,
+      "who": "Nicola"
+    },
+    {
+      "kind": "note",
+      "quote": null,
+      "note": "Ask at the harbour office whether the almanac is still printed.",
+      "source": "A Lantern for the Drowned",
+      "book": "e7b5786676cad3a14fd9",
+      "where": "loc. 2210",
+      "when": 1796100000,
+      "who": "Nicola"
+    }
+  ]
+}

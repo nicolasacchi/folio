@@ -72,6 +72,13 @@ with `LIBRARY_ROOT`).
   reference is dropped, ledger-remembered, and its file never touched).
   Fan-out runs on the scan queue, per-book work serializes on the
   conversion queue, and queued work is cancellable.
+- **Failed jobs** (`FailedJobs`, top of the Catalog page, admins only):
+  the background jobs that stopped with an error, grouped by kind of job,
+  with the last error and the books concerned; the navigation counts them.
+  "Try again" queues a group once more at a lower priority, so that new
+  work goes first and the queue's single thread takes the retried jobs one
+  by one when it has nothing else; "Dismiss" forgets the group. A failed
+  job stays until one of the two is chosen.
 - **Enrichment** (`Library::Enrich`): fills only-blank descriptions,
   years and covers from Open Library (primary) and Google Books
   (fallback) behind a title/author plausibility check, throttled to
@@ -83,20 +90,42 @@ with `LIBRARY_ROOT`).
   ingest/edit/enrich/destroy and a weekly batch re-embed.
 - **Reading activity** (`/reading` + per-book section): populated from
   the `.sdr` bundles devices sync. `Library::SidecarProgress` inventories
-  each bundle and best-effort parses MBP sidecars (last position,
-  bookmarks, approximate percent); the bundle mtime is always a reliable
-  last-read signal even when positions aren't parseable.
+  each bundle and best-effort parses its sidecars (last position,
+  bookmarks); the bundle mtime is always a reliable last-read signal even
+  when positions aren't parseable. The percent is measured in the text the
+  Kindle opened (`Library::Mobi`: the KF8 half of the delivered file when there
+  is one); an older number corrects itself when that book syncs again.
+- **The website's place on the Kindle** (`Reader::WebPlace`): for a Kindle
+  whose kindled reports `resume`, the page each reader left a book on is
+  looked up by its words in the exact file that Kindle holds
+  (`Reader::Anchor`, letters and digits only, because the EPUB and the Kindle
+  file differ in everything else) and offered as a byte offset, in the
+  manifest and by `GET /api/v1/books/:public_id/resume`.
+  `LocateWebPositionJob` does it 20 seconds after a page turn; the endpoint
+  does it at once for a page saved since. A page whose words are not found is
+  offered by its percentage and marked as such. A PDF, a KFX, a MOBI without a
+  KF8 half and the text version of a PDF have no such place.
+  `bin/rails reading:measure_positions` checks the lookup against the
+  highlights made on Kindles and the places saved on the website; it prints
+  numbers only and changes nothing. On the library it was written for, 6
+  highlights of 6 are found at 0 bytes from their Kindle position, and going
+  by the percentage alone is off by 0.81% of the book at most.
 - **Device API** (`/api/v1`, token per device): manifest with
   reading-state summaries, file download by format, `.sdr` bundle
   GET/PUT with latest-mtime-wins. Consumed by `../kindled`. Only
   available (non-missing) files are offered.
+- **Notes export** (`Annotations::Export`, `/notes/export.md` or `.csv`):
+  the Notes page's scope (`kind`, `reader`, `q`), or one book's with
+  `book_id`, as a file for anyone signed in, like the pages that show them.
+  The response body reads the rows in batches, so a reader's thousands of
+  notes take no more memory than a few.
 - **Reader profiles**: every user is a reader with a display name
   (`users.name`; the email is only for signing in). Once signed in,
   anyone switches to any other reader from the header menu, with no
   password in between. A book on a Kindle belongs to the reader who sent
   it (`deliveries.user_id`; nobody for a book sent before profiles) and
   can be given to another reader or to everyone from the book page, the
-  queue and the device page; everyone still sees and opens every book.
+  queue and the device page; every grown-up still sees and opens every book.
   What a Kindle records of a book counts as its owner's reading. With a
   device's "Reader profiles" switch on, the manifest tells the Kindle who
   the readers are (`ReaderProfiles`: name, reading numbers, a highlight
@@ -104,6 +133,22 @@ with `LIBRARY_ROOT`).
   there (`u=<reader id>`): their own front section, picks like what they
   read (`KindleCatalog::Picks`, computed by `RefreshReaderPicksJob` and
   only ever read from the cache by a request), and "Make it mine".
+- **Children** (`users.child`, set by an admin on the Users page): on the
+  Kindle a child finds only the books of `ChildCatalog`: the categories
+  chosen for them (`users.child_categories`, at first `fiction/kids_ya`), the
+  books a parent added (`child_books`) and their own, without the ones a
+  parent hid, which always wins. `KindleCatalog::Audience` is the only place
+  the catalog reads books from, so for a child a hidden book is the 404 of a
+  book that does not exist, in every list, search, count, cover and button.
+  Anyone signed in shows or hides a book on its page, adds every present book
+  of an author or a series from the library filtered by it, and looks through
+  the result at `/?child=<user id>`. A child cannot sign in, on the website
+  or through OPDS, and marking one signs out everyone but the admin who did
+  it. A grown-up may switch to the child's profile on the website and still
+  sees the whole library there. `devices.leave_code`, four digits or none, is
+  what that Kindle asks for before it leaves a child's profile; it is asked
+  for by kindled (0.10.0 or later), and does not lock the books already on
+  the Kindle.
 - **Web UI**: Hotwire, plain CSS, installable PWA. Paginated library grid
   with sort (recent/title/author) and filters (format, author, series,
   "On my Kindle"),

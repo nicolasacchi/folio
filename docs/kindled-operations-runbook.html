@@ -52,6 +52,8 @@ last and optional.</div>
   <li><a href="#stage-positions">Stage 13: reader positions, a bookmark per reader (steps S0 to S10)</a></li>
   <li><a href="#stage-fullscreen">Stage 14: full screen (steps F0 to F12)</a></li>
   <li><a href="#stage-sites">Stage 15: a site in full screen (steps L0 to L10)</a></li>
+  <li><a href="#stage-resume">Stage 16: the page from the website (steps R0 to R8)</a></li>
+  <li><a href="#stage-children">Stage 17: a child's profile (steps K1 to K5)</a></li>
   <li><a href="#deploy-rollback">Deploy / upgrade with rollback</a></li>
   <li><a href="#kill-switches">Kill switches without a working GUI</a></li>
   <li><a href="#hardening">Hardening (off by default)</a></li>
@@ -695,7 +697,9 @@ Stop at the first failed check.</p>
   notes and highlights on the Kindle</em> on; read the list and one book's notes;
   switch it off. <strong>Pass when:</strong> pages draw four items without scrolling,
   each (from kindled 0.7.2, on a Kindle with two or more readers) with the name of
-  the reader who made it at the start of its last line;
+  the reader who made it at the start of its last line; where more than one of
+  them made notes, tabs over the list show everybody's or one reader's, and the
+  tab stays through <em>Next</em> and into a book and back;
   then the Notes links vanish and an old Notes URL shows &ldquo;Notes are switched
   off&rdquo;. Leave it on or off as the owner prefers.</li>
   <li id="catalog-c12"><strong>C12 &mdash; cost and soak.</strong> Note kindled's
@@ -1482,6 +1486,157 @@ line, in <code>kindled.log</code>. Remove it before the rollback with
 <code>/mnt/us/documents/Folio-link-1.sh</code>. The site's own setting can stay: it only
 names who may frame it.</p>
 
+<h3 id="stage-resume">Stage 16 &mdash; The page from the website</h3>
+<p><strong>The page from the website</strong> (kindled 0.10.0, <code>RESUME=1</code>)
+opens a book from Folio Home where its reader left it on the website, when that is
+the later page: without asking when it is further on and the button said so, with a
+question when it is behind or uncertain. kindled writes the page into the reader's own
+<code>&lt;stem&gt;.azw3f</code> right before the book opens; <code>&lt;stem&gt;.azw3r</code>
+(highlights and notes) is never opened. A book that is delivered again gets its sidecar
+back before it can be opened. <strong>With <code>RESUME=0</code> (the default) nothing is
+asked of Folio, nothing is written and every page is the one of before.</strong></p>
+<p><strong>What this rests on was measured on the server</strong>, in what the
+Paperwhite 12 (firmware 5.18.5.0.1) had sent: all eight page files have the same shape,
+and six highlights of six stand at 0 bytes from their words in the KF8 text of the
+delivered file (<code>rake reading:measure_positions</code>). <strong>None of the steps
+below has been run on a Kindle</strong>, and that the reader application opens a book at
+a page kindled wrote is what R1 and R2 are for. Take each step once, in order, and stop
+at the first failed check. <strong>Before anything:</strong>
+<a href="#stage-positions">reader positions</a> are in force on this Kindle, the server
+is deployed, and you have a book that is no PDF, that you do not mind losing the page
+of, and that opens on the website too. Have a root shell open. The names below are:</p>
+<pre>cd /mnt/us/privatecloud
+S="/mnt/us/documents/PrivateCloud/&lt;stem&gt;.sdr"   # the sidecar beside the book
+P="positions/&lt;book id&gt;"                         # what kindled keeps about it</pre>
+<p><strong>Going back, from any step:</strong> <code>RESUME=0</code> and a daemon
+restart. Pages that were set stay; the file from before the last change is
+<code>$P/&lt;reader id&gt;.before/&lt;stem&gt;.azw3f</code>. To put it back by hand, close
+the book and copy it over the one in <code>$S</code> while that reader holds the
+book.</p>
+<ol>
+  <li id="resume-r0"><strong>R0 &mdash; the binary, switch off.</strong> Install 0.10.0 by
+  <a href="#deploy-rollback">Deploy / upgrade</a> and do not touch the config.
+  <strong>Pass when:</strong> Home, the Library tabs, People and a catalog book page look
+  like the screenshots from before; <code>./kindled home status</code> prints
+  <code>resume:        off (RESUME=0)</code>; one pass is clean and books open as before.
+  <strong>Back:</strong> <a href="#rollback">Rollback</a>.</li>
+  <li id="resume-r1"><strong>R1 &mdash; switch it on, a reader with a page here.</strong>
+  Add <code>RESUME=1</code>, restart the daemon and let <em>two</em> passes finish (the
+  first tells Folio, the second brings the places). Open the book on the Kindle, note the
+  page, close it. On the website go some chapters further as the same reader, wait two
+  minutes and sync.
+<pre>./kindled home status | grep resume
+ls -l "$S"</pre>
+  <strong>Pass when:</strong> the status says <code>in force</code> and counts the book;
+  Home shows the website's percent for it, the large button with <em>from the
+  website</em>; a tap opens it at that page of the text, not a page or two away; after a
+  few page turns and closing it the reader application has written its file as always, and
+  the next opening is where you stopped. The device page in Folio lists
+  <code>resume</code> among the daemon's features. If it opens at the old page, stop here:
+  this firmware does not take a page written in place.</li>
+  <li id="resume-r2"><strong>R2 &mdash; a reader without a sidecar.</strong> As a reader who
+  has never opened this book on the Kindle, read a few pages of it on the website, sync,
+  switch to them on the Kindle and tap the book. <strong>Pass when:</strong> it opens at
+  the website's page without a question; <code>$S</code> holds <code>&lt;stem&gt;.azw3f</code>
+  and, after closing, whatever else the reader application writes; the other reader's
+  sidecar is in <code>$P/&lt;reader id&gt;/</code>.</li>
+  <li id="resume-r3"><strong>R3 &mdash; from the phone to the Kindle.</strong> Turn a page on
+  the phone, put it down, wake the Kindle and tap the book within ten seconds, without a
+  sync. <strong>Pass when:</strong> the tap waits two seconds at most; the book opens at
+  the page of the phone, or asks because the button still had the older one. Write down
+  which, and how often Wi-Fi was not back in time and the older page opened.</li>
+  <li id="resume-r4"><strong>R4 &mdash; behind: the question.</strong> On the website go back
+  several chapters, sync, tap the book. <strong>Pass when:</strong> <em>Where do you want
+  to continue?</em> appears with the Kindle's page first, both with their percent and
+  time, and fits the window, stock and full; <em>Back</em> opens nothing and
+  <code>slot.json</code> is unchanged; the Kindle's button opens the Kindle's page. Do it
+  again and take the website's: it opens there.</li>
+  <li id="resume-r5"><strong>R5 &mdash; highlights, and going back.</strong> Make a highlight
+  and a note on the Kindle, close the book, note the hash, go further on the website, sync,
+  tap the book.
+<pre>sha256sum "$S"/*.azw3r        # before the tap, and right after the book has opened</pre>
+  <strong>Pass when:</strong> both hashes are equal, and the highlight and the note are in
+  the book. Make one more highlight, close the book: Home says <em>Opened at &hellip; from
+  the website.</em> <em>Change</em> offers to go back and to stay; going back opens the
+  page from before, with all the highlights; the band is gone.</li>
+  <li id="resume-r6"><strong>R6 &mdash; without Wi-Fi.</strong> Go further on the website,
+  sync, turn Wi-Fi off, tap the book. <strong>Pass when:</strong> it opens at the page of
+  the last sync, after two seconds at most.</li>
+  <li id="resume-r7"><strong>R7 &mdash; delivered again.</strong> Needs
+  <code>REMOVALS=1</code> (<a href="#stage-7">stage 7</a>). Take a book two readers have a
+  page in. Remove it in Folio, sync, send it again, and look before anybody opens it.
+<pre>./kindled sync --dry-run | grep 'sidecar: restore'   # before the pass that brings it
+grep 'gets its reading state' kindled.log | tail
+ls -l "$S" "$P"/*/                                 # after it</pre>
+  <strong>Pass when:</strong> the dry run names a sidecar for each reader; after the pass
+  one is beside the book and the other put aside; each reader opens at their own page with
+  their highlights; the percent in Folio is what it was.</li>
+  <li id="resume-r8"><strong>R8 &mdash; two readers in turn.</strong> Two readers each leave
+  the same book at another page on the website; open it on the Kindle as one, then as the
+  other, then as the first. <strong>Pass when:</strong> each opens at their own page every
+  time, and the book's page in Folio has each reader's own percent. Then update the README
+  &ldquo;Verified&rdquo; section and this stage with what was observed, and nothing
+  more.</li>
+</ol>
+<h4 id="resume-switches">Switching it off, and rolling back to 0.9.0</h4>
+<p><code>RESUME=0</code> and a restart. 0.9.0 ignores the key, and a page that was set is an
+ordinary one to it. What kindled kept (<code>resume.json</code>,
+<code>&lt;reader id&gt;.before</code>) stays under <code>positions/</code> until the book is
+removed; it can be deleted by hand.</p>
+
+<h3 id="stage-children">Stage 17 &mdash; A child's profile</h3>
+<p><strong>A child</strong> is a reader an admin marks as one on Folio's Users page. On the
+Kindle they see only the books that suit them, on Home, in the Library and in the catalog,
+and none of your links. An optional code of four digits, set on the device page, is asked
+for on the way to a grown-up's profile. There is no key for it on the Kindle.
+<strong>Without a child among the readers every page is the one of before.</strong> None
+of this has been tried on a Kindle. <strong>Before anything:</strong>
+<a href="#stage-people">reader profiles</a> work, 0.10.0 is installed, and at least one book
+of the children's shelf and one that is not are on the Kindle.</p>
+<p><strong>What the code does not protect:</strong> the books on the Kindle. <em>Close</em>,
+then the Kindle's own library, opens all of them.</p>
+<ol>
+  <li id="children-k1"><strong>K1 &mdash; mark the child.</strong> In Folio, Users: tick
+  <em>child</em> for the reader (not for an admin) and save; this signs out everybody but
+  you. Under
+  <em>What &lt;name&gt; sees</em> look through the categories and follow <em>See
+  &lt;name&gt;'s catalog</em>. Hide one of its books, and show one that is not in it. Sync.
+<pre>grep -c '"child": true' /mnt/us/privatecloud/home/library.json     # the number of children</pre>
+  <strong>Pass when:</strong> the child cannot sign in on the website; the device page has
+  no <em>children</em> warning and lists <code>children</code> among the daemon's
+  features.</li>
+  <li id="children-k2"><strong>K2 &mdash; as the child.</strong> Switch to them on the Kindle.
+  Look at Home, Library, <em>Who's reading?</em>, More, the catalog's front, a letter, a
+  search for the hidden book and one for a grown-up's. <strong>Pass when:</strong> only the
+  books of K1 appear, the added one with them and the hidden one nowhere; Library has one
+  tab; the other readers are names only; More has no links, and the icon of a
+  <a href="#stage-sites">site</a>, if there is one, shows <em>Not found</em>; a book opens;
+  a book sent from the catalog is the child's.</li>
+  <li id="children-k3"><strong>K3 &mdash; the code.</strong> Before it is set, leaving is one
+  tap. Set it on the device page and tap Sync now. <strong>Pass when:</strong> a grown-up's
+  card says <em>Asks for the code</em> and leads to the keypad; every tap adds one dot, also
+  when tapped fast (write down how long a key takes); wrong digits say <em>That was not the
+  code.</em> and change nothing; the right ones open the grown-up's Home; another child's
+  card needs no code.
+<pre>grep -c '/code' /mnt/us/privatecloud/kindled.log                  # 0: nothing of it is logged</pre></li>
+  <li id="children-k4"><strong>K4 &mdash; without a network, and a restart.</strong> Turn Wi-Fi
+  off. As the child, open Home and Library; leave with the code and come back.
+  <strong>Pass when:</strong> all of it works, and the same books are hidden. Then the known
+  gap: still without Wi-Fi, switch to the child and restart the daemon; Home is that of the
+  reader before. With Wi-Fi on and one pass after the switch, a restart keeps the
+  child.</li>
+  <li id="children-k5"><strong>K5 &mdash; take it back.</strong> Clear the code, untick
+  <em>child</em>, sync (Sync now: this change can otherwise wait for the next full pass).
+  <strong>Pass when:</strong> the pages are the ones from before the stage and the reader
+  can sign in again, with a new password if the old one is not known. Mark the child again
+  if it is to stay. Then update the README &ldquo;Verified&rdquo; section and this stage
+  with what was observed, and nothing more.</li>
+</ol>
+<h4 id="children-switches">Rolling back to 0.9.0</h4>
+<p>0.9.0 knows nothing of children: the catalog stays narrowed, because Folio does that, but
+Home and the Library show a child every book on the Kindle, and one tap switches reader,
+code or not. The device page says so after its next sync.</p>
+
 <h2 id="deploy-rollback">Deploy / upgrade with rollback</h2>
 <p>Never overwrite the running binary in one step. The new binary is tested
 under a different name, the old one is kept as <code>kindled.prev</code>, and
@@ -2060,6 +2215,23 @@ symptoms may have other causes.</p>
     (<code>fullscreen-links</code>); otherwise the reason is the same as for Folio's own
     pages, above. With the header and the bars, a tap on the handle takes them
     away.</li>
+  <li id="ts-resume"><strong>A book does not open where it was left on the
+    website</strong> — <code>./kindled doctor</code> has a <code>resume</code> line that
+    says what is missing: the switch, reader positions, or clocks more than two minutes
+    apart. With <code>in force</code>: the book is a PDF or another file without a KF8
+    text; the Kindle's page is the later one, also when the book was opened from the
+    Kindle's own library; or the page was turned on the website after the last sync and
+    Folio did not answer within two seconds (<code>resume: Folio did not say where the
+    book was left</code> in the log). <em>The page could not be set.</em> on Home means that
+    the page file could not be changed; the reason is in the log, and the next tap opens the
+    book where the Kindle has it.</li>
+  <li id="ts-child-books"><strong>A child does not see a book, or sees one too
+    many</strong> — Folio decides: the book's page says why it is or is not in the child's
+    catalog, with <em>Show to</em>, <em>Hide from</em> and <em>Undo</em>. The catalog
+    follows within two minutes, Home and the Library with the next sync. An edition is one
+    book: hiding one of two leaves the other, so merge duplicates first. A file moved to
+    another folder can change its category. More readers than six: kindled shows the first
+    six.</li>
   <li id="ts-cold-browser"><strong>The Folio icon shows Google or Amazon's
     bookmarks</strong> — a browser that was not running may open one of them over Folio;
     with full screen on the keeper puts that right within a few seconds. With

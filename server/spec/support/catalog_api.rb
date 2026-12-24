@@ -5,7 +5,7 @@ module CatalogApiHelpers
   FIXTURE_DIR = Rails.root.join("spec", "fixtures", "files", "catalog_api")
 
   # SHA-256 of SHA256SUMS: the identity of the contract both pull requests pin.
-  CONTRACT_SHA256 = "f5ae90c29f6eb9b8c22e1ae5b0b75af5abf15225e66d55d35e829281b83e1349".freeze
+  CONTRACT_SHA256 = "c4315db629a0750452564c6eb60648f72c0ab845a04d1ef3734ebfceab79ad4e".freeze
 
   def catalog_fixture_dir = FIXTURE_DIR
 

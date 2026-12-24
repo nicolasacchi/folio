@@ -21,6 +21,10 @@ class PrepareKindleFileJob < ApplicationJob
     file = book.kindle_file
     return unless file&.needs_preparation?
 
-    Library::KindlePrep.prepare!(file)
+    return unless Library::KindlePrep.prepare!(file)
+
+    # The Kindle is about to get another file: the places its readers left on
+    # the website have to be found again in this one.
+    Reader::WebPlace.places.where(book_id: book.id).find_each { |place| LocateWebPositionJob.request(place) }
   end
 end

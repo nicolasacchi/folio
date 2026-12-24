@@ -60,7 +60,8 @@ deliveries and reading progress update live.
   estimates built from "the position changed" events, not a stopwatch.
 - **Notes.** One page with the highlights and notes of the whole library,
   filtered by kind and by reader and searchable; each book page lists its
-  own. See [Highlights and notes](#highlights-and-notes).
+  own. Both save what they list as Markdown or CSV. See
+  [Highlights and notes](#highlights-and-notes).
 - **Books held elsewhere.** A book owned in a store's own reader can be
   listed without a file, by hand or from a CSV. A DRM-protected file is
   detected and labelled; Folio never converts, opens, delivers or decrypts
@@ -146,7 +147,7 @@ the website's header, in one tap and without a password.
   website or from the Kindle's catalog. It can be given to another reader
   or to everyone; a book nobody owns is *shared*. Owning decides whose
   shelf the book sits on and whose reading it is, never who may open it:
-  everyone sees and opens every book.
+  every grown-up sees and opens every book.
 - **Shelves per reader.** On the website, "On my Kindle" and "Keep
   reading" are the signed-in reader's, and so are the Reading page's
   history and statistics. On the Kindle, Folio Home is the home of whoever
@@ -164,6 +165,19 @@ the website's header, in one tap and without a password.
   switch and a main user, the reader the Kindle starts with. The Kindle
   shows readers once Folio announces two or more (`kindled` 0.6.0 or
   later).
+- **A child** is a reader an admin marks as one on the Users page. On the
+  Kindle, Folio Home and the catalog show them only the books of the
+  categories the admin chose (at first *Ragazzi e YA*), the books a parent
+  added and the ones sent to them; a book a parent hid stays hidden. Book
+  pages have *Show to* and *Hide from* for each child, the library filtered
+  by one author or series adds all of it at once, and the Users page links to
+  the catalog as the child finds it. A child cannot sign in, on the website or
+  through OPDS, because every session can become any reader. An optional
+  four-digit code per Kindle guards the way from the child's profile to a
+  grown-up's. It protects the rest of the catalog, not the books already on
+  the Kindle, which the Kindle's own library opens for anybody
+  ([kindled/README.md, "Children"](kindled/README.md#children); `kindled`
+  0.10.0 or later).
 
 ### Reader positions
 
@@ -200,7 +214,19 @@ positions each reader's own, otherwise the reader the book belongs to. A
 highlight that no reader's sidecar holds is shown without a name. The
 in-browser reader draws the Kindle's highlights of a book next to its own.
 With a device's *Show notes and highlights on the Kindle* switch on, the
-Kindle's catalog shows them too, read-only, with the same names.
+Kindle's catalog shows them too, read-only, with the same names. When there
+is more than one reader's to tell apart, its Notes page has a tab for
+everybody's and one for each reader who made any. It opens on those of
+whoever is reading; a book's notes open on everybody's.
+
+*Export Markdown* and *Export CSV* on the Notes page save everything it lists
+with the filters it has, so a reader's notes are that reader's chip and then
+the export; a book page exports the notes of the book. A file goes book by
+book: title and author, then each highlight in reading order with its note,
+its location, the date and the reader. A highlight made in the in-browser
+reader has no Kindle location and says which section of the book it is in.
+In the CSV a cell that a spreadsheet would run as a formula starts with an
+apostrophe.
 
 ### Reading progress between devices and the web reader
 
@@ -222,6 +248,16 @@ Kindle's catalog shows them too, read-only, with the same names.
   any other (so it needs `SDR_APPLY=1` there); a move backwards asks
   first. Design and open points:
   [docs/web-reader-plan.md](docs/web-reader-plan.md).
+- **From the website to the Kindle at the next tap.** With `RESUME=1`
+  (off by default, needs reader positions; `kindled` 0.10.0 or later) a book
+  opened from Folio Home opens at the page its reader left on the website,
+  when that is the later one and further on, as the button says; when it is
+  behind or uncertain, a page asks. Folio works the place out in the exact
+  file on that Kindle, and kindled writes only the page, never the highlights
+  and notes. For a day Home offers the way back. A book that is delivered
+  again gets its page, highlights and notes back. PDFs have no such place.
+  Neither `SDR_APPLY` nor *Web reader position sync* is needed for it. See
+  [kindled/README.md, "The page from the website"](kindled/README.md#the-page-from-the-website).
 - **One number per reader.** Folio Home and "Keep reading" show the later
   of a reader's Kindle state and their web position.
 - **KOReader.** The `/kosync/` endpoint stores what KOReader sends, per
@@ -382,13 +418,13 @@ a pass does. The reference, with every key and default, is
 | Bringing in and sending out (on by default) | `AUTO_DOWNLOAD`, `SDR_PUSH`, `CLIPPINGS` | Download queued books; upload reading state and clippings. None of them deletes anything. |
 | Changing the device (off by default) | `SDR_APPLY`, `REMOVALS`, `THUMBNAILS`, `LIPC` | Write server reading state into a sidecar; delete books the server asks to remove; install covers into the firmware's cache; call the firmware's `lipc` at all. |
 | Margins | `MIN_FREE_MB`, `BOOK_IN_USE_SECS` | Free space that must remain; how long a book counts as open. |
-| Folio Home (off by default) | `HOME`, `HOME_PORT`, `HOME_RETURN`, `HOME_LINK_1` to `HOME_LINK_6`, `CATALOG`, `POSITIONS`, `FULLSCREEN`, `FULLSCREEN_LINKS` | The home page, auto-return, the owner's links, the catalog, reader positions, full screen, sites in full screen. Opening a book, reader positions and full screen need `LIPC=1` as well. |
+| Folio Home (off by default) | `HOME`, `HOME_PORT`, `HOME_RETURN`, `HOME_LINK_1` to `HOME_LINK_6`, `CATALOG`, `POSITIONS`, `RESUME`, `FULLSCREEN`, `FULLSCREEN_LINKS` | The home page, auto-return, the owner's links, the catalog, reader positions, the page from the website, full screen, sites in full screen. Opening a book, reader positions and full screen need `LIPC=1` as well. |
 | System changes (off, and absent from the default build) | `HARDENING` | Changes outside the userstore; needs a binary built with `--features hardening`. |
 
 Some things are switched in Folio, per device, on the device's page: pause,
 the "keep free" threshold and auto-remove, the main user, *Reader
 profiles*, *Catalog on the Kindle*, *Show notes and highlights on the
-Kindle* and *Web reader position sync*.
+Kindle*, *Web reader position sync* and the code to leave a child's profile.
 
 Three ways stop the daemon from acting without removing anything: an empty
 file `/mnt/us/privatecloud/PAUSE`, the device's pause switch in Folio, and
@@ -413,8 +449,10 @@ Folio is made for a trusted private network, not for the public internet.
   is the boundary; behind it, anyone switches to any reader, and on the
   Kindle anyone holding it can switch reader, open any book and make any
   book theirs. Reader profiles are a convenience among people who share a
-  library, not a separation between them. Removing a user or changing a
-  password ends the other sessions, and every session ends after 30 days.
+  library, not a separation between them. A child's profile narrows what the
+  Kindle's Folio pages show; its code does not lock the books on the device.
+  Removing a user, changing a password or marking a child ends the other
+  sessions, and every session ends after 30 days.
 - **The device token.** The device API authenticates each Kindle with its
   own token. Folio stores only a digest and shows the token once, at
   creation or replacement; on the Kindle it sits in a config file with

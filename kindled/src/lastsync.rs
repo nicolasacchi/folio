@@ -35,11 +35,16 @@ fn features_line(config: &Config) -> String {
         ("catalog", config.catalog),
         ("positions", config.positions),
     ];
-    flags
+    let mut line = flags
         .iter()
         .map(|(name, on)| format!("{name}={}", u8::from(*on)))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    // Said only when switched on.
+    if config.resume {
+        line.push_str(" resume=1");
+    }
+    line
 }
 
 /// The file's content. `outcome` is the pass report, or the error that
@@ -199,6 +204,18 @@ mod tests {
         assert!(text.contains("features: sdr_push=1 sdr_apply=0 removals=0"), "{text}");
         assert!(text.contains("catalog=0"), "{text}");
         assert!(text.contains("positions=0"), "{text}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resume_is_named_among_the_features_only_when_it_is_on() {
+        let root = dir("render-resume");
+        let mut config = config(&root);
+        let text = |config: &Config| render(config, &Ok(SyncReport::default()), None, "now", "9.9");
+        let off = text(&config);
+        assert!(!off.contains("resume"), "{off}");
+        config.resume = true;
+        assert_eq!(text(&config), off.replace("positions=0\n", "positions=0 resume=1\n"));
         fs::remove_dir_all(&root).unwrap();
     }
 

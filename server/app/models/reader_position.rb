@@ -6,6 +6,9 @@
 # none (they all paginate identically), "text" is the separate text-only
 # companion (see Library::TextCompanion) — a different underlying file
 # with its own, incompatible cfis.
+#
+# The kindle_* columns say where the place is in the book's Kindle file; they
+# are Reader::WebPlace's.
 class ReaderPosition < ApplicationRecord
   VARIANTS = [ "", "text" ].freeze
 

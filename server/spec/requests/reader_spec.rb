@@ -649,6 +649,17 @@ RSpec.describe "In-browser reader", type: :request do
         expect(context["toc"]).to eq("ch1") # untouched, opaque field
       end
 
+      it "has the page looked up in the Kindle's copy only for a Kindle that opens books at it" do
+        kindle = create(:device, daemon_features: { "resume" => false })
+        create(:delivery, book: book, device: kindle)
+        page = { fraction: 0.1, percent: 10, context: { exact: "some anchor text" } }
+
+        expect { put read_book_position_path(book), params: page }.not_to have_enqueued_job(LocateWebPositionJob)
+        kindle.update!(daemon_features: { "resume" => true })
+        expect { put read_book_position_path(book), params: page }
+          .to have_enqueued_job(LocateWebPositionJob).with(book.id, user.id)
+      end
+
       describe "write-back decision" do
         it "is disabled when no physical device has opted in" do
           put read_book_position_path(book), params: { percent: 10, context: { exact: "some anchor text" } }
@@ -795,7 +806,7 @@ RSpec.describe "In-browser reader", type: :request do
         expect(body["kindle"]["snippet"]["exact"]).to start_with(marker)
       end
 
-      it "returns a nil snippet for an epub-only book (no anchorable source)" do
+      it "returns a nil snippet for an epub-only book (nothing a Kindle could hold)" do
         create(:book_file, :epub_fixture, book: book)
         state = sync_bundle(content_mtime: 2.hours.ago)
         ParseSidecarJob.perform_now(state.id)

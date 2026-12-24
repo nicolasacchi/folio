@@ -21,6 +21,9 @@ class User < ApplicationRecord
   # The books on Kindles that are this reader's (see Delivery#owner); they
   # become shared when the reader goes.
   has_many :deliveries, inverse_of: :owner, dependent: :nullify
+  # The books a parent added to this child's catalog or hid from it (see
+  # ChildCatalog).
+  has_many :child_books, dependent: :delete_all
   belongs_to :preferred_device, class_name: "Device", optional: true
 
   normalizes :email_address, with: ->(e) { e.strip.downcase }
@@ -34,6 +37,28 @@ class User < ApplicationRecord
                    format: { without: /[[:cntrl:]]/, message: "must not contain control characters" }
 
   scope :by_name, -> { order(Arel.sql("lower(name)"), :id) }
+
+  # A child is a reader whose Kindle shows only the books of ChildCatalog, and
+  # who does not sign in: any web session can become any reader.
+  scope :children, -> { where(child: true) }
+
+  validate :child_is_not_admin
+
+  # The categories a child's catalog starts from; an empty list means only the
+  # books a parent added.
+  serialize :child_categories, coder: JSON
+
+  def child_categories=(list)
+    super(Array(list).map(&:to_s).compact_blank.uniq)
+  end
+
+  # The user an email and a password belong to, or nil: the one way to sign in,
+  # on the website and through OPDS. A child's right password is no better than
+  # a wrong one.
+  def self.authenticate_grown_up(attributes)
+    user = authenticate_by(attributes)
+    user unless user&.child?
+  end
 
   # "serena@example.com" is called "Serena" until somebody names her.
   def self.name_for_email(email)
@@ -76,6 +101,13 @@ class User < ApplicationRecord
     reader_preferences
   end
 
+  # updated_at says when what a Kindle is told about a reader changed: its
+  # probe (Device#queue_version) and a child's cached picks and quote follow
+  # it. A new font, password, e-mail address or preferred Kindle is saved
+  # without moving it.
+  def save(**options) = super(touch: told_to_kindles?, **options)
+  def save!(**options) = super(touch: told_to_kindles?, **options)
+
   def preferred_kindle
     device = preferred_device
     device if device&.kind == "kindle"
@@ -83,8 +115,16 @@ class User < ApplicationRecord
 
   private
 
+  def told_to_kindles?
+    will_save_change_to_name? || will_save_change_to_child? || will_save_change_to_child_categories?
+  end
+
   def name_from_email
     self.name = self.class.name_for_email(email_address) if name.blank?
+  end
+
+  def child_is_not_admin
+    errors.add(:base, "An admin cannot be a child.") if child? && admin?
   end
 
   def preferred_device_must_be_physical

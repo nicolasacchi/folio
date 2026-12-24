@@ -39,6 +39,18 @@ RSpec.describe "Sessions", type: :request do
     end
   end
 
+  it "a child cannot sign in, and is told what a wrong password is told" do
+    user.update!(child: true)
+
+    sign_in
+
+    expect(Session.count).to eq(0)
+    expect(response).to redirect_to(new_session_path)
+    expect(flash[:alert]).to eq("Try another email address or password.")
+    get root_path
+    expect(response).to redirect_to(new_session_path)
+  end
+
   describe "reader profiles" do
     let!(:serena) { create(:user, email_address: "serena@example.com", name: "Serena") }
 
@@ -87,6 +99,18 @@ RSpec.describe "Sessions", type: :request do
       post deliveries_path, params: { book_id: book.id, device_id: device.id }
 
       expect(Delivery.last.owner).to eq(serena)
+    end
+
+    it "lets a grown-up read as a child, and back" do
+      serena.update!(child: true)
+      sign_in
+
+      patch session_path(user_id: serena.id)
+      get queue_path
+      expect(response.body).to include(%(<span class="reader-menu-name">Serena</span>))
+
+      patch session_path(user_id: user.id)
+      expect(Session.last.user).to eq(user)
     end
 
     it "is not offered to somebody who is not signed in" do

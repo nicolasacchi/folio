@@ -31,6 +31,16 @@ RSpec.describe "OPDS authentication", type: :request do
     expect(response).to have_http_status(:unauthorized)
   end
 
+  it "a child cannot sign in, neither to the feed nor to a download" do
+    user.update!(child: true)
+
+    get "/opds", headers: auth
+    expect(response).to have_http_status(:unauthorized)
+
+    get "/opds/entries/#{book.public_id}/file", params: { fmt: "epub" }, headers: auth
+    expect(response).to have_http_status(:unauthorized)
+  end
+
   it "401s an acquisition download with no credentials" do
     get "/opds/entries/#{book.public_id}/file", params: { fmt: "epub" }
 

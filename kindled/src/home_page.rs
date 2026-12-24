@@ -29,6 +29,22 @@
 //! book has one value for everybody and every page is byte for byte the page
 //! 0.6.1 sent (`positions.css` is only appended while they are in force).
 //!
+//! A reader can be a child. The model of a child's page holds only the books
+//! that suit them (home.rs leaves the others out), whoever those belong to,
+//! and no link of the owner. Their Library is one tab, and Who's reading?
+//! names the other readers and nothing more. With a code set, the way to a
+//! grown-up's profile is a keypad ([`View::Code`]). Without a child among the
+//! readers no page differs by a byte (`code.css` is only appended to the
+//! keypad's).
+//!
+//! With `RESUME=1` a book can have a later page on the website
+//! ([`BookView::web`]). The active reader then sees that percent, the hero
+//! says where it is from, and every button that opens the book carries which
+//! page it showed (`w`). When there is a doubt the book does not open and a
+//! page asks ([`View::Resume`]); for a day after a book was opened at the
+//! website's page a band on Home leads back. Without such a page nothing
+//! differs by a byte (`resume.css` is only appended to the question's).
+//!
 //! A page can also fill the whole screen, 636x848 ([`Frame::Full`]). It then
 //! draws what the browser's bars were there for: a header with the reader's
 //! chip, a handle that lays the Kindle's own status bar over it, and a way
@@ -58,6 +74,7 @@
     )
 )]
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::api::{valid_reader_id, Reader};
@@ -77,6 +94,11 @@ pub const PEOPLE_CSS: &str = include_str!("people.css");
 /// reader the active one has started); appended to a page only while reader
 /// positions are in force.
 pub const POSITIONS_CSS: &str = include_str!("positions.css");
+/// The rules of the keypad; appended to that page only.
+const CODE_CSS: &str = include_str!("code.css");
+/// The rules of the question where to go on in a book; appended to that page
+/// only.
+const RESUME_CSS: &str = include_str!("resume.css");
 /// The rules of a page that fills the screen: the body, the header (`fh`)
 /// with its handle (`fg`) and its way out (`fc`), the link over the page
 /// (`ov`), and the taller covers of Home and the Library. Appended after
@@ -101,6 +123,8 @@ const LIST_ROWS: usize = 3;
 const NUMERAL_PAGES: usize = 3;
 /// Owner links shown on More.
 const MAX_LINKS: usize = 6;
+/// Digits of the code to leave a child's profile.
+pub const LEAVE_DIGITS: usize = 4;
 /// Seconds after a sync request when the page refreshes itself once.
 const SYNC_REFRESH_SECS: u32 = 15;
 
@@ -160,10 +184,18 @@ pub enum Notice {
     /// Full screen: the Kindle did not accept leaving Folio. The page that
     /// says so has the browser's bars back, and with them its own way out.
     NoClose,
+    /// `POST /code`: four digits that are not the code.
+    WrongCode,
+    /// The website's page: it could not be set, so the book was not opened.
+    /// The next tap opens it where the Kindle has it.
+    NoResume,
+    /// Going back from the website's page did not work, or came too late.
+    /// Nothing was changed and nothing was opened.
+    NoBack,
 }
 
 impl Notice {
-    pub const ALL: [Notice; 12] = [
+    pub const ALL: [Notice; 15] = [
         Notice::Sync,
         Notice::Busy,
         Notice::Paused,
@@ -176,6 +208,9 @@ impl Notice {
         Notice::Saving,
         Notice::NoSwap,
         Notice::NoClose,
+        Notice::WrongCode,
+        Notice::NoResume,
+        Notice::NoBack,
     ];
 
     pub fn code(self) -> &'static str {
@@ -192,6 +227,9 @@ impl Notice {
             Notice::Saving => "saving",
             Notice::NoSwap => "noswap",
             Notice::NoClose => "noclose",
+            Notice::WrongCode => "wrongcode",
+            Notice::NoResume => "noresume",
+            Notice::NoBack => "noback",
         }
     }
 
@@ -233,6 +271,17 @@ impl Notice {
                 "Use the \u{2715} of the browser.",
                 "OK",
             )),
+            Notice::WrongCode => Some(("That was not the code.", "", "OK")),
+            Notice::NoResume => Some((
+                "The page could not be set.",
+                "Tap the book again to open it where the Kindle left it.",
+                "OK",
+            )),
+            Notice::NoBack => Some((
+                "Could not go back to the old page.",
+                "That works for 24 hours. The book is as it was.",
+                "OK",
+            )),
             Notice::Sync | Notice::Paused | Notice::NoLipc | Notice::Frozen => None,
         }
     }
@@ -247,6 +296,12 @@ pub enum View {
     More,
     /// `Who's reading?`: the reader profiles. Home without People.
     Who,
+    /// The keypad between a child's profile and a grown-up's. Home while no
+    /// code is asked for.
+    Code,
+    /// `Where do you want to continue?`: the website's page of a book or the
+    /// Kindle's. Home while there is nothing to ask.
+    Resume,
 }
 
 impl View {
@@ -255,6 +310,8 @@ impl View {
             Some("lib") => View::Library,
             Some("more") => View::More,
             Some("who") => View::Who,
+            Some("code") => View::Code,
+            Some("resume") => View::Resume,
             _ => View::Home,
         }
     }
@@ -265,6 +322,8 @@ impl View {
             View::Library => "lib",
             View::More => "more",
             View::Who => "who",
+            View::Code => "code",
+            View::Resume => "resume",
         }
     }
 }
@@ -273,10 +332,11 @@ impl View {
 /// Only with People on; without it there is one shelf, every book.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Shelf {
-    /// The active reader's books and the shared ones: what Home shows.
+    /// The active reader's books and the shared ones: what Home shows. A
+    /// child's: the books that suit them.
     #[default]
     Mine,
-    /// Another reader's books and the shared ones, by reader id.
+    /// The same of another reader, by reader id.
     Reader(String),
     /// Every book on this Kindle.
     All,
@@ -405,12 +465,32 @@ pub struct People {
     pub active: usize,
 }
 
+/// What stands between the reader of this page and the other profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Leave {
+    /// One tap: the reader is a grown-up, or no code is set.
+    #[default]
+    Free,
+    /// A child, and a code in front of every grown-up's profile.
+    Locked,
+    /// The code is being asked for.
+    Asking {
+        /// The grown-up whose profile it leads to, by their short name.
+        name: String,
+        /// How many digits have been typed. The digits themselves never
+        /// reach a page.
+        typed: usize,
+    },
+}
+
 /// A title on its way to this Kindle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub title: String,
     /// The reader it is for; `None`: a shared book, or no reader profiles.
     pub owner: Option<String>,
+    /// The children it suits, by reader id.
+    pub children: Vec<String>,
 }
 
 /// How the last pass ended, as far as the footer is concerned.
@@ -479,6 +559,50 @@ pub struct Place {
     pub last_read: Option<u64>,
 }
 
+/// A later page of a book on the website: where it opens, or what its reader
+/// is asked about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebPlace {
+    /// Whose it is; the active reader.
+    pub reader: String,
+    /// The percent the website shows.
+    pub percent: f64,
+    /// When they were there, unix seconds.
+    pub at: i64,
+}
+
+/// A page of a book, as the question names it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Where {
+    pub percent: f64,
+    /// When the reader was there, unix seconds.
+    pub at: Option<i64>,
+}
+
+/// The question where a reader wants to go on in a book. home.rs builds it
+/// only while there is something to ask.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub id: String,
+    pub title: String,
+    /// The book was opened at the website's page already: is it to go back?
+    pub undo: bool,
+    /// False: how far the website's page is, is only known roughly.
+    pub certain: bool,
+    pub website: Where,
+    /// `None`: the reader had not opened the book on this Kindle.
+    pub kindle: Option<Where>,
+    /// The Kindle's page is the likelier answer and stands first.
+    pub kindle_first: bool,
+}
+
+/// A book that was opened at the website's page not long ago.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Undone {
+    pub id: String,
+    pub percent: f64,
+}
+
 /// One Folio book on the device (a key of `state.json`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookView {
@@ -506,6 +630,11 @@ pub struct BookView {
     /// `None` without reader positions: `progress` and `last_read` are the
     /// book's one value, the same for whoever looks.
     pub places: Option<Vec<Place>>,
+    /// The active reader has a later page of this book on the website; their
+    /// place has its percent.
+    pub web: Option<WebPlace>,
+    /// The children this book suits, by reader id.
+    pub children: Vec<String>,
 }
 
 impl BookView {
@@ -516,6 +645,15 @@ impl BookView {
             .as_ref()?
             .iter()
             .find(|place| place.reader == reader)
+    }
+
+    /// The moment of the website's page that is behind the percent `reader`
+    /// sees of this book, when it is one: what their button says (`w`).
+    pub fn web_of(&self, reader: Option<&str>) -> Option<i64> {
+        self.web
+            .as_ref()
+            .filter(|web| reader == Some(web.reader.as_str()))
+            .map(|web| web.at)
     }
 
     /// How far `reader` is in this book and when they last read it: their
@@ -590,6 +728,12 @@ pub struct PageModel {
     /// The reader profiles; `None`: fewer than two readers, and every page
     /// is the page 0.5.0 sent.
     pub people: Option<People>,
+    /// What leads out of this reader's profile.
+    pub leave: Leave,
+    /// What `View::Resume` asks.
+    pub question: Option<Question>,
+    /// The book Home offers to go back in.
+    pub undone: Option<Undone>,
     /// The Library tab and order asked for (resolved when rendering).
     pub shelf: Shelf,
     pub sort: Sort,
@@ -661,6 +805,7 @@ fn item_of<'a>(book: &'a BookView, reader: Option<&str>) -> Item<'a> {
         title: display_title(&book.title),
         progress,
         last_read,
+        web: book.web_of(reader),
     }
 }
 
@@ -685,6 +830,8 @@ pub struct Item<'a> {
     /// own ones of the reader the item was arranged for.
     pub progress: Option<f64>,
     pub last_read: Option<u64>,
+    /// The percent is the website's (see [`BookView::web_of`]).
+    pub web: Option<i64>,
 }
 
 /// The one order Home and Library use: reading (newest first), new (by
@@ -1020,6 +1167,8 @@ struct Layout<'a> {
     can_open: bool,
     /// `Some`: People is on.
     people: Option<&'a People>,
+    /// What is asked; only with `View::Resume`.
+    question: Option<&'a Question>,
     /// The shelf in view: `Mine` everywhere but in a Library tab.
     shelf: Shelf,
     sort: Sort,
@@ -1159,27 +1308,31 @@ fn people_of(model: &PageModel) -> Option<&People> {
     })
 }
 
-/// Is a book of `owner` on the shelf of `reader`? A shared book is on
-/// everybody's, and `None` is the shelf of all.
-fn shelved(owner: Option<&str>, reader: Option<&str>) -> bool {
+/// Is a book of `owner` that suits `children` on the shelf of `reader`? A
+/// child's shelf is exactly the books that suit them. On a grown-up's a
+/// shared book is on everybody's, and `None` is the shelf of all.
+fn shelved(owner: Option<&str>, children: &[String], reader: Option<&Reader>) -> bool {
     match (owner, reader) {
-        (Some(owner), Some(reader)) => owner == reader,
+        (_, Some(reader)) if reader.child => children.contains(&reader.id),
+        (Some(owner), Some(reader)) => owner == reader.id,
         _ => true,
     }
 }
 
 /// Is `book` on the shelf of `reader`? Their own books, the shared ones and,
 /// with reader positions in force, the books of another reader they have
-/// started.
-fn on_shelf(book: &BookView, reader: Option<&str>) -> bool {
-    shelved(book.owner.as_deref(), reader) || reader.is_some_and(|id| book.place(id).is_some())
+/// started. A child has started nothing that does not suit them.
+fn on_shelf(book: &BookView, reader: Option<&Reader>) -> bool {
+    shelved(book.owner.as_deref(), &book.children, reader)
+        || reader.is_some_and(|reader| !reader.child && book.place(&reader.id).is_some())
 }
 
 /// The reader whose shelf `shelf` is; `None`: every book.
-fn shelf_reader<'s>(shelf: &'s Shelf, active: Option<&'s Reader>) -> Option<&'s str> {
+fn shelf_reader<'p>(shelf: &Shelf, people: Option<&'p People>) -> Option<&'p Reader> {
+    let people = people?;
     match shelf {
-        Shelf::Mine => active.map(|reader| reader.id.as_str()),
-        Shelf::Reader(id) => Some(id.as_str()),
+        Shelf::Mine => people.readers.get(people.active),
+        Shelf::Reader(id) => people.readers.iter().find(|reader| reader.id == *id),
         Shelf::All => None,
     }
 }
@@ -1219,6 +1372,16 @@ fn layout(model: &PageModel) -> Layout<'_> {
     if view == View::Who && people.is_none() {
         view = View::Home;
     }
+    if view == View::Code && (people.is_none() || !matches!(model.leave, Leave::Asking { .. })) {
+        view = View::Home;
+    }
+    let question = model
+        .question
+        .as_ref()
+        .filter(|question| view == View::Resume && model.gate.is_none() && valid_id(&question.id));
+    if view == View::Resume && question.is_none() {
+        view = View::Home;
+    }
     // With reader profiles the Library is also the way to the other readers'
     // books, so it exists from the first book.
     let library_from = if people.is_some() { 1 } else { LIBRARY_FROM };
@@ -1229,6 +1392,8 @@ fn layout(model: &PageModel) -> Layout<'_> {
     if view == View::Library {
         if let (Some(people), Some(active)) = (people, active) {
             shelf = match &model.shelf {
+                // A child has no way to anybody else's shelf.
+                _ if active.child => Shelf::Mine,
                 Shelf::Reader(id)
                     if active.id != *id && people.readers.iter().any(|reader| reader.id == *id) =>
                 {
@@ -1240,7 +1405,7 @@ fn layout(model: &PageModel) -> Layout<'_> {
         }
     }
     let mut items: Vec<Item<'_>> = {
-        let reader = shelf_reader(&shelf, active);
+        let reader = shelf_reader(&shelf, people);
         all.into_iter()
             .filter(|item| on_shelf(item.book, reader))
             .collect()
@@ -1270,12 +1435,12 @@ fn layout(model: &PageModel) -> Layout<'_> {
         let reader = if view == View::More {
             None
         } else {
-            shelf_reader(&shelf, active)
+            shelf_reader(&shelf, people)
         };
         model
             .pending
             .iter()
-            .filter(|pending| shelved(pending.owner.as_deref(), reader))
+            .filter(|pending| shelved(pending.owner.as_deref(), &pending.children, reader))
             .map(|pending| display_title(&pending.title))
             .collect()
     } else {
@@ -1293,9 +1458,33 @@ fn layout(model: &PageModel) -> Layout<'_> {
         pending,
         can_open: model.gate.is_none(),
         people,
+        question,
         shelf,
         sort,
     }
+}
+
+/// The URL of the question about the book `id`, for an attribute. `undo`: about
+/// the way back.
+fn question_href(token: &str, id: &str, undo: bool) -> String {
+    format!(
+        "/{token}/home?v=resume&amp;id={id}{}",
+        if undo { "&amp;at=undo" } else { "" }
+    )
+}
+
+/// The hidden fields of the question's page: the book, the view, and what is
+/// said about it (`at`).
+fn question_fields(question: &Question, at: Option<&str>) -> String {
+    let mut out = format!(
+        "<input type='hidden' name='id' value='{}'><input type='hidden' name='v' value='resume'>\
+         <input type='hidden' name='p' value='1'>",
+        escape_html(&question.id)
+    );
+    if let Some(at) = at {
+        out.push_str(&format!("<input type='hidden' name='at' value='{at}'>"));
+    }
+    out
 }
 
 /// `""` for one, `"s"` otherwise.
@@ -1331,7 +1520,7 @@ fn first_name(name: &str) -> String {
 }
 
 /// `first_name`, unless two readers would then read the same: the whole name.
-fn short_name(people: &People, reader: &Reader) -> String {
+pub fn short_name(people: &People, reader: &Reader) -> String {
     let short = first_name(&reader.name);
     let same = people
         .readers
@@ -1389,7 +1578,7 @@ fn duration_text(minutes: u32) -> String {
 
 /// What a band says and where it leads.
 struct Band {
-    lead: &'static str,
+    lead: Cow<'static, str>,
     rest: &'static str,
     /// `Some((label, href))`: the band is a link.
     action: Option<(&'static str, String)>,
@@ -1410,6 +1599,11 @@ impl Layout<'_> {
     fn active(&self) -> Option<&Reader> {
         self.people
             .and_then(|people| people.readers.get(people.active))
+    }
+
+    /// A child is reading.
+    fn child(&self) -> bool {
+        self.active().is_some_and(|reader| reader.child)
     }
 
     /// Reader positions are in force: the books carry each reader's place.
@@ -1438,6 +1632,11 @@ impl Layout<'_> {
             View::Home => format!("/{token}/home"),
             View::More => format!("/{token}/home?v=more"),
             View::Who => format!("/{token}/home?v=who"),
+            View::Code => format!("/{token}/home?v=code"),
+            View::Resume => self.question.map_or_else(
+                || format!("/{token}/home"),
+                |question| question_href(token, &question.id, question.undo),
+            ),
             View::Library => lib_href(token, &self.shelf, self.sort, page),
         }
     }
@@ -1462,8 +1661,21 @@ impl Layout<'_> {
         }
     }
 
+    /// The hidden fields of a button that opens a book: [`Layout::hidden`],
+    /// and which page of the website its percent was, when it was one.
+    fn opening(&self, item: &Item<'_>) -> String {
+        let mut out = self.hidden(Some(&item.book.id));
+        if let Some(at) = item.web {
+            out.push_str(&format!("<input type='hidden' name='w' value='{at}'>"));
+        }
+        out
+    }
+
     /// The hidden fields every form carries so the answer returns here.
     fn hidden(&self, id: Option<&str>) -> String {
+        if let (Some(question), None) = (self.question, id) {
+            return question_fields(question, question.undo.then_some("undo"));
+        }
         let mut out = String::new();
         if let Some(id) = id {
             out.push_str(&format!(
@@ -1515,8 +1727,15 @@ impl Layout<'_> {
         if self.people.is_some() {
             out.push_str(PEOPLE_CSS);
         }
-        if self.positions() {
+        // A child's Home also has books of other readers, under their names.
+        if self.positions() || self.child() {
             out.push_str(POSITIONS_CSS);
+        }
+        if self.view == View::Code {
+            out.push_str(CODE_CSS);
+        }
+        if self.view == View::Resume {
+            out.push_str(RESUME_CSS);
         }
         if self.full() {
             out.push_str(FULL_CSS);
@@ -1529,6 +1748,8 @@ impl Layout<'_> {
             View::Library => "lib".to_string(),
             View::More => "more".to_string(),
             View::Who => format!("ppl n{readers}"),
+            View::Code => "code".to_string(),
+            View::Resume => "rsm".to_string(),
         };
         out.push_str(&format!(
             "<body class='{class}{}{}'>\n",
@@ -1547,6 +1768,8 @@ impl Layout<'_> {
             View::Library => self.library(&mut out, banded),
             View::Home => self.home(&mut out, banded),
             View::Who => self.who(&mut out),
+            View::Code => self.code(&mut out),
+            View::Resume => self.ask(&mut out),
         }
         out.push_str(&self.bar());
         if self.full() {
@@ -1557,37 +1780,54 @@ impl Layout<'_> {
     }
 
     /// At most one band. The storage notice wins, then the answer to a
-    /// button, then the gate.
+    /// button, then the gate, then the way back from the website's page.
     fn band(&self) -> Option<Band> {
         let model = self.model;
         if !model.storage_ok {
             return Some(Band {
-                lead: "Storage is busy.",
+                lead: "Storage is busy.".into(),
                 rest: "Unplug USB, then tap Refresh.",
                 action: Some(("Refresh", self.here())),
                 grey: false,
             });
         }
-        // The answer of the People screen exists only with People on.
-        let notice = model
-            .notice
-            .filter(|notice| *notice != Notice::NoReader || self.people.is_some());
+        // The answer of the People screen exists only with People on, and
+        // the keypad's only on the keypad.
+        let notice = model.notice.filter(|notice| match notice {
+            Notice::NoReader => self.people.is_some(),
+            Notice::WrongCode => self.view == View::Code,
+            _ => true,
+        });
         if let Some((lead, rest, action)) = notice.and_then(Notice::band) {
             return Some(Band {
-                lead,
+                lead: lead.into(),
                 rest,
                 action: Some((action, self.here())),
                 grey: false,
             });
         }
-        model.gate.map(|gate| {
+        if let Some(gate) = model.gate {
             let (lead, rest) = gate.band();
-            Band {
-                lead,
+            return Some(Band {
+                lead: lead.into(),
                 rest,
                 action: None,
                 grey: true,
-            }
+            });
+        }
+        let undone = model
+            .undone
+            .as_ref()
+            .filter(|undone| self.view == View::Home && valid_id(&undone.id))?;
+        Some(Band {
+            lead: format!(
+                "Opened at {} from the website.",
+                percent_text(Some(undone.percent))?
+            )
+            .into(),
+            rest: "",
+            action: Some(("Change", question_href(self.token, &undone.id, true))),
+            grey: false,
         })
     }
 
@@ -1597,7 +1837,7 @@ impl Layout<'_> {
         } else {
             format!(" {}", escape_html(band.rest))
         };
-        let text = format!("<span><b>{}</b>{rest}</span>", escape_html(band.lead));
+        let text = format!("<span><b>{}</b>{rest}</span>", escape_html(&band.lead));
         match &band.action {
             Some((label, href)) => format!(
                 "<a class='band{}' href='{href}'>{text}<i>{}</i></a>\n",
@@ -1606,6 +1846,83 @@ impl Layout<'_> {
             ),
             None => format!("<p class='band gate'>{text}</p>\n"),
         }
+    }
+
+    // -- where to go on --
+
+    /// `Where do you want to continue?`: the website's page and the Kindle's,
+    /// a button each. After the book was opened at the website's page the two
+    /// are to go back and to stay.
+    fn ask(&self, out: &mut String) {
+        let Some(question) = self.question else {
+            return;
+        };
+        if let Some(people) = self.people.filter(|_| !self.full()) {
+            out.push_str(&chip_html(self.token, people, true));
+        }
+        let far = |page: &Where| percent_text(Some(page.percent)).unwrap_or_default();
+        let when = |page: &Where| {
+            page.at
+                .and_then(|at| when_text(at, self.model))
+                .map(|when| format!(" \u{b7} {when}"))
+                .unwrap_or_default()
+        };
+        let website = far(&question.website);
+        let website = match (question.undo, question.certain) {
+            (true, _) => format!("Keep {website}"),
+            (false, true) => website,
+            (false, false) => format!("about {website}"),
+        };
+        let from = format!("from the website{}", when(&question.website));
+        let (kindle, left) = match (&question.kindle, question.undo) {
+            (Some(page), true) => (
+                format!("Go back to {}", far(page)),
+                "where the Kindle was before".to_string(),
+            ),
+            (Some(page), false) => {
+                (far(page), format!("where you left the Kindle{}", when(page)))
+            }
+            (None, true) => (
+                "Go back to the beginning".to_string(),
+                "the book was new on this Kindle".to_string(),
+            ),
+            (None, false) => (
+                "Start".to_string(),
+                "at the beginning of the book".to_string(),
+            ),
+        };
+        let (at_website, at_kindle) = if question.undo { ("keep", "undo") } else { ("web", "kindle") };
+        let mut buttons = [
+            self.answer(question, at_website, &website, &from),
+            self.answer(question, at_kindle, &kindle, &left),
+        ];
+        if question.kindle_first {
+            buttons.reverse();
+        }
+        out.push_str(&format!(
+            "<div class='gap'></div>\n<div class='qs'>\n<h1>Where do you want to continue?</h1>\n\
+             <p>{}</p>\n{}<a href='/{}/home'>Back</a>\n</div>\n<div class='gap'></div>\n",
+            escape_html(&display_title(&question.title)),
+            buttons.concat(),
+            self.token
+        ));
+    }
+
+    /// One answer to the question: how far the page is, and where it is from.
+    fn answer(&self, question: &Question, at: &str, far: &str, from: &str) -> String {
+        let said = question
+            .website
+            .at
+            .filter(|_| !question.undo)
+            .map(|at| format!("<input type='hidden' name='w' value='{at}'>"))
+            .unwrap_or_default();
+        format!(
+            "<form method='post' action='/{}/open'>{}{said}<button type='submit'><b>{}</b><span>{}</span></button></form>\n",
+            self.token,
+            question_fields(question, Some(at)),
+            escape_html(far),
+            escape_html(from)
+        )
     }
 
     // -- Home --
@@ -1900,7 +2217,9 @@ impl Layout<'_> {
         if let Some(percent) = percent {
             parts.push(format!("<b>{}</b>", escape_html(&percent)));
         }
-        if let Some(read) = &read {
+        if item.web.is_some() {
+            parts.push("from the website".to_string());
+        } else if let Some(read) = &read {
             parts.push(escape_html(read));
         }
         let progress = if parts.is_empty() {
@@ -1946,7 +2265,7 @@ impl Layout<'_> {
             format!(
                 "<form class='{class}' method='post' action='/{}/open'>{}<button type='submit'>{inner}</button></form>\n",
                 self.token,
-                self.hidden(Some(&book.id))
+                self.opening(item)
             )
         } else {
             format!("<div class='{class}'><span class='dead'>{inner}</span></div>\n")
@@ -2011,7 +2330,7 @@ impl Layout<'_> {
             format!(
                 "<form class='slot' method='post' action='/{}/open'>{}<button type='submit'>{inner}</button></form>\n",
                 self.token,
-                self.hidden(Some(&item.book.id))
+                self.opening(item)
             )
         } else {
             let dim = if item.kind == Kind::Missing {
@@ -2111,7 +2430,7 @@ impl Layout<'_> {
             format!(
                 "<form class='rw' method='post' action='/{}/open'>{}<button type='submit'>{inner}</button></form>\n",
                 self.token,
-                self.hidden(Some(&book.id))
+                self.opening(item)
             )
         } else {
             let dim = if item.kind == Kind::Missing {
@@ -2172,7 +2491,7 @@ impl Layout<'_> {
 
     /// The Library's tabs with People on: the active reader's shelf first,
     /// then the other readers', then every book. Each says how many books it
-    /// holds and keeps the order in view.
+    /// holds and keeps the order in view. A child has their own shelf only.
     fn tabs(&self, out: &mut String, people: &People) {
         out.push_str(if people.readers.len() >= 5 {
             "<div class='lt many'>\n"
@@ -2180,12 +2499,14 @@ impl Layout<'_> {
             "<div class='lt'>\n"
         });
         out.push_str(&self.tab(people, &Shelf::Mine, self.active()));
-        for (index, reader) in people.readers.iter().enumerate() {
-            if index != people.active {
-                out.push_str(&self.tab(people, &Shelf::Reader(reader.id.clone()), Some(reader)));
+        if !self.child() {
+            for (index, reader) in people.readers.iter().enumerate() {
+                if index != people.active {
+                    out.push_str(&self.tab(people, &Shelf::Reader(reader.id.clone()), Some(reader)));
+                }
             }
+            out.push_str(&self.tab(people, &Shelf::All, None));
         }
-        out.push_str(&self.tab(people, &Shelf::All, None));
         out.push_str("</div>\n");
     }
 
@@ -2216,12 +2537,11 @@ impl Layout<'_> {
 
     /// One tab: a reader's shelf (`reader`), or every book.
     fn tab(&self, people: &People, shelf: &Shelf, reader: Option<&Reader>) -> String {
-        let whose = shelf_reader(shelf, self.active());
         let count = self
             .model
             .books
             .iter()
-            .filter(|book| on_shelf(book, whose))
+            .filter(|book| on_shelf(book, reader))
             .count();
         let (mark, label) = match reader {
             // The active reader's tab carries their mark, as the chip does.
@@ -2289,7 +2609,7 @@ impl Layout<'_> {
             format!(
                 "<form method='post' action='/{}/open'>{}<button type='submit'>{top}</button></form>",
                 self.token,
-                self.hidden(Some(&book.id))
+                self.opening(item)
             )
         } else {
             format!("<span class='dead'>{top}</span>")
@@ -2348,12 +2668,12 @@ impl Layout<'_> {
     /// (`all` is every book in that reader's order): their own books, the
     /// shared ones, a shared book marked as such, and with reader positions
     /// the books of another reader they have started, marked with the
-    /// owner's name. The active reader's card is marked; any other is one
-    /// button that switches to that reader.
+    /// owner's name. A child's says how many books suit them, whoever those
+    /// belong to.
     fn card(&self, people: &People, all: &[Item<'_>], reader: &Reader, active: bool) -> String {
         let shelf: Vec<&Item<'_>> = all
             .iter()
-            .filter(|item| on_shelf(item.book, Some(reader.id.as_str())))
+            .filter(|item| on_shelf(item.book, Some(reader)))
             .collect();
         let of_kind = |kind: Kind| shelf.iter().find(|item| item.kind == kind);
         let owner_of = |item: &Item<'_>| {
@@ -2361,6 +2681,7 @@ impl Layout<'_> {
             people.readers.iter().find(|other| other.id == owner)
         };
         let tag = |item: &Item<'_>| match (item.book.owner.as_ref(), owner_of(item)) {
+            _ if reader.child => String::new(),
             (None, _) => " \u{b7} shared".to_string(),
             (Some(_), Some(owner)) => escape_html(&format!(
                 " \u{b7} {}'s book",
@@ -2391,6 +2712,11 @@ impl Layout<'_> {
                 .filter(|item| owner_of(item).is_some())
                 .count();
             let own = shelf.len().saturating_sub(shared).saturating_sub(borrowed);
+            let (own, shared, borrowed) = if reader.child {
+                (shelf.len(), 0, 0)
+            } else {
+                (own, shared, borrowed)
+            };
             // The books of another reader are counted only when they are
             // all this reader has here: the line has no room for a third
             // count beside the stats, and the book they are in already
@@ -2404,14 +2730,41 @@ impl Layout<'_> {
             });
         }
         facts.extend(self.stats(reader));
+        self.card_html(
+            reader,
+            active,
+            &format!(
+                "<span class='pr'>{reading}</span><span class='ps'>{}</span>",
+                escape_html(&facts.join(" \u{b7} "))
+            ),
+        )
+    }
+
+    /// Another reader as a child sees them: the name, and whether a code
+    /// stands in front of their profile. No title and no number.
+    fn name_card(&self, reader: &Reader) -> String {
+        let asks = !reader.child && self.model.leave != Leave::Free;
+        self.card_html(
+            reader,
+            false,
+            if asks {
+                "<span class='ps'>Asks for the code</span>"
+            } else {
+                ""
+            },
+        )
+    }
+
+    /// The card itself: the mark, the name and the `lines` under it. The
+    /// active reader's is marked; any other is one button that switches to
+    /// that reader.
+    fn card_html(&self, reader: &Reader, active: bool, lines: &str) -> String {
         let inner = format!(
             "<span class='pcr'><span class='pi'>{}</span><span class='pm'>\
-             <span class='pn'><b>{}</b>{}</span><span class='pr'>{reading}</span>\
-             <span class='ps'>{}</span></span>{}</span>",
+             <span class='pn'><b>{}</b>{}</span>{lines}</span>{}</span>",
             escape_html(&monogram_of(&reader.name)),
             escape_html(&reader.name),
             if active { "<i>Current reader</i>" } else { "" },
-            escape_html(&facts.join(" \u{b7} ")),
             if active { "" } else { "<u>\u{203a}</u>" }
         );
         if active {
@@ -2450,7 +2803,7 @@ impl Layout<'_> {
                 .iter()
                 .filter(|book| book.owner.is_none())
                 .count();
-            if shared > 0 {
+            if shared > 0 && !self.child() {
                 right.push_str(&format!(" \u{b7} {shared} shared"));
             }
         }
@@ -2459,6 +2812,10 @@ impl Layout<'_> {
             escape_html(&right)
         ));
         for (index, reader) in people.readers.iter().enumerate() {
+            if index != people.active && self.child() {
+                out.push_str(&self.name_card(reader));
+                continue;
+            }
             let own;
             let all = if model.storage_ok && positions {
                 own = arrange_for(&model.books, Some(reader.id.as_str()));
@@ -2489,6 +2846,40 @@ impl Layout<'_> {
             ));
         }
         out.push_str("<div class='gap'></div>\n");
+    }
+
+    // -- the code --
+
+    /// The keypad between a child's profile and a grown-up's: how many
+    /// digits were typed, never which. Every key is a button of one form, so
+    /// a digit travels in the body of a request and is in no address.
+    fn code(&self, out: &mut String) {
+        let (Some(people), Some(reader), Leave::Asking { name, typed }) =
+            (self.people, self.active(), &self.model.leave)
+        else {
+            return;
+        };
+        let dots: String = (0..LEAVE_DIGITS)
+            .map(|place| if place < *typed { "<i class='on'></i>" } else { "<i></i>" })
+            .collect();
+        out.push_str(&format!(
+            "<div class='pt'><h1>Code for {}</h1><a class='cx' href='{}'>\u{2039} Cancel</a></div>\n\
+             <p class='cp'>Leaving {}&#39;s profile needs a code.</p>\n<div class='gap s'></div>\n\
+             <div class='cd'>{dots}</div>\n<form class='kp' method='post' action='/{}/code'>\n",
+            escape_html(name),
+            self.href(View::Home, 1),
+            escape_html(&short_name(people, reader)),
+            self.token
+        ));
+        let digit = |digit: u8| {
+            format!("<button type='submit' name='d' value='{digit}'>{digit}</button>\n")
+        };
+        for key in 1..=9 {
+            out.push_str(&digit(key));
+        }
+        out.push_str("<button class='cl' type='submit' name='x' value='1'>Clear</button>\n");
+        out.push_str(&digit(0));
+        out.push_str("<span></span>\n</form>\n<div class='gap'></div>\n");
     }
 
     // -- More --
@@ -2786,7 +3177,7 @@ impl Layout<'_> {
         let mut out = String::from("<nav class='bar'>\n");
         let tabs = self.has_library();
         let on = |yes: bool| if yes { " on" } else { "" };
-        if tabs || self.view == View::More || self.view == View::Who {
+        if tabs || matches!(self.view, View::More | View::Who | View::Code | View::Resume) {
             out.push_str(&format!(
                 "<a class='c tab{}' href='{}'>Home</a>\n",
                 on(self.view == View::Home),
@@ -2933,13 +3324,14 @@ mod tests {
             Pending {
                 title: title.to_string(),
                 owner: None,
+                children: vec![],
             }
         }
     }
 
     impl From<String> for Pending {
         fn from(title: String) -> Pending {
-            Pending { title, owner: None }
+            Pending::from(title.as_str())
         }
     }
 
@@ -2955,6 +3347,8 @@ mod tests {
             available: true,
             owner: None,
             places: None,
+            web: None,
+            children: vec![],
         }
     }
 
@@ -2997,6 +3391,9 @@ mod tests {
             catalog: false,
             on_way: 0,
             people: None,
+            leave: Leave::Free,
+            question: None,
+            undone: None,
             shelf: Shelf::Mine,
             sort: Sort::Recent,
         }
@@ -4451,7 +4848,7 @@ mod tests {
         for bad in ["", "OPENING", "opening ", "<script>", "sync&x=1", "../x"] {
             assert_eq!(Notice::from_code(bad), None, "{bad:?}");
         }
-        assert_eq!(Notice::ALL.len(), 12);
+        assert_eq!(Notice::ALL.len(), 15);
         // A successful open has no answer: the old code is just a plain page.
         assert_eq!(Notice::from_code("opening"), None);
         let mut m = model(vec![book("a", "A", Some(5))]);
@@ -4802,6 +5199,7 @@ mod tests {
             week_minutes: None,
             finished_year: None,
             quote: None,
+            child: false,
         }
     }
 
@@ -4825,8 +5223,8 @@ mod tests {
 
     fn pending_for(title: &str, owner: &str) -> Pending {
         Pending {
-            title: title.into(),
             owner: Some(owner.into()),
+            ..Pending::from(title)
         }
     }
 
@@ -4988,10 +5386,7 @@ mod tests {
         let page = render(&m);
         assert!(page.contains("<h1>On the way</h1>"), "{page}");
         assert!(page.contains("<p>1 book arrives at the next sync.</p>"), "{page}");
-        m.pending.push(Pending {
-            title: "Just sent".to_string(),
-            owner: None,
-        });
+        m.pending.push("Just sent".into());
         let page = render(&m);
         assert!(page.contains("<p>2 books arrive at the next sync.</p>"), "{page}");
         assert!(!page.contains("for Serena arrive"));
@@ -5754,7 +6149,7 @@ mod tests {
 
     #[test]
     fn the_people_stylesheet_keeps_the_rules_of_the_others() {
-        for sheet in [PEOPLE_CSS, POSITIONS_CSS, FULL_CSS, SITE_CSS] {
+        for sheet in [PEOPLE_CSS, POSITIONS_CSS, CODE_CSS, RESUME_CSS, FULL_CSS, SITE_CSS] {
             assert!(!sheet.contains('"'));
             for forbidden in ["url(", "@import", "@font-face", "animation", "transition", "opacity", "rgb", "gray", "grey"] {
                 assert!(!sheet.contains(forbidden), "{forbidden}");
@@ -5923,6 +6318,180 @@ mod tests {
         m.shelf = Shelf::All;
         m.sort = Sort::Title;
         snapshot("people_library", &render(&m));
+    }
+
+    // ---- children ----
+
+    /// Reader `id` as a child.
+    fn child(id: &str, name: &str) -> Reader {
+        Reader {
+            child: true,
+            ..reader(id, name)
+        }
+    }
+
+    /// The Kindle in the hands of the child Egon, as home.rs hands it over:
+    /// his own book, one of Nicola's that suits him, one more of Nicola's on
+    /// its way, and a code in front of Nicola's profile.
+    fn child_model() -> PageModel {
+        let suited = |mut book: BookView, author: &str| {
+            book.author = Some(author.into());
+            book.children = vec!["5".into()];
+            book
+        };
+        let mut pinocchio = suited(
+            owned(reading("e7b5786676cad3a14fd9", "Pinocchio", 34.0, 0), "5"),
+            "Carlo Collodi",
+        );
+        pinocchio.cover = Some(SHA.into());
+        let barone = suited(
+            owned(reading("b2", "Il barone rampante", 12.0, 4), "1"),
+            "Italo Calvino",
+        );
+        let mut egon = child("5", "Egon");
+        egon.week_minutes = Some(45);
+        let mut m = with_people(
+            model(vec![pinocchio, barone]),
+            People {
+                readers: vec![reader("1", "Nicola"), egon, child("6", "Elmer")],
+                active: 1,
+            },
+        );
+        m.pending = vec![Pending {
+            children: vec!["5".into()],
+            ..pending_for("Favole al telefono", "1")
+        }];
+        m.leave = Leave::Locked;
+        m.catalog = true;
+        m
+    }
+
+    /// The same Kindle asking for the code, two digits typed.
+    fn keypad_model() -> PageModel {
+        let mut m = child_model();
+        m.view = View::Code;
+        m.leave = Leave::Asking {
+            name: "Nicola".into(),
+            typed: 2,
+        };
+        m
+    }
+
+    #[test]
+    fn a_childs_shelf_is_what_suits_them_and_not_what_is_shared_or_started() {
+        let egon = child("5", "Egon");
+        let suited = |mut book: BookView| {
+            book.children = vec!["5".into()];
+            book
+        };
+        // Shared, his own by its owner, and started by him: none of it is on
+        // his shelf while the book does not name him.
+        for hidden in [
+            book("a", "Shared", None),
+            owned(book("b", "His", None), "5"),
+            placed(owned(book("c", "Started", None), "1"), vec![place("5", Some(9.0), Some(0))]),
+        ] {
+            assert!(!on_shelf(&hidden, Some(&egon)), "{}", hidden.title);
+            assert!(on_shelf(&suited(hidden), Some(&egon)));
+        }
+        // A grown-up's shelf does not care whom a book suits.
+        let nicola = reader("1", "Nicola");
+        assert!(on_shelf(&suited(owned(book("d", "Mine", None), "1")), Some(&nicola)));
+        assert!(!on_shelf(&suited(owned(book("e", "Hers", None), "2")), Some(&nicola)));
+        // Of all, every book.
+        assert!(on_shelf(&book("f", "Any", None), None));
+    }
+
+    #[test]
+    fn the_keypad_says_how_many_digits_were_typed_and_posts_each_key() {
+        let mut m = keypad_model();
+        for typed in 0..LEAVE_DIGITS {
+            m.leave = Leave::Asking { name: "Nicola".into(), typed };
+            let page = render(&m);
+            assert_eq!(page.matches("<i class='on'></i>").count(), typed);
+            assert_eq!(page.matches("<i></i>").count(), LEAVE_DIGITS - typed);
+        }
+        let page = render(&m);
+        assert!(page.contains(CODE_CSS));
+        let keys = page.split("<form class='kp'").nth(1).unwrap().split("</form>").next().unwrap();
+        assert!(keys.starts_with(&format!(" method='post' action='/{TOKEN}/code'>")));
+        for digit in 0..=9 {
+            assert_eq!(
+                keys.matches(&format!("name='d' value='{digit}'>{digit}</button>")).count(),
+                1,
+                "{digit}"
+            );
+        }
+        assert!(keys.contains("name='x' value='1'>Clear</button>"));
+        // Cancel is the child's own Home, and so is the bar's.
+        assert!(page.contains(&format!("<a class='cx' href='/{TOKEN}/home'>\u{2039} Cancel</a>")));
+        assert!(bar_of(&m).contains(&format!("<a class='c tab' href='/{TOKEN}/home'>Home</a>")));
+
+        // A wrong code says so there, and its OK leads to the keypad again.
+        m.notice = Some(Notice::WrongCode);
+        assert!(render(&m).contains(&format!(
+            "<a class='band' href='/{TOKEN}/home?v=code'><span><b>That was not the code.</b></span><i>OK</i></a>"
+        )));
+        // While nobody asks for one there is no keypad and no such answer.
+        let mut home = child_model();
+        let expected = render(&home);
+        home.view = View::Code;
+        home.notice = Some(Notice::WrongCode);
+        assert_eq!(render(&home), expected);
+        assert!(!expected.contains(CODE_CSS));
+    }
+
+    #[test]
+    fn the_keypad_fits_both_windows_with_a_band_and_its_keys_are_wide_enough_for_a_small_finger() {
+        let code = |selector: &str, property: &str| px(CODE_CSS, selector, property);
+        let (width, height) = (code(".kp button", "width"), code(".kp button", "height"));
+        assert!(width >= 120 && height >= 88);
+        assert_eq!(3 * width, code(".kp", "width"));
+        assert_eq!(4 * height, code(".kp", "height"));
+        // The title, the sentence, the dots, the keys and the bar.
+        let page = px(CSS, ".pt", "height")
+            + code(".cp", "height")
+            + code(".cd", "height")
+            + code(".kp", "height")
+            + px(CSS, ".bar", "height");
+        let band = px(CSS, ".band", "flex") + 8;
+        assert!(band + page <= 740, "{page}");
+        assert!(px(FULL_CSS, ".fh", "height") + band + page <= 848, "{page}");
+        assert!(code(".cx", "height") >= 44);
+    }
+
+    #[test]
+    fn a_childs_home_matches_the_checked_in_snapshot() {
+        snapshot("child_home", &render(&child_model()));
+    }
+
+    #[test]
+    fn a_full_childs_home_matches_the_checked_in_snapshot() {
+        snapshot("full_child_home", &render(&framed(child_model(), Frame::Full)));
+    }
+
+    #[test]
+    fn whos_reading_as_a_child_sees_it_matches_the_checked_in_snapshot() {
+        let mut m = child_model();
+        m.view = View::Who;
+        snapshot("child_people", &render(&m));
+    }
+
+    #[test]
+    fn a_full_whos_reading_as_a_child_sees_it_matches_the_checked_in_snapshot() {
+        let mut m = child_model();
+        m.view = View::Who;
+        snapshot("full_child_people", &render(&framed(m, Frame::Full)));
+    }
+
+    #[test]
+    fn the_keypad_matches_the_checked_in_snapshot() {
+        snapshot("child_code", &render(&keypad_model()));
+    }
+
+    #[test]
+    fn a_full_keypad_matches_the_checked_in_snapshot() {
+        snapshot("full_child_code", &render(&framed(keypad_model(), Frame::Full)));
     }
 
     // ---- full screen ----
@@ -6368,6 +6937,249 @@ mod tests {
         // button at the foot.
         let lines = px(FULL_CSS, ".full .ht.sm", "-webkit-line-clamp");
         assert!(16 + 10 + lines * 26 + 31 + 104 <= px(FULL_CSS, ".full .hero", "height"));
+    }
+
+    // ---- the website's page ----
+
+    /// The book of `people_model` the questions are about.
+    const STONER: &str = "e7b5786676cad3a14fd9";
+
+    /// Nicola's Stoner is at 34% on the website since an hour or so, and at
+    /// 12% on the Kindle since three days ago.
+    fn asking() -> PageModel {
+        let mut m = people_model();
+        m.view = View::Resume;
+        m.question = Some(Question {
+            id: STONER.into(),
+            title: "Stoner".into(),
+            undo: false,
+            certain: true,
+            website: Where { percent: 34.0, at: Some(NOW - 4800) },
+            kindle: Some(Where { percent: 12.2, at: Some(NOW - 3 * 86_400) }),
+            kindle_first: false,
+        });
+        m
+    }
+
+    /// The same Kindle, with the website's page on Nicola's buttons.
+    fn from_the_website() -> PageModel {
+        let mut m = positions_model();
+        // Stoner is the book he read last, wherever that was.
+        m.books[0].places.as_mut().unwrap()[0].last_read = Some(NOW as u64 - 10);
+        m.books[0].web = Some(WebPlace { reader: "1".into(), percent: 34.0, at: NOW - 10 });
+        m
+    }
+
+    /// `(what a button says, what is under it, its `at`, its `w`)`.
+    fn answers(page: &str) -> Vec<(String, String, String, Option<String>)> {
+        let field = |form: &str, name: &str| {
+            let value = form.split(&format!("name='{name}' value='")).nth(1)?;
+            Some(value.split('\'').next().unwrap().to_string())
+        };
+        let inside = |form: &str, open: &str, close: &str| {
+            form.split(open).nth(1).unwrap().split(close).next().unwrap().to_string()
+        };
+        let (_, list) = page.split_once("<div class='qs'>").unwrap();
+        let list = list.split("</div>").next().unwrap();
+        list.split("<form ")
+            .skip(1)
+            .map(|form| {
+                assert_eq!(field(form, "id").as_deref(), Some(STONER));
+                (
+                    inside(form, "<b>", "</b>"),
+                    inside(form, "<span>", "</span>"),
+                    field(form, "at").unwrap(),
+                    field(form, "w"),
+                )
+            })
+            .collect()
+    }
+
+    fn answer(far: &str, from: &str, at: &str, w: Option<i64>) -> (String, String, String, Option<String>) {
+        (far.into(), from.into(), at.into(), w.map(|w| w.to_string()))
+    }
+
+    #[test]
+    fn the_question_says_how_far_both_pages_are_and_when_the_reader_was_there() {
+        let web = Some(NOW - 4800);
+        let website = answer("34%", "from the website \u{b7} today 13:12", "web", web);
+        let kindle = answer("12%", "where you left the Kindle \u{b7} 17 Dec 14:32", "kindle", web);
+        assert_eq!(answers(&render(&asking())), [website.clone(), kindle.clone()]);
+
+        // The website is behind: staying is the first answer.
+        let mut behind = asking();
+        behind.question.as_mut().unwrap().kindle_first = true;
+        assert_eq!(answers(&render(&behind)), [kindle.clone(), website]);
+
+        // Only roughly known, and a book that is new on this Kindle.
+        let mut rough = asking();
+        let question = rough.question.as_mut().unwrap();
+        (question.certain, question.kindle) = (false, None);
+        assert_eq!(
+            answers(&render(&rough)),
+            [
+                answer("about 34%", "from the website \u{b7} today 13:12", "web", web),
+                answer("Start", "at the beginning of the book", "kindle", web),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_way_back_offers_the_old_page_and_to_stay() {
+        let mut m = asking();
+        let question = m.question.as_mut().unwrap();
+        (question.undo, question.kindle_first) = (true, true);
+        question.kindle = Some(Where { percent: 12.2, at: None });
+        let page = render(&m);
+        assert_eq!(
+            answers(&page),
+            [
+                answer("Go back to 12%", "where the Kindle was before", "undo", None),
+                answer("Keep 34%", "from the website \u{b7} today 13:12", "keep", None),
+            ]
+        );
+        // The buttons around the question lead back to this one, not to the
+        // one before a book opens.
+        assert!(page.contains(
+            "/sync'><input type='hidden' name='id' value='e7b5786676cad3a14fd9'>\
+             <input type='hidden' name='v' value='resume'><input type='hidden' name='p' value='1'>\
+             <input type='hidden' name='at' value='undo'><button"
+        ), "{page}");
+        m.question.as_mut().unwrap().kindle = None;
+        assert_eq!(answers(&render(&m))[0].0, "Go back to the beginning");
+        // The status bar laid over it goes away to the same page.
+        assert!(render(&framed(m, Frame::Bar)).contains(&format!(
+            "<a class='ov' href='/{TOKEN}/home?v=resume&amp;id={STONER}&amp;at=undo' "
+        )));
+    }
+
+    #[test]
+    fn with_nothing_to_ask_or_nothing_to_open_the_question_is_home() {
+        let mut home = people_model();
+        let mut m = asking();
+        m.question = None;
+        assert_eq!(render(&m), render(&home));
+        let mut m = asking();
+        (m.gate, home.gate) = (Some(Gate::Paused), Some(Gate::Paused));
+        assert_eq!(render(&m), render(&home));
+        // An id that is none never reaches an attribute.
+        let mut m = asking();
+        m.question.as_mut().unwrap().id = "'><script>".into();
+        assert!(!render(&m).contains("<script"));
+    }
+
+    #[test]
+    fn a_button_says_that_its_percent_is_the_websites_to_the_reader_it_is_about() {
+        let m = from_the_website();
+        let page = render(&m);
+        assert!(page.contains("<span class='hp'><b>34%</b> \u{b7} from the website</span>"), "{page}");
+        let said = format!("<input type='hidden' name='w' value='{}'><button", NOW - 10);
+        assert_eq!(page.matches(&said).count(), 1);
+        // On every page that has the button, and only on this book's.
+        let mut library = m.clone();
+        library.view = View::Library;
+        let page = render(&library);
+        assert_eq!(page.matches(&said).count(), 1);
+        assert_eq!(page.matches("name='w'").count(), 1);
+        // Elmer has started the book too; the website's page is not his.
+        let elmers = render(&as_reader(m.clone(), 2));
+        assert!(elmers.contains("<b>9%</b>") && !elmers.contains("from the website"), "{elmers}");
+        assert!(!elmers.contains("name='w'"));
+    }
+
+    #[test]
+    fn a_band_on_home_leads_back_unless_something_else_has_to_be_said() {
+        let mut m = from_the_website();
+        m.undone = Some(Undone { id: STONER.into(), percent: 34.0 });
+        let band = format!(
+            "<a class='band' href='/{TOKEN}/home?v=resume&amp;id={STONER}&amp;at=undo'>\
+             <span><b>Opened at 34% from the website.</b></span><i>Change</i></a>"
+        );
+        assert!(render(&m).contains(&band), "{}", render(&m));
+        for frame in [Frame::Stock, Frame::Full] {
+            assert_eq!(render(&framed(m.clone(), frame)).matches("class='band").count(), 1);
+        }
+        let mut answered = m.clone();
+        answered.notice = Some(Notice::Busy);
+        let mut paused = m.clone();
+        paused.gate = Some(Gate::Paused);
+        let mut library = m.clone();
+        library.view = View::Library;
+        for other in [answered, paused, library, more(m)] {
+            assert!(!render(&other).contains("Opened at"), "{:?}", other.view);
+        }
+    }
+
+    #[test]
+    fn the_question_fits_a_stock_window_with_a_band_and_its_answers_a_finger() {
+        let height = |selector: &str| px(RESUME_CSS, selector, "height");
+        let button = height(".qs button");
+        assert!(button >= 100 && height(".qs a") >= 44);
+        // The title in two lines of 26 px, and the spaces around it.
+        let asked = 38 + 10 + 2 * 26 + 28 + 2 * (button + px(RESUME_CSS, ".qs form", "margin-bottom")) + height(".qs a");
+        assert!(48 + asked <= 740 - 60, "{asked}");
+    }
+
+    #[test]
+    fn the_question_matches_the_checked_in_snapshot() {
+        snapshot("question", &render(&asking()));
+    }
+
+    #[test]
+    fn a_full_question_matches_the_checked_in_snapshot() {
+        snapshot("full_question", &render(&framed(asking(), Frame::Full)));
+    }
+
+    /// Writes the pages of the website's place to `$CATALOG_PAGES_DIR`, as
+    /// `resume-*.html` for the stock window and `full-resume-*.html` for the
+    /// whole screen: Home with the website's percent, the band after a book
+    /// was opened there, and the question in its forms.
+    #[test]
+    fn write_the_pages_of_the_websites_place_for_the_screenshots() {
+        let Some(dir) = std::env::var_os("CATALOG_PAGES_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = |change: &dyn Fn(&mut Question)| {
+            let mut m = asking();
+            change(m.question.as_mut().unwrap());
+            m
+        };
+        let mut opened = from_the_website();
+        opened.books[0].web = None;
+        opened.undone = Some(Undone { id: STONER.into(), percent: 34.0 });
+        let mut failed = from_the_website();
+        failed.notice = Some(Notice::NoResume);
+        let mut not_back = from_the_website();
+        not_back.notice = Some(Notice::NoBack);
+        for (name, m) in [
+            ("home", from_the_website()),
+            ("undo-band", opened),
+            ("failed", failed),
+            ("not-back", not_back),
+            ("question", asking()),
+            ("question-behind", ask(&|question: &mut Question| {
+                question.website.percent = 9.0;
+                question.kindle_first = true;
+            })),
+            ("question-rough-new", ask(&|question: &mut Question| {
+                question.certain = false;
+                question.kindle = None;
+                question.title = "Varga Ilse - 1957 - Riflessioni sulle maree di luglio e altre prose \
+                                  d'occasione, nuova edizione riveduta"
+                    .into();
+            })),
+            ("question-undo", ask(&|question: &mut Question| {
+                question.undo = true;
+                question.kindle_first = true;
+            })),
+        ] {
+            for (prefix, frame) in [("", Frame::Stock), ("full-", Frame::Full)] {
+                let page = render(&framed(m.clone(), frame));
+                std::fs::write(dir.join(format!("{prefix}resume-{name}.html")), page).unwrap();
+            }
+        }
     }
 
     #[test]

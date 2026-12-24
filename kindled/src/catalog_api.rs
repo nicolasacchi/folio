@@ -53,6 +53,8 @@ pub const STOCK_BLURB: usize = 600;
 pub const MAX_SECTIONS: usize = 2;
 /// Items on one text page.
 pub const MAX_ITEMS: usize = 4;
+/// Whose notes can be chosen: everybody's, and each reader's.
+pub const MAX_CHOICE: usize = crate::api::MAX_READERS.saturating_add(1);
 /// Cells of a grid.
 pub const MAX_CELLS: usize = 27;
 /// Browse links of the front.
@@ -267,6 +269,16 @@ pub struct NoteItem {
     pub who: Option<String>,
 }
 
+/// One tab of the choice over a notes page: everybody's notes, or a reader's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub k: String,
+    pub label: String,
+    pub count: u64,
+    /// These are the ones the page lists.
+    pub on: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Text {
     pub head: Head,
@@ -274,6 +286,9 @@ pub struct Text {
     pub pages: usize,
     pub total: u64,
     pub empty: Option<String>,
+    /// Empty where there is nothing to choose, and from a server that does
+    /// not offer it.
+    pub choice: Vec<Choice>,
     pub items: Vec<NoteItem>,
 }
 
@@ -600,6 +615,10 @@ struct RawText {
     total: u64,
     #[serde(default)]
     empty: Option<String>,
+    /// Read leniently (`choice`), so its shape never makes the notes
+    /// unreadable.
+    #[serde(default)]
+    choice: Value,
     items: Vec<RawItem>,
 }
 
@@ -790,6 +809,33 @@ fn book(value: Value) -> Result<Screen, Problem> {
     })))
 }
 
+/// The tabs of a choice; one without a key kindled accepts or without a
+/// label is left out, and anything but a list is no choice.
+fn choice(value: &Value) -> Vec<Choice> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let k = entry
+                .get("k")
+                .and_then(Value::as_str)
+                .filter(|k| valid_key(k))?;
+            let label = crate::api::clean_text(
+                entry.get("label").and_then(Value::as_str)?,
+                crate::api::MAX_READER_NAME,
+            );
+            (!label.is_empty()).then(|| Choice {
+                k: k.to_string(),
+                label,
+                count: entry.get("count").and_then(Value::as_u64).unwrap_or(0),
+                on: entry.get("on") == Some(&Value::Bool(true)),
+            })
+        })
+        .take(MAX_CHOICE)
+        .collect()
+}
+
 fn text(value: Value) -> Result<Screen, Problem> {
     let raw: RawText = serde_json::from_value(value).map_err(|_| Problem::Unreadable)?;
     let items = raw
@@ -821,6 +867,7 @@ fn text(value: Value) -> Result<Screen, Problem> {
         pages: count(raw.pages).clamp(1, 999),
         total: raw.total,
         empty: clean_opt(raw.empty, 160),
+        choice: choice(&raw.choice),
         items,
     }))
 }
@@ -952,6 +999,19 @@ pub fn screen_path(key: &str, page: usize, query: &str, tall: bool) -> String {
     path
 }
 
+/// `screen_path` for the reader who is using the Kindle. A notes page is
+/// asked for with the choice of whose notes it lists (`choice=1`): with a
+/// reader there are the tabs to draw it. A server that does not know `choice`
+/// ignores it and lists everybody's.
+pub fn screen_path_as(key: &str, page: usize, query: &str, tall: bool, reader: &str) -> String {
+    let mut path = with_reader(screen_path(key, page, query, tall), reader);
+    let notes = key == "notes" || key.starts_with("notes:");
+    if notes && crate::api::valid_reader_id(reader) {
+        path.push_str("&choice=1");
+    }
+    path
+}
+
 pub fn cover_path(id: &str) -> String {
     format!("/api/v1/catalog/books/{id}/cover")
 }
@@ -1013,7 +1073,7 @@ mod tests {
     use super::*;
 
     pub const CONTRACT_SHA256: &str =
-        "f5ae90c29f6eb9b8c22e1ae5b0b75af5abf15225e66d55d35e829281b83e1349";
+        "c4315db629a0750452564c6eb60648f72c0ab845a04d1ef3734ebfceab79ad4e";
 
     macro_rules! fixture {
         ($name:literal) => {
@@ -1040,7 +1100,7 @@ mod tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .count();
         assert_eq!(checked, files, "every fixture is listed");
-        assert_eq!(files, 55);
+        assert_eq!(files, 56);
     }
 
     // ---- reader profiles ----
@@ -1406,6 +1466,67 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_of_whose_notes_is_read_and_one_of_another_shape_leaves_the_notes_readable() {
+        let text = |value: &Value| match screen(&value.to_string()) {
+            Screen::Text(text) => text,
+            other => panic!("not a text: {other:?}"),
+        };
+        let fixture: Value = serde_json::from_str(fixture!("text-notes-choice.json")).unwrap();
+        let tabs: Vec<_> = text(&fixture)
+            .choice
+            .into_iter()
+            .map(|tab| (tab.k, tab.label, tab.count, tab.on))
+            .collect();
+        assert_eq!(
+            tabs,
+            [
+                ("notes:all".to_string(), "Everybody".to_string(), 312, false),
+                ("notes:1".to_string(), "Nicola".to_string(), 214, true),
+                ("notes:2".to_string(), "Serena".to_string(), 96, false),
+            ]
+        );
+
+        // A server from before the choice sends no such member.
+        let mut value = fixture.clone();
+        value.as_object_mut().unwrap().remove("choice");
+        assert!(text(&value).choice.is_empty());
+        for bad in [serde_json::json!(null), serde_json::json!("all"), serde_json::json!({"k": "notes:1"})] {
+            value["choice"] = bad;
+            let read = text(&value);
+            assert!(read.choice.is_empty() && read.items.len() == 4);
+        }
+
+        // Tabs that lead nowhere or say nothing are left out, one by one.
+        value["choice"] = serde_json::json!([
+            {"k": "../etc", "label": "Elmer"}, {"k": "notes:3", "label": " \u{7} "}, 7,
+            {"k": "notes:4", "label": "E".repeat(60), "count": "many", "on": 1},
+        ]);
+        let read = text(&value).choice;
+        assert_eq!(read.len(), 1);
+        assert_eq!((read[0].k.as_str(), read[0].count, read[0].on), ("notes:4", 0, false));
+        assert_eq!(read[0].label.chars().count(), crate::api::MAX_READER_NAME);
+
+        // Everybody and the six readers a Kindle draws, and no more.
+        let tab = serde_json::json!({"k": "notes:5", "label": "Egon", "count": 1, "on": false});
+        value["choice"] = Value::Array(vec![tab; 12]);
+        assert_eq!(text(&value).choice.len(), 7);
+    }
+
+    #[test]
+    fn only_a_notes_page_asked_for_by_a_reader_asks_for_the_choice() {
+        assert_eq!(
+            screen_path_as("notes", 2, "", true, "1"),
+            "/api/v1/catalog/screen?k=notes&p=2&rows=9&u=1&choice=1"
+        );
+        assert_eq!(
+            screen_path_as("notes:e7b5786676cad3a14fd9.2", 1, "", false, "1"),
+            "/api/v1/catalog/screen?k=notes%3Ae7b5786676cad3a14fd9.2&p=1&u=1&choice=1"
+        );
+        assert_eq!(screen_path_as("notes", 1, "", false, ""), "/api/v1/catalog/screen?k=notes&p=1");
+        assert_eq!(screen_path_as("new", 1, "", false, "1"), "/api/v1/catalog/screen?k=new&p=1&u=1");
+    }
+
+    #[test]
     fn notes_parse_with_every_nullable_field() {
         let Screen::Text(all) = screen(fixture!("text-notes.json")) else {
             panic!("text");
@@ -1644,7 +1765,7 @@ mod tests {
     fn keys_follow_the_rule() {
         for ok in [
             "front", "new", "all:a", "all:0", "author:0eee8d3054610f4d", "cat:fiction.sf_x",
-            "book:e7b5786676cad3a14fd9", "notes",
+            "book:e7b5786676cad3a14fd9", "notes", "notes:all", "notes:e7b5786676cad3a14fd9.123456789",
         ] {
             assert!(valid_key(ok), "{ok}");
         }

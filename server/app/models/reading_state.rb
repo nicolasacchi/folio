@@ -59,6 +59,18 @@ class ReadingState < ApplicationRecord
     Library.reading_states_root.join(path)
   end
 
+  # The half of the Kindle file (see Library::Mobi) that last_position counts
+  # in: the Kindle names a sidecar's position file after the text it opened.
+  # nil when the bundle is not read yet or holds neither.
+  def text_half
+    names = Array(sidecar_files)
+    if names.any? { |name| name.end_with?(".azw3f") }
+      :kf8
+    elsif names.any? { |name| name.end_with?(".mbs", ".mbp") }
+      :mobi6
+    end
+  end
+
   # Who this state's reading counts for: its reader, and for nobody's state
   # the owner of the book on that device, if it has one.
   def reader

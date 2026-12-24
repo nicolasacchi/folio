@@ -11,7 +11,9 @@ Kindle. It
   read, the shelves of this Kindle, and the whole Folio library to browse and
   send from;
 - on a Kindle several people share, gives every reader their own Home and, in
-  the same book, their own bookmark, highlights and notes.
+  the same book, their own bookmark, highlights and notes, and shows a child only
+  the books that suit them;
+- can open a book where its reader left it on Folio's website.
 
 Books open in the stock reader. kindled is one static ARMv7 binary of less
 than 2 MB with no runtime; it speaks HTTPS through rustls with Mozilla's root
@@ -42,8 +44,9 @@ Three rules shape everything below:
 - [Folio Home](#folio-home)
 - [Full screen](#full-screen): [sites in full screen](#sites-in-full-screen)
 - [The catalog](#the-catalog)
-- [Readers](#readers)
+- [Readers](#readers): [children](#children)
 - [Reader positions](#reader-positions)
+- [The page from the website](#the-page-from-the-website)
 - [Pausing](#pausing)
 - [Firmware fingerprint](#firmware-fingerprint)
 - [Orphans](#orphans)
@@ -160,11 +163,11 @@ kindled list                    # print the manifest
 kindled status                  # config, switches, pause, books, the last pass
 kindled doctor [--online]       # read-only checks; exit 1 on any BLOCK line
 kindled accept-firmware         # trust the current firmware string
-kindled home [status]           # Folio Home: switches, port, links, readers, positions, full screen, cache, launchers
+kindled home [status]           # Folio Home: switches, port, links, readers, positions, resume, full screen, cache, launchers
 kindled home open [n]           # show Folio Home in the browser, or the site of HOME_LINK_n
 kindled home install-launcher [n]  # write /mnt/us/documents/Folio.sh, or Folio-link-n.sh for that site
 kindled home remove-launcher [n]   # delete it again
-kindled version                 # e.g. kindled 0.9.0+abc1234
+kindled version                 # e.g. kindled 0.10.0+abc1234
 kindled help                    # version and usage; touches nothing
 ```
 
@@ -220,6 +223,7 @@ The daemon reads it when it starts, so restart it after a change.
 | `HOME_LINK_1` … `HOME_LINK_6` | none | `Label\|https://host/path`, a button on the More page. The label has 1 to 24 characters; the address is `https://`, plain ASCII, at most 300 bytes. A bad value is ignored and named by `doctor` |
 | `CATALOG` | `0` | the Folio library inside Folio Home (needs `HOME=1`) |
 | `POSITIONS` | `0` | each reader their own bookmark, highlights and notes (needs `HOME=1`, `LIPC=1` and two or more readers) |
+| `RESUME` | `0` | a book opens [where its reader left it on the website](#the-page-from-the-website) (needs reader positions in force), and a book that is delivered again gets its page, highlights and notes back |
 | `FULLSCREEN` | `0` | Folio's pages on the [whole screen](#full-screen), without the browser's bars (needs `HOME=1` and `LIPC=1`) |
 | `FULLSCREEN_LINKS` | none | numbers of `HOME_LINK_` entries, separated by commas, as in `1` or `1,3`: their [sites open in full screen](#sites-in-full-screen), inside a page of kindled's (needs `FULLSCREEN=1`). A number that cannot be used is left out and named by `doctor`; its link stays an ordinary one |
 | `POLL_INTERVAL` | `300` | seconds between passes |
@@ -300,10 +304,11 @@ rename.
 **A new file name** is a deletion of the old file, so it needs `REMOVALS=1`;
 without it the book waits as `removals_off`. The old reading state is sent
 before the download starts, and the old file goes only once that has
-succeeded. The page follows to the new name with `SDR_APPLY=1`; without it the
-new file starts at the beginning and the old state is in Folio. A name that
-differs only in upper and lower case is the same file on this filesystem:
-kindled compares inodes, not spellings, and deletes nothing.
+succeeded. With `RESUME=1` the page, the highlights and the notes go along to
+the new name on the Kindle itself; with `SDR_APPLY=1` they come back from Folio;
+with neither the new file starts at the beginning and the old state is in Folio.
+A name that differs only in upper and lower case is the same file on this
+filesystem: kindled compares inodes, not spellings, and deletes nothing.
 
 ### Reading state
 
@@ -318,6 +323,14 @@ page, the highlights and the notes.
   sidecar was put into a backup. It waits while the book is open, while the
   clocks differ by more than two minutes, and while anything local has not
   reached Folio: kindled never overwrites what only the Kindle has.
+- **Coming back with the book** (`RESUME=1`): a book that arrives without a sidecar
+  gets the one Folio has before its file is put in place, so nobody can open it at
+  the beginning first. Nothing that is there is overwritten, and `SDR_APPLY` may
+  stay `0`. With reader positions in force every reader's comes back; theirs who do
+  not hold the book are put aside. When Folio does not answer, or the Kindle has no
+  room or cannot write, the finished download waits for the next pass. A bundle that
+  is damaged, too large or none of this firmware's is logged, and the book does
+  without it.
 
 ### Removals
 
@@ -347,7 +360,7 @@ All below `/mnt/us/privatecloud`:
 | `firmware.accepted` | the [firmware fingerprint](#firmware-fingerprint) |
 | `kindled.log`, `kindled.log.1` | the log, cut at 1 MiB when the daemon starts |
 | `home/` | Folio Home's titles and covers |
-| `positions/` | the [sidecars put aside](#reader-positions) for other readers |
+| `positions/` | the [sidecars put aside](#reader-positions) for other readers and, with `RESUME=1`, the [way back](#the-page-from-the-website) from a page of the website |
 | `PAUSE` | yours: see [Pausing](#pausing) |
 
 They are rewritten only when something changed, so an idle daemon leaves the
@@ -619,8 +632,13 @@ Kindle* switch in Folio must be on too.
   hour.
 - **Notes** lists highlights and notes, four to a page, of the whole library or
   of one book. When Folio knows two or more readers, the last line of each
-  starts with the name of who made it. The device's *Show notes and highlights
-  on the Kindle* switch in Folio turns this on.
+  starts with the name of who made it, and tabs over the list choose whose are
+  shown: *Everybody*, or one of the readers who made any. The list of the whole
+  library starts with those of whoever is reading, like Home and the Library; a
+  book's starts with everybody's, because its link counts them all. The choice
+  holds while paging and into a book and back. The tabs need a Folio that
+  offers them. The device's *Show notes and highlights on the Kindle* switch in
+  Folio turns the notes on.
 
 One thread talks to Folio for all of this: one request at a time, none
 repeated, at most 30 a minute, and it waits when Folio says so. When the answer
@@ -659,6 +677,46 @@ daemon; after a restart the last one written is active. A pass started by hand
 beside the daemon does not know the choice and leaves the stored one alone.
 Ownership comes with the manifest, so *Make it mine* and a book just sent show
 on Home and in the Library after the next sync.
+
+### Children
+
+A reader can be a **child**. An admin says so on Folio's Users page and chooses
+there which categories the child sees; kindled has no key for it.
+
+**What a child sees.** The books that suit them, whoever they belong to, on Home,
+in the Library and in the whole catalog, search included, and nothing else. Folio
+says which these are: the books of the chosen categories, the ones a parent added,
+and the ones sent to or by the child, without the ones a parent hid. Without a
+network the Kindle goes by the last sync, and a book Folio has said nothing about
+is hidden; so is one that is still on the Kindle but that Folio no longer lists,
+because it was deleted, merged into another or its file cannot be found. The
+Library has one tab. *Who's reading?* shows the others by name
+alone, without books or numbers. Notes lists only what the child marked. A child
+can send themselves books from their catalog, under the same limits as everybody.
+
+**Links are hidden.** While a child is reading, More has none of your links, and
+a [site in full screen](#sites-in-full-screen) is *Not found*, from its icon too.
+
+**Leaving.** The Kindle goes from a child to a grown-up with one tap, or, when a
+code is set for this Kindle on its page in Folio, after its four digits. Between
+children it is always one tap. A wrong code changes nothing and may be tried again.
+The digits are in no address, on no page and in no log. A new code arrives with the
+next full pass, or with *Sync now*.
+
+> **What the code does not protect.** It keeps a child in their part of the
+> catalog. It does not lock the books that are on the Kindle: *Close*, then the
+> Kindle's own library, lists and opens all of them.
+
+- **Nothing switches by itself**: whoever hands the Kindle to a child chooses the
+  child first.
+- **After a restart** the reader is the last one a pass has written down. A switch
+  to the child made without a network, or while kindled is paused, is only in
+  memory: when the Kindle restarts before the next sync, the reader from before is
+  back.
+- A child beyond the sixth reader is not on the Kindle, like any other reader.
+- A kindled older than 0.10.0 shows a child the filtered catalog, but every book on
+  the Kindle, and lets them switch with one tap. Folio's page of the Kindle says
+  so.
 
 ## Reader positions
 
@@ -748,6 +806,71 @@ under `positions/` until it is on again.
 book once as its owner from Folio Home and let a pass finish. Such a kindled
 sends the sidecar beside a book without a name, and Folio files it under the
 owner. The runbook has the details.
+
+## The page from the website
+
+Who reads on the website and on the Kindle finds the book on the Kindle where they
+left it on the website, with `RESUME=1`. It needs [reader positions](#reader-positions)
+in force, a Folio that knows it, and two clocks that agree within two minutes.
+`kindled doctor` and `kindled home status` say what is missing.
+
+**The rule** is that a book opens at the page its button shows. When the website's
+page is the later one, the button shows its percent, and on Home the large one says
+*from the website*.
+
+| The website's page is later, and | The book |
+| --- | --- |
+| it is further on, and the button said so | opens there |
+| the reader has not opened the book on this Kindle yet | opens there |
+| it is behind the Kindle's page | asks, with the Kindle's page first |
+| Folio knows it only by how far it is, not by its words | asks, and says *about* |
+| it is past 96%, where a book counts as finished | asks |
+| it is newer than what the button said | asks |
+
+Who is new to the book here is asked only when the page is not certain or is past
+96%.
+
+The question is *Where do you want to continue?*, with a button for the website's
+page and one for the Kindle's. Until it is answered nothing is moved, written or
+opened. When both pages are nearly the same, when the Kindle's is the later one, or
+when the Kindle's cannot be read, the book opens where the Kindle has it. A book
+opened from the Kindle's own library counts as read there.
+
+**How it gets there.** The places come with every sync, for a Kindle without a
+network. A tap on a book also asks Folio for the newest one, and waits two seconds
+at most; within a minute of an answer, or of none, it does not ask again. A sync
+does not save the question: Folio may not have worked out the place by then. After
+`RESUME=1` is set, one sync tells Folio about it and the one after brings the first
+places.
+
+**Going back.** For 24 hours after a book opened at the website's page, Home says
+*Opened at 34% from the website.* with *Change*: back to where the Kindle was, or
+keep it. Going back changes only the page, and the furthest page read with it:
+highlights and notes made since stay. It ends early when the book is replaced by
+another version.
+
+**Which books have no place.** A PDF, a KFX file, the text version of a PDF and an
+old MOBI without a KF8 part: these open as they always did. Neither has a place
+that was made for another file than the one on this Kindle.
+
+**What is written.** The page and its time in the reader's own `<name>.azw3f`,
+right before the book opens and under the same conditions as a swap. A reader
+without a sidecar gets a new one with this one file. Highlights and notes are in
+`<name>.azw3r`, which kindled neither opens nor changes for this. The file from
+before stays as a copy, and the way back beside it:
+
+```text
+/mnt/us/privatecloud/positions/<book id>/<reader id>.before/   the page file before the last change
+/mnt/us/privatecloud/positions/<book id>/resume.json           what *Change* needs
+```
+
+A page file with anything in it that kindled does not understand is not changed at
+all. When the page cannot be written the book is not opened and the page says *The
+page could not be set.*; the reason is in `kindled.log`, and the next tap opens the
+book where the Kindle has it.
+
+**Switching it off**: `RESUME=0` and a restart. Pages that were set stay as they
+are.
 
 ## Pausing
 
@@ -928,7 +1051,10 @@ name a book the catalog has just shown or one that is on the Kindle, and a
 reader Folio has announced. What the server sends is cut to a length, cleaned
 and escaped before it is shown. Readers are a convenience between people who
 share a Kindle, not a boundary: whoever holds it can switch reader and open
-everything.
+everything. A [child's](#children) profile narrows what Folio shows, and its code
+guards the way out of it, inside Folio only. The code is kept as a hash in
+`home/library.json`; four digits are quickly found from that by trying them all, by
+anybody who reads the userstore over USB.
 
 ## Tests
 
@@ -980,6 +1106,8 @@ Tests do not say what a Kindle does. This does.
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
 | full screen after a restart of the Kindle | stage 14, F10 |
 | a site in full screen: kb itself in the frame, a comment and a cookie there, Wi-Fi off, a real finger | stage 15, L4 and L7 |
+| `RESUME=1`: a book opening at the website's page, for a reader with a sidecar and for one without, the question, going back, a book delivered again | stage 16, R1 to R8 |
+| a child's profile: the pages, the code and how fast its keys answer, a switch without a network | stage 17 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:
@@ -1018,6 +1146,10 @@ Tests do not say what a Kindle does. This does.
   notes). The reader honours one that was swapped while the book was closed. It
   writes the sidecar in the second the book is closed, and nothing in the
   seconds after.
+- The page in `<name>.azw3f` is a place in the text of the file's KF8 part, in
+  bytes, written as decimal digits. All eight such files that Folio had from this
+  Kindle have the same shape. All six highlights that could be compared stand
+  exactly, at 0 bytes, where their words are in that text.
 - A rename between the documents and kindled's directory is a rename, not a
   copy.
 

@@ -6,7 +6,8 @@ RSpec.describe Delivery, "owner" do
   let(:book) { create(:book) }
   let(:device) { create(:device) }
   let(:nicola) { create(:user, email_address: "nicola@example.com") }
-  let(:serena) { create(:user, email_address: "serena@example.com") }
+  # Older than anything that happens here: a new reader moves the queue version too.
+  let(:serena) { create(:user, email_address: "serena@example.com", updated_at: 1.day.ago) }
 
   def kindle_sample(user: nil, at: 1.day.ago, percent: 10)
     ReadingSample.create!(book: book, device: device, user: user, sampled_at: at, progress_percent: percent, source: "kindle")

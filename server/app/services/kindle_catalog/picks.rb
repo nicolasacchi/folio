@@ -8,6 +8,10 @@ module KindleCatalog
   # RefreshReaderPicksJob left in Rails.cache, and asks for a refresh when
   # that is missing, older than MAX_AGE, or was made from other seeds. With no
   # index, or nothing cached yet, a reader simply has no picks.
+  #
+  # A child's picks come from their own catalog (Audience#books). They are
+  # filtered by it again when they are read, so a book a parent hides is gone
+  # from the next answer; that change also makes the cached picks stale.
   module Picks
     LIMIT = 24
     # The books a reader read last, whose neighbours are the picks.
@@ -25,14 +29,14 @@ module KindleCatalog
 
     def title(reader) = "For #{reader.name}"
 
-    # The reader's picks as books, best first, without those `device` already
-    # holds. Reads the cache; never computes.
-    def books(reader, device)
-      ids = cached_ids(reader)
+    # The picks of the audience's reader as books, best first, without those
+    # `device` already holds. Reads the cache; never computes.
+    def books(audience, device)
+      ids = cached_ids(audience.reader)
       return [] if ids.empty?
 
       ids -= device.deliveries.delivered.where(book_id: ids).pluck(:book_id)
-      found = Book.where(id: ids).index_by(&:id)
+      found = audience.books.where(id: ids).index_by(&:id)
       ids.filter_map { |id| found[id] }
     end
 
@@ -43,7 +47,14 @@ module KindleCatalog
     end
 
     def stale?(entry, reader)
-      entry.nil? || entry[:built_at] < MAX_AGE.ago || entry[:seeds] != seed_ids(reader).sort
+      entry.nil? || entry[:built_at] < MAX_AGE.ago || entry[:catalog] != catalog_version(reader) ||
+        entry[:seeds] != seed_ids(reader).sort
+    end
+
+    # Moves when a parent changes a child's catalog (which touches the child);
+    # nil for everybody else, whose catalog is the whole library.
+    def catalog_version(reader)
+      reader.updated_at.iso8601(6) if reader.child?
     end
 
     # Queues one refresh. The counter moves in one atomic increment, so
@@ -54,12 +65,13 @@ module KindleCatalog
       RefreshReaderPicksJob.perform_later(reader.id) if count == 1
     end
 
-    # The job's body: computes the picks and stores them with the seeds they
-    # came from. A failure leaves the pending mark in place, so the next try
-    # waits for it to run out.
+    # The job's body: computes the picks and stores them with the seeds and
+    # the catalog they came from. A failure leaves the pending mark in place,
+    # so the next try waits for it to run out.
     def refresh!(reader)
       seeds = seed_ids(reader)
-      entry = { book_ids: compute(reader, seeds), seeds: seeds.sort, built_at: Time.current }
+      entry = { book_ids: compute(Audience.new(reader), seeds), seeds: seeds.sort, catalog: catalog_version(reader),
+                built_at: Time.current }
       Rails.cache.write(cache_key(reader), entry, expires_in: KEEP)
       Rails.cache.delete(pending_key(reader))
       entry
@@ -89,19 +101,24 @@ module KindleCatalog
     # entries and books DRM keeps from a Kindle. A title is picked once (the
     # best-ranked edition stays), and never when the reader already had a
     # book of that title: another edition is not a new book.
-    def compute(reader, seeds)
+    #
+    # A child's neighbours are looked for among their books only: the nearest
+    # of the whole library would hardly ever be one of them.
+    def compute(audience, seeds)
       return [] if seeds.empty? || !Library::Embeddings.available?
 
+      reader = audience.reader
+      among = audience.books.pluck(:id) if audience.child?
       known = seeds + Delivery.where(user_id: reader.id).pluck(:book_id) +
               ReadingState.where(user_id: reader.id).pluck(:book_id) +
               ReaderPosition.where(user_id: reader.id).pluck(:book_id)
-      books = Book.where(id: seeds).index_by(&:id)
+      books = audience.books.where(id: seeds).index_by(&:id)
       lists = seeds.filter_map { |id| books[id] }.map do |book|
-        Library::Embeddings.nearest(book: book, limit: NEIGHBOURS).map(&:first) - known
+        Library::Embeddings.nearest(book: book, limit: NEIGHBOURS, among: among).map(&:first) - known
       end
       ranked = (0...lists.map(&:size).max.to_i).flat_map { |rank| lists.filter_map { |list| list[rank] } }.uniq
-      found = Book.where(id: ranked).includes(:book_files).index_by(&:id)
-      titles = Book.where(id: known).pluck(:title).to_set { |title| title_key(title) }
+      found = audience.books.where(id: ranked).includes(:book_files).index_by(&:id)
+      titles = audience.books.where(id: known).pluck(:title).to_set { |title| title_key(title) }
       ranked.select do |id|
         book = found[id]
         book && Front.sendable?(book) && titles.add?(title_key(book.title))

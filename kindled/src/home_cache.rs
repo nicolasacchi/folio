@@ -24,6 +24,17 @@
 //! library without it is byte for byte the file 0.6.1 wrote, and 0.6.1 still
 //! reads a file with it.
 //!
+//! Children: which readers are children, which of them each book suits, and
+//! the digest of the code to leave a child's profile ride in the file under
+//! the same rule. Folio Home keeps to them without the network, so what this
+//! file does not say is hidden from a child. The digest is no protection for
+//! the code: four digits are found by trying them all. It only keeps the code
+//! from being read at a glance by whoever opens the file over USB.
+//!
+//! With `RESUME=1` an entry also keeps where each reader left the book on the
+//! website, so that it opens there without the network. Switched off, not a
+//! byte of the file differs.
+//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -51,11 +62,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::{
-    ApiError, Client, HomeCover, Manifest, Reader, ReaderProgress, MAX_HOME_COVER_BYTES,
+    ApiError, Client, HomeCover, Manifest, Reader, ReaderProgress, ResumeOffer,
+    MAX_HOME_COVER_BYTES,
 };
 use crate::config::Config;
 use crate::home_page::valid_sha;
 use crate::state::{self, State};
+use crate::{positions, sync};
 
 /// Covers fetched per pass (the server's rate limit is 300 requests/min).
 pub const MAX_FETCHES_PER_PASS: usize = 40;
@@ -109,6 +122,15 @@ pub struct Entry {
     /// Only ever ids of `readers`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub readers: BTreeMap<String, ReaderProgress>,
+    /// The children this book suits, by reader id. A child's pages show no
+    /// book that does not name them here. Only ever ids of `readers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<String>,
+    /// Where each reader left this book on the website, as of the last pass,
+    /// by reader id. Only ever ids of `readers`, and only while
+    /// [`Library::resume`] is set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resume: BTreeMap<String, ResumeOffer>,
 }
 
 /// `library.json`. A `BTreeMap` and no timestamps, so an unchanged library
@@ -132,6 +154,20 @@ pub struct Library {
     /// The reader chosen on this Kindle (`POST /who`), as of the last pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen_reader: Option<String>,
+    /// The digest (see [`leave_code_digest`]) of the code that leads from a
+    /// child's profile to a grown-up's; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_code: Option<String>,
+    /// The website's pages may be compared with the Kindle's: `RESUME=1`,
+    /// reader positions in force, and at the last pass the clocks of the two
+    /// agreed (which of two pages is the newer is told by the clocks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
+}
+
+/// The digest under which the server names a code of four digits.
+pub fn leave_code_digest(code: &str) -> String {
+    crate::api::hex(&Sha256::digest(format!("folio leave code\0{code}")))
 }
 
 impl Default for Library {
@@ -143,6 +179,8 @@ impl Default for Library {
             readers: Vec::new(),
             default_reader: None,
             chosen_reader: None,
+            leave_code: None,
+            resume: false,
         }
     }
 }
@@ -391,6 +429,9 @@ pub fn plan_with(
             .map(|(id, own)| (id.clone(), own.clone()))
             .collect()
     };
+    let known_children = |all: &[String]| -> Vec<String> {
+        all.iter().filter(|id| is_reader(id)).cloned().collect()
+    };
 
     for item in &manifest.items {
         let home = item.home.as_ref();
@@ -433,6 +474,15 @@ pub fn plan_with(
                 readers: home
                     .map(|info| known_progress(&info.readers))
                     .unwrap_or_default(),
+                children: home
+                    .map(|info| known_children(&info.children))
+                    .unwrap_or_default(),
+                resume: item
+                    .resume
+                    .iter()
+                    .filter(|(id, _)| is_reader(id))
+                    .map(|(id, offer)| (id.clone(), offer.clone()))
+                    .collect(),
             },
         );
     }
@@ -448,6 +498,14 @@ pub fn plan_with(
                 .filter(|sha| on_disk.contains_key(&format!("{sha}.jpg")));
             kept.reader = known(entry.reader.as_ref());
             kept.readers.retain(|id, _| is_reader(id));
+            // A book whose removal is announced suits whom it suited until it
+            // is gone. One the server no longer names at all may have been
+            // deleted or merged into a book hidden from a child, and nothing
+            // on the website could hide it any more: it is for no child.
+            let removal = manifest.removals.iter().any(|removal| removal.id == *id);
+            kept.children.retain(|child| removal && is_reader(child));
+            // Nobody says any more where they are on the website.
+            kept.resume.clear();
             books.insert(id.clone(), kept);
         }
     }
@@ -487,6 +545,9 @@ pub fn plan_with(
             rejected,
             default_reader: known(manifest.default_reader.as_ref()),
             chosen_reader: known(previous.chosen_reader.as_ref()),
+            leave_code: manifest.leave_code.clone().filter(|_| !readers.is_empty()),
+            // `plan` knows the switch and the clocks.
+            resume: false,
             readers,
         },
     }
@@ -507,12 +568,22 @@ fn referenced_files(books: &BTreeMap<String, Entry>) -> BTreeSet<String> {
 /// Each reader's own progress in a book is reader positions' (`POSITIONS`):
 /// with the switch off the library keeps none of it, whatever the server
 /// sends and whatever the file held, so that the file written is byte for
-/// byte the one 0.6.1 wrote.
+/// byte the one 0.6.1 wrote. The website's pages are dropped the same way
+/// unless [`Library::resume`] holds.
 pub fn plan(config: &Config, manifest: &Manifest, state: &State) -> CachePlan {
     let mut plan = plan_with(manifest, state, &load(config), &covers_on_disk(config));
     if !config.positions {
         for entry in plan.library.books.values_mut() {
             entry.readers.clear();
+        }
+    }
+    let skew = manifest.received_at.and_then(|now| manifest.clock_skew_secs(now));
+    plan.library.resume = config.resume
+        && positions::in_force(config, plan.library.readers.len())
+        && sync::clock_ok(skew);
+    if !plan.library.resume {
+        for entry in plan.library.books.values_mut() {
+            entry.resume.clear();
         }
     }
     plan
@@ -850,6 +921,8 @@ mod tests {
                     cover_large: None,
                     reader: None,
                     readers: BTreeMap::new(),
+                    children: vec![],
+                    resume: BTreeMap::new(),
                 },
             );
         }
@@ -867,6 +940,8 @@ mod tests {
                     cover_large: None,
                     reader: None,
                     readers: BTreeMap::new(),
+                    children: vec![],
+                    resume: BTreeMap::new(),
                 },
             );
         }
@@ -1507,6 +1582,8 @@ mod tests {
             cover_large: None,
             reader: reader.map(str::to_string),
             readers: BTreeMap::new(),
+            children: vec![],
+            resume: BTreeMap::new(),
         }
     }
 
@@ -1594,6 +1671,79 @@ mod tests {
         rejected: BTreeMap<String, String>,
     }
 
+    /// Nicola and the child Egon.
+    fn nicola_and_egon() -> serde_json::Value {
+        serde_json::json!([
+            {"id": "1", "name": "Nicola", "child": false},
+            {"id": "5", "name": "Egon", "child": true}
+        ])
+    }
+
+    #[test]
+    fn the_code_is_named_by_the_digest_the_server_makes_of_it() {
+        // The same vector is in the server's specs.
+        assert_eq!(
+            leave_code_digest("4711"),
+            "4fe64abaef31cef05bb2afb5c16aa3c17ea480c96ebddfdbf2f850dcce43e09f"
+        );
+    }
+
+    #[test]
+    fn a_pass_brings_the_children_the_books_that_suit_them_and_the_code() {
+        let with_code = |items: serde_json::Value, code: serde_json::Value| -> Manifest {
+            serde_json::from_value(serde_json::json!({
+                "version": 4, "items": items, "readers": nicola_and_egon(),
+                "default_reader": "1", "leave_code": code
+            }))
+            .unwrap()
+        };
+        let digest = leave_code_digest("4711");
+        let mut previous = Library::default();
+        let mut kept = entry_of("Kept", None);
+        kept.children = vec!["5".into(), "8".into()];
+        previous.books.insert("leaving".into(), kept.clone());
+        previous.books.insert("kept".into(), kept);
+        let mut m = with_code(
+            serde_json::json!([
+                item("his", "His", serde_json::json!({"reader": "1", "children": ["5", "9"]})),
+                item("not", "Not", serde_json::json!({"reader": "1", "children": []})),
+                item("silent", "Silent", serde_json::json!({"reader": "5"})),
+                item("old", "Old", serde_json::Value::Null),
+            ]),
+            serde_json::json!(digest),
+        );
+        m.removals = serde_json::from_value(serde_json::json!([
+            {"id": "leaving", "filename": "Leaving.azw3", "ack_url": "/api/v1/removals/7/ack"}
+        ]))
+        .unwrap();
+        let on_kindle = tracked(&["kept", "leaving"]);
+        let library = plan_with(&m, &on_kindle, &previous, &BTreeMap::new()).library;
+        assert!(!library.readers[0].child && library.readers[1].child);
+        assert_eq!(library.leave_code.as_deref(), Some(digest.as_str()));
+        assert_eq!(library.books["his"].children, ["5"]);
+        for id in ["not", "silent", "old"] {
+            assert!(library.books[id].children.is_empty(), "{id}");
+        }
+        // A book on its way off the Kindle stays the child's until it is gone.
+        assert_eq!(library.books["leaving"].children, ["5"]);
+        // One Folio names nowhere any more (deleted, or merged into another)
+        // keeps its title and is hidden from the child: no parent could hide it.
+        assert_eq!(library.books["kept"].title, "Kept");
+        assert!(library.books["kept"].children.is_empty());
+        // The page reads all of it back from the file.
+        let bytes = serde_json::to_vec_pretty(&library).unwrap();
+        assert_eq!(serde_json::from_slice::<Library>(&bytes).unwrap(), library);
+
+        // The website hides the book and takes the code away.
+        let m = with_code(
+            serde_json::json!([item("his", "His", serde_json::json!({"children": []}))]),
+            serde_json::Value::Null,
+        );
+        let after = plan_with(&m, &tracked(&[]), &library, &BTreeMap::new()).library;
+        assert!(after.books["his"].children.is_empty());
+        assert_eq!(after.leave_code, None);
+    }
+
     #[test]
     fn a_library_without_readers_is_byte_for_byte_the_file_0_5_0_wrote() {
         // The server names an owner but no readers (the switch is off, or one
@@ -1628,6 +1778,7 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(written, by_0_5_0);
+        assert!(!written.contains("child") && !written.contains("leave_code"));
         assert!(!written.contains("reader"));
     }
 
@@ -1944,6 +2095,64 @@ mod tests {
     }
 
     #[test]
+    fn the_websites_pages_are_kept_only_while_they_can_be_compared_with_the_kindles() {
+        let (root, mut config) = fixture("resume");
+        (config.home, config.lipc, config.positions, config.resume) = (true, true, true, true);
+        let offer = serde_json::json!({
+            "position": 34_000, "length": 100_000, "percent": 34.0, "at": 1_798_000_000,
+            "exact": true, "sha256": "a".repeat(64)
+        });
+        let mut announced = item("a", "Alpha", serde_json::json!({"reader": "1"}));
+        announced["resume"] = serde_json::json!({ "2": offer, "9": offer });
+        let mut m = manifest_with_readers(
+            serde_json::json!([announced]),
+            nicola_and_serena(),
+            serde_json::json!("1"),
+        );
+        m.generated_at = Some(1_798_000_100);
+        m.received_at = Some(1_798_000_100 + 120);
+        let library = plan(&config, &m, &tracked(&[])).library;
+        assert!(library.resume);
+        let kept: Vec<&String> = library.books["a"].resume.keys().collect();
+        assert_eq!(kept, ["2"], "only the readers of this Kindle");
+        // The file brings it back: that is what a Kindle without a network
+        // opens the book by.
+        let bytes = serde_json::to_vec_pretty(&library).unwrap();
+        assert_eq!(serde_json::from_slice::<Library>(&bytes).unwrap(), library);
+
+        // The clocks too far apart, or never compared; reader positions not
+        // in force; the switch off: nothing of it is in the file.
+        let without = |config: &Config, m: &Manifest| {
+            let library = plan(config, m, &tracked(&[])).library;
+            let text = String::from_utf8(serde_json::to_vec_pretty(&library).unwrap()).unwrap();
+            assert!(!text.contains("resume"), "{text}");
+        };
+        m.received_at = Some(1_798_000_100 + 121);
+        without(&config, &m);
+        m.received_at = None;
+        without(&config, &m);
+        m.received_at = m.generated_at;
+        for off in 0..2 {
+            let mut one_off = config.clone();
+            if off == 0 {
+                one_off.positions = false;
+            } else {
+                one_off.resume = false;
+            }
+            without(&one_off, &m);
+        }
+        // A book the server no longer lists has no page on the website.
+        let gone = manifest_with_readers(
+            serde_json::json!([]),
+            nicola_and_serena(),
+            serde_json::json!("1"),
+        );
+        let after = plan_with(&gone, &tracked(&["a"]), &library, &BTreeMap::new()).library;
+        assert!(after.books["a"].resume.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn the_active_reader_is_the_choice_then_the_stored_one_the_default_the_first() {
         let m = manifest_with_readers(
             serde_json::json!([]),
@@ -2051,6 +2260,8 @@ mod tests {
                     cover_large: None,
                     reader: None,
                     readers: BTreeMap::new(),
+                    children: vec![],
+                    resume: BTreeMap::new(),
                 },
             );
         }

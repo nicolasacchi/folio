@@ -351,7 +351,11 @@ module Library::Embeddings
   # Nearest books by cosine distance. Pass either a Book (uses its stored
   # vector, falling back to embedding its text) or a free-text query.
   # Returns [[book_id, distance], ...] nearest first.
-  def nearest(book: nil, text: nil, limit: 12)
+  #
+  # among: the ids of the only books to look among (nil: all of them). The
+  # index leaves the others out before it takes the nearest +limit+, so what
+  # comes back are the nearest of these books, however far they are.
+  def nearest(book: nil, text: nil, limit: 12, among: nil)
     query =
       if book
         stored = with_db { |db| db.get_first_value("SELECT embedding FROM book_vec WHERE book_id = ?", [ book.id ]) }
@@ -360,10 +364,11 @@ module Library::Embeddings
         embed([ text.to_s ]).first.pack("f*")
       end
 
+    among_sql = "AND book_id IN (SELECT value FROM json_each(?))" if among
     rows = with_db do |db|
-      db.execute(<<~SQL, [ query, limit + (book ? 1 : 0) ])
+      db.execute(<<~SQL, [ query, limit + (book ? 1 : 0), among&.to_json ].compact)
         SELECT book_id, distance FROM book_vec
-        WHERE embedding MATCH ? AND k = ?
+        WHERE embedding MATCH ? AND k = ? #{among_sql}
         ORDER BY distance
       SQL
     end

@@ -15,9 +15,10 @@
 //!     failure is the same 404; the token and the URL are never logged;
 //!   * the HTTP thread never touches the pass lock, never contacts the
 //!     server and never blocks the sync loop: the two share atomics and a
-//!     wake pipe, nothing else. It writes under `/mnt/us` in exactly one
-//!     case, the swap of reader positions below; with `POSITIONS=0` (the
-//!     default) it writes nothing there at all;
+//!     wake pipe, nothing else. It writes under `/mnt/us` in exactly two
+//!     cases, both right before a book opens: the swap of reader positions
+//!     and the website's page, below; with `POSITIONS=0` (the default) it
+//!     writes nothing there at all;
 //!   * a bind failure, a missing random source or an unwritable runtime file
 //!     means "no Folio Home", never "no daemon".
 //!
@@ -39,6 +40,25 @@
 //! is a book opened while a pass replaces its file under a new name. And
 //! since the active reader now decides whose bookmark moves, a new choice on
 //! `POST /who` wakes the sync loop, so a pass stores it at once.
+//!
+//! The website's page (0.10.0, `RESUME=1` with reader positions in force): a
+//! book opens where its reader left it on the website, when the button said
+//! so, and when there is a doubt a page asks first (`v=resume`). The question
+//! is a redirect like any answer: nothing is moved, written or opened before
+//! it is answered, and the answer is a form like the first one (`at`).
+//! resume.rs decides and writes; from here a tap may wait two seconds for
+//! Folio's newest word, which another thread asks for.
+//!
+//! Children: a reader the server calls a child is shown only the books it
+//! says suit them, and a book it says nothing about is hidden. That holds for
+//! the pages, for `POST /open` (a page drawn before may still have the
+//! button) and without the network. The owner's links are not for a child
+//! either: their routes are the uniform 404. When the server sent a code,
+//! `POST /who` leads from a child to a grown-up over a keypad (`POST /code`).
+//! The digits typed so far are kept here, in memory: they are in no address,
+//! on no page and in no log line. This keeps a child in the catalog that
+//! suits them; the books on the Kindle are open to anybody who leaves Folio
+//! for Amazon's own Library.
 //!
 //! Full screen (0.8.0, `FULLSCREEN=1` with `HOME=1` and `LIPC=1`): before a
 //! page is drawn the browser's bars are taken away, and the page is drawn for
@@ -80,10 +100,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::api::{self, ApiError, Reader};
+use crate::api::{self, ApiError, Reader, ResumeOffer};
 use crate::catalog::{self, Catalog, Fetched, Mutated, Outcome};
 use crate::catalog_api::{self as capi, MutKind, Problem};
 use crate::catalog_page::{self as cpage, CatNotice, Facts, Params};
@@ -91,11 +111,12 @@ use crate::config::{Config, HomeLink, LAUNCHER_PATH, MAX_HOME_LINKS, USERSTORE_R
 use crate::home_bars::{BarKeeper, Target, Wish};
 use crate::home_http::{self, Form, Method, Reject, Request, Response};
 use crate::home_page::{
-    self, BookView, Frame, Gate, Notice, PageModel, PassOutcome, Pending, People, Place, Shelf,
-    Sort, SyncStatus, View,
+    self, BookView, Frame, Gate, Leave, Notice, PageModel, PassOutcome, Pending, People, Place,
+    Question, Shelf, Sort, SyncStatus, Undone, View, WebPlace, Where,
 };
 use crate::positions::{self, Held, Refusal, SwapOptions};
-use crate::state::State;
+use crate::resume::{self, Folio, Own, Undo, Verdict};
+use crate::state::{BookState, State};
 use crate::sync::SyncReport;
 use crate::{
     device, guard, home_cache, home_watch, lastsync, launcher, lipc, lock, screen, sdr, signals,
@@ -115,6 +136,11 @@ static PASS_RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST_PASS_UNIX: AtomicI64 = AtomicI64::new(0);
 static LAST_PASS_OUTCOME: AtomicU8 = AtomicU8::new(0);
 static LAST_PASS_ERRORS: AtomicU32 = AtomicU32::new(0);
+/// Unix seconds the running (or last) pass began.
+static PASS_BEGAN_UNIX: AtomicI64 = AtomicI64::new(0);
+/// Unix seconds the last pass began that ran to its end and refreshed the
+/// cache: how old what the cache says is. 0 = none yet.
+static GOOD_PASS_UNIX: AtomicI64 = AtomicI64::new(0);
 /// 0 open, 1 the server paused the device, 2 the pass was frozen.
 static GATE_CLOSED_BY_PASS: AtomicU8 = AtomicU8::new(0);
 /// The wake pipe exists, so "Sync now" can work.
@@ -129,6 +155,7 @@ fn unix_now() -> i64 {
 
 /// Called by the daemon loop right before `sync::run`.
 pub fn pass_started() {
+    PASS_BEGAN_UNIX.store(unix_now(), Ordering::SeqCst);
     PASS_RUNNING.store(true, Ordering::SeqCst);
 }
 
@@ -160,6 +187,7 @@ pub fn pass_finished(outcome: &Result<SyncReport, ApiError>) {
                 close_gate(2, "the pass was frozen");
             } else {
                 GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+                GOOD_PASS_UNIX.store(PASS_BEGAN_UNIX.load(Ordering::SeqCst), Ordering::SeqCst);
                 if report.errors.is_empty() {
                     record(PassOutcome::Ok, 0);
                 } else {
@@ -308,7 +336,7 @@ fn close_response(ctx: &Ctx) -> Response {
 /// come back.
 fn bar_response(ctx: &Ctx, form: &Form) -> Response {
     if form.get("l").is_some() {
-        match site_link(&ctx.config, form.get("l")) {
+        match site_for(ctx, form.get("l")) {
             Some(link) => ctx.bars.toggle(
                 &ctx.config,
                 Target::Site(link.number),
@@ -332,16 +360,18 @@ fn bar_response(ctx: &Ctx, form: &Form) -> Response {
         let joint = if address.contains('?') { '&' } else { '?' };
         return Response::see_other(format!("{address}{joint}bar=1"));
     }
+    let view = view_of(&ctx.config, form);
     Response::see_other(format!(
-        "/{}/home?v={}&p={}{}&bar=1",
+        "/{}/home?v={}&p={}{}{}&bar=1",
         ctx.token,
-        View::from_code(form.get("v")).code(),
+        view.code(),
         page_number(form.get("p")),
         home_page::shelf_query(
             &Shelf::from_code(form.get("t")),
             Sort::from_code(form.get("s")),
             "&"
-        )
+        ),
+        question_query(view, form)
     ))
 }
 
@@ -360,6 +390,11 @@ fn site_link<'a>(config: &'a Config, number: Option<&str>) -> Option<&'a HomeLin
     link_named(config, number).filter(|link| link.frame.is_some())
 }
 
+/// The same for whoever is using the Kindle: none for a child.
+fn site_for<'a>(ctx: &'a Ctx, number: Option<&str>) -> Option<&'a HomeLink> {
+    site_link(&ctx.config, number).filter(|_| !child_reads(&ctx.config))
+}
+
 /// Off to a configured site in the plain browser, with its bars back.
 fn leave_for(ctx: &Ctx, link: &HomeLink) -> Response {
     if full_screen_wanted(&ctx.config) {
@@ -370,22 +405,24 @@ fn leave_for(ctx: &Ctx, link: &HomeLink) -> Response {
 }
 
 /// `GET /out?l=<n>`: `HOME_LINK_n` in the plain browser. Any other number is
-/// the uniform 404, and the request never carries an address.
+/// the uniform 404, for a child every number is, and the request never
+/// carries an address.
 fn out_response(ctx: &Ctx, query: &str) -> Response {
     let form = Form::parse(query).unwrap_or_default();
-    match link_named(&ctx.config, form.get("l")) {
+    match link_named(&ctx.config, form.get("l")).filter(|_| !child_reads(&ctx.config)) {
         Some(link) => leave_for(ctx, link),
         None => reject("route"),
     }
 }
 
 /// `GET /site/<n>`: the page around `HOME_LINK_n`, for a link that
-/// `FULLSCREEN_LINKS` names; the uniform 404 for every other. A window that
-/// keeps the browser's bars has no use for a second header: there the same
-/// address leads to the site itself, so the icon of a link works also with
-/// full screen off, on a paused device and when the X server does not answer.
+/// `FULLSCREEN_LINKS` names; the uniform 404 for every other, and for every
+/// one while a child is reading. A window that keeps the browser's bars has
+/// no use for a second header: there the same address leads to the site
+/// itself, so the icon of a link works also with full screen off, on a paused
+/// device and when the X server does not answer.
 fn site_response(ctx: &Ctx, number: &str) -> Response {
-    let Some(link) = site_link(&ctx.config, Some(number)) else {
+    let Some(link) = site_for(ctx, Some(number)) else {
         return reject("route");
     };
     let wish = Wish {
@@ -649,6 +686,8 @@ fn start_with(config: &Config, runtime: &[PathBuf]) -> Option<Home> {
         catalog,
         bars: Arc::clone(&bars),
         swap: SwapOptions::real(),
+        code: Mutex::default(),
+        resume: Folio::default(),
     };
     let spawned = std::thread::Builder::new()
         .name("home".into())
@@ -699,6 +738,21 @@ pub struct Ctx {
     /// What the swap of reader positions needs from the device (the sidecar
     /// lock, appmgrd's answer, its two waits).
     pub swap: SwapOptions,
+    /// The code being typed to leave a child's profile. Kept here between
+    /// two taps, so a tap on a page that is about to be replaced counts too.
+    pub code: Mutex<CodeEntry>,
+    /// What the website last said about the books (`RESUME=1`).
+    pub resume: Folio,
+}
+
+/// A code being typed.
+#[derive(Default)]
+pub struct CodeEntry {
+    /// The id of the grown-up whose profile it leads to; empty while nobody
+    /// was asked for.
+    target: String,
+    /// The digits so far.
+    typed: String,
 }
 
 impl Ctx {
@@ -881,33 +935,44 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
                 return reject("origin");
             }
             let form = Form::from_body(&request.body).unwrap_or_default();
-            let view = View::from_code(form.get("v"));
+            let view = view_of(&ctx.config, &form);
             let page = page_number(form.get("p"));
             // The Library tab and order the button was on (nothing for the
             // default shelf, so the redirect is 0.5.0's).
             let shelf = Shelf::from_code(form.get("t"));
             let sort = Sort::from_code(form.get("s"));
-            let notice = if rest.first() == Some(&"open") {
-                open_book(ctx, form.get("id"))
+            let opening = if rest.first() == Some(&"open") {
+                open_book(ctx, &form)
             } else {
-                Some(request_sync(ctx))
+                Opening::No(request_sync(ctx))
             };
-            match notice {
-                Some(notice) => Response::see_other(format!(
-                    "/{}/home?v={}&p={page}&n={}{}",
+            match opening {
+                Opening::No(notice) => Response::see_other(format!(
+                    "/{}/home?v={}&p={page}&n={}{}{}",
                     ctx.token,
                     view.code(),
                     notice.code(),
-                    home_page::shelf_query(&shelf, sort, "&")
+                    home_page::shelf_query(&shelf, sort, "&"),
+                    question_query(view, &form)
+                )),
+                Opening::Ask => Response::see_other(format!(
+                    "/{}/home?v={}&id={}",
+                    ctx.token,
+                    View::Resume.code(),
+                    form.get("id").filter(|id| home_page::valid_id(id)).unwrap_or("")
                 )),
                 // A book is opening: the reader takes the screen, and the page
                 // that is waiting behind it must be the plain Home, not a stale
                 // answer band that would greet the owner on every return.
-                None => Response::see_other(format!("/{}/home", ctx.token)),
+                Opening::Opened => Response::see_other(format!("/{}/home", ctx.token)),
             }
         }
         (Method::Post, ["who"]) => match post_form(request, ctx.port) {
             Ok(form) => who_post(ctx, &form),
+            Err(response) => response,
+        },
+        (Method::Post, ["code"]) => match post_form(request, ctx.port) {
+            Ok(form) => code_post(ctx, &form),
             Err(response) => response,
         },
         (Method::Post, ["close"]) if screen::enabled(&ctx.config) => {
@@ -924,7 +989,7 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
                     let target = match form.get("l") {
                         None => Some(Target::Home),
                         number => {
-                            site_link(&ctx.config, number).map(|link| Target::Site(link.number))
+                            site_for(ctx, number).map(|link| Target::Site(link.number))
                         }
                     };
                     match target {
@@ -1017,11 +1082,75 @@ fn people_of(library: &home_cache::Library) -> Option<People> {
     Some(People { readers, active })
 }
 
+/// The reader who is using the Kindle; `None` without People.
+fn reader_of(people: Option<&People>) -> Option<&Reader> {
+    people.and_then(|people| people.readers.get(people.active))
+}
+
 /// The id of the reader who is using the Kindle; `None` without People.
 fn active_id(people: Option<&People>) -> Option<&str> {
+    reader_of(people).map(|reader| reader.id.as_str())
+}
+
+/// The child who is using the Kindle; `None` while a grown-up is.
+fn child_of(people: Option<&People>) -> Option<&Reader> {
+    reader_of(people).filter(|reader| reader.child)
+}
+
+/// Is a child using the Kindle?
+fn child_reads(config: &Config) -> bool {
+    child_of(people_of(&home_cache::load(config)).as_ref()).is_some()
+}
+
+/// Does a book suit `child`? Only when the server said so: a book the cache
+/// has no entry of, and one the server named no children for, does not.
+fn suits(entry: Option<&home_cache::Entry>, child: &Reader) -> bool {
+    entry.is_some_and(|entry| entry.children.contains(&child.id))
+}
+
+/// The digest of the code in front of the grown-ups' profiles, when there is
+/// one. The cache is a file on the userstore: what is no digest is no code.
+fn leave_code(library: &home_cache::Library) -> Option<&str> {
+    library
+        .leave_code
+        .as_deref()
+        .filter(|digest| home_page::valid_sha(digest))
+}
+
+/// The grown-up with this id.
+fn grown_up<'a>(people: &'a People, id: &str) -> Option<&'a Reader> {
     people
-        .and_then(|people| people.readers.get(people.active))
-        .map(|reader| reader.id.as_str())
+        .readers
+        .iter()
+        .find(|reader| reader.id == id && !reader.child)
+}
+
+fn code_entry(ctx: &Ctx) -> MutexGuard<'_, CodeEntry> {
+    ctx.code.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What leads out of the profile of the reader who is using the Kindle. The
+/// keypad is there only for `View::Code`, and only once a grown-up was asked
+/// for. Any other page ends the typing: the digits are forgotten, so whoever
+/// comes back to the keypad starts from none. The grown-up asked for stays.
+fn leave_of(ctx: &Ctx, library: &home_cache::Library, people: Option<&People>, view: View) -> Leave {
+    let Some(people) = people.filter(|people| child_of(Some(*people)).is_some()) else {
+        return Leave::Free;
+    };
+    if leave_code(library).is_none() {
+        return Leave::Free;
+    }
+    let mut entry = code_entry(ctx);
+    if view != View::Code {
+        entry.typed.clear();
+    }
+    match grown_up(people, &entry.target) {
+        Some(reader) if view == View::Code => Leave::Asking {
+            name: home_page::short_name(people, reader),
+            typed: entry.typed.len(),
+        },
+        _ => Leave::Locked,
+    }
 }
 
 /// `POST /who`: the reader chosen on the People screen. Only an id that is
@@ -1029,11 +1158,9 @@ fn active_id(people: Option<&People>) -> Option<&str> {
 /// stores it) and the answer is that reader's Home. Without People the route
 /// does not exist: the uniform 404, as in 0.5.0.
 ///
-/// With reader positions in force the choice decides whose bookmark the
-/// next open moves, so a new choice wakes the sync loop and a pass stores
-/// it at once. Until a pass has run to its end (the Kindle is offline, or
-/// paused) the choice lives in memory only, and a daemon that restarts
-/// meanwhile comes back with the reader stored before.
+/// From a child to a grown-up with a code set, the answer is the keypad, and
+/// the reader stays who it was until `POST /code` has the right digits. Every
+/// other switch is one tap, also from one child to another.
 fn who_post(ctx: &Ctx, form: &Form) -> Response {
     let library = home_cache::load(&ctx.config);
     let Some(people) = people_of(&library) else {
@@ -1041,25 +1168,90 @@ fn who_post(ctx: &Ctx, form: &Form) -> Response {
     };
     let chosen = form
         .get("id")
-        .filter(|id| people.readers.iter().any(|reader| reader.id == *id));
+        .and_then(|id| people.readers.iter().find(|reader| reader.id == id));
     match chosen {
-        Some(id) => {
-            let new = home_cache::chosen_reader().as_deref() != Some(id);
-            home_cache::choose_reader(id);
-            if new
-                && positions::in_force(&ctx.config, people.readers.len())
-                && WAKE_READY.load(Ordering::SeqCst)
-            {
-                signals::request_wake();
-            }
-            Response::see_other(format!("/{}/home", ctx.token))
+        Some(reader)
+            if !reader.child
+                && child_of(Some(&people)).is_some()
+                && leave_code(&library).is_some() =>
+        {
+            *code_entry(ctx) = CodeEntry {
+                target: reader.id.clone(),
+                typed: String::new(),
+            };
+            to_view(ctx, View::Code, None)
         }
-        None => Response::see_other(format!(
-            "/{}/home?v=who&n={}",
-            ctx.token,
-            Notice::NoReader.code()
-        )),
+        Some(reader) => switch_to(ctx, &people, reader),
+        None => to_view(ctx, View::Who, Some(Notice::NoReader)),
     }
+}
+
+/// The redirect to a view of Folio Home, with the answer to a button.
+fn to_view(ctx: &Ctx, view: View, notice: Option<Notice>) -> Response {
+    let answer = notice.map_or_else(String::new, |notice| format!("&n={}", notice.code()));
+    Response::see_other(format!("/{}/home?v={}{answer}", ctx.token, view.code()))
+}
+
+/// Makes `reader` the one who is using the Kindle; the answer is their Home.
+///
+/// With reader positions in force the choice decides whose bookmark the
+/// next open moves, and with a child among the readers it decides what the
+/// next page may show, so then a new choice wakes the sync loop and a pass
+/// stores it at once. Until a pass has run to its end (the Kindle is offline,
+/// or paused) the choice lives in memory only, and a daemon that restarts
+/// meanwhile comes back with the reader stored before.
+fn switch_to(ctx: &Ctx, people: &People, reader: &Reader) -> Response {
+    let new = home_cache::chosen_reader().as_deref() != Some(reader.id.as_str());
+    home_cache::choose_reader(&reader.id);
+    *code_entry(ctx) = CodeEntry::default();
+    if new
+        && (positions::in_force(&ctx.config, people.readers.len())
+            || people.readers.iter().any(|reader| reader.child))
+        && WAKE_READY.load(Ordering::SeqCst)
+    {
+        signals::request_wake();
+    }
+    Response::see_other(format!("/{}/home", ctx.token))
+}
+
+/// `POST /code`: a key of the keypad. `d` is one digit, `x` clears what was
+/// typed. With the last digit the code is compared: the right one switches to
+/// the grown-up who was asked for, a wrong one changes nothing and says so.
+/// Without a child among the readers the route does not exist. While a
+/// grown-up is reading the answer is Home: a second tap on the last digit
+/// comes after the switch. When nobody was asked for (the daemon has started
+/// since), or a pass took the code away, the answer is `Who's reading?`.
+fn code_post(ctx: &Ctx, form: &Form) -> Response {
+    let library = home_cache::load(&ctx.config);
+    let Some(people) =
+        people_of(&library).filter(|people| people.readers.iter().any(|reader| reader.child))
+    else {
+        return reject("route");
+    };
+    if child_of(Some(&people)).is_none() {
+        return Response::see_other(format!("/{}/home", ctx.token));
+    }
+    let mut entry = code_entry(ctx);
+    let (Some(code), Some(reader)) = (leave_code(&library), grown_up(&people, &entry.target)) else {
+        return to_view(ctx, View::Who, None);
+    };
+    if form.get("x").is_some() {
+        entry.typed.clear();
+    } else if let Some(digit) = form
+        .get("d")
+        .filter(|digit| digit.len() == 1 && digit.bytes().all(|b| b.is_ascii_digit()))
+    {
+        entry.typed.push_str(digit);
+    }
+    if entry.typed.len() < home_page::LEAVE_DIGITS {
+        return to_view(ctx, View::Code, None);
+    }
+    let typed = std::mem::take(&mut entry.typed);
+    drop(entry);
+    if !home_http::ct_eq(home_cache::leave_code_digest(&typed).as_bytes(), code.as_bytes()) {
+        return to_view(ctx, View::Code, Some(Notice::WrongCode));
+    }
+    switch_to(ctx, &people, reader)
 }
 
 /// The sync loop's wake for the catalog worker: nothing while a pass runs.
@@ -1241,8 +1433,63 @@ fn page_number(value: Option<&str>) -> usize {
         .map_or(1, |page| page.clamp(1, 999))
 }
 
+/// What a button of the question where to go on says (`at`). A closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// At the website's page.
+    Website,
+    /// Where the Kindle has the book.
+    Kindle,
+    /// Back where the Kindle had it before.
+    Undo,
+    /// Stay at the website's page.
+    Keep,
+}
+
+impl Answer {
+    fn from_code(code: Option<&str>) -> Option<Answer> {
+        match code {
+            Some("web") => Some(Answer::Website),
+            Some("kindle") => Some(Answer::Kindle),
+            Some("undo") => Some(Answer::Undo),
+            Some("keep") => Some(Answer::Keep),
+            _ => None,
+        }
+    }
+
+    /// Is it one of the way back, not of the question before the book opens?
+    fn about_undo(answer: Option<Answer>) -> bool {
+        matches!(answer, Some(Answer::Undo | Answer::Keep))
+    }
+}
+
+/// The view a request names. The question exists only with `RESUME=1`; until
+/// then its name is as unknown as any other and means Home.
+fn view_of(config: &Config, form: &Form) -> View {
+    let view = View::from_code(form.get("v"));
+    if view == View::Resume && !config.resume {
+        View::Home
+    } else {
+        view
+    }
+}
+
+/// What the address of the question needs besides its name: the book, and
+/// whether it is about the way back. Empty for every other view.
+fn question_query(view: View, form: &Form) -> String {
+    match form.get("id").filter(|id| view == View::Resume && home_page::valid_id(id)) {
+        Some(id) if Answer::about_undo(Answer::from_code(form.get("at"))) => {
+            format!("&id={id}&at=undo")
+        }
+        Some(id) => format!("&id={id}"),
+        None => String::new(),
+    }
+}
+
 /// What a request asks of the Home page.
 struct Ask {
+    /// The book the question is about, and whether it is about the way back.
+    question: Option<(String, bool)>,
     view: View,
     page: usize,
     shelf: Shelf,
@@ -1254,6 +1501,7 @@ impl Ask {
     /// Plain Home: what a catalog page needs for its bar and its facts.
     fn home() -> Ask {
         Ask {
+            question: None,
             view: View::Home,
             page: 1,
             shelf: Shelf::Mine,
@@ -1265,8 +1513,13 @@ impl Ask {
 
 fn page_response(ctx: &Ctx, query: &str) -> Response {
     let form = Form::parse(query).unwrap_or_default();
+    let view = view_of(&ctx.config, &form);
     let ask = Ask {
-        view: View::from_code(form.get("v")),
+        question: form
+            .get("id")
+            .filter(|id| view == View::Resume && home_page::valid_id(id))
+            .map(|id| (id.to_string(), Answer::about_undo(Answer::from_code(form.get("at"))))),
+        view,
         page: page_number(form.get("p")),
         shelf: Shelf::from_code(form.get("t")),
         sort: Sort::from_code(form.get("s")),
@@ -1275,7 +1528,10 @@ fn page_response(ctx: &Ctx, query: &str) -> Response {
         notice: form
             .get("n")
             .and_then(Notice::from_code)
-            .filter(|notice| *notice != Notice::NoClose || screen::enabled(&ctx.config)),
+            .filter(|notice| *notice != Notice::NoClose || screen::enabled(&ctx.config))
+            .filter(|notice| {
+                !matches!(notice, Notice::NoResume | Notice::NoBack) || ctx.config.resume
+            }),
     };
     let library = home_cache::load(&ctx.config);
     let people = people_of(&library);
@@ -1331,6 +1587,12 @@ fn directly_in(dir: &Path, path: &Path) -> bool {
     path.parent() == Some(dir) && path.file_name().is_some()
 }
 
+/// The local pause and the userstore guard, asked again right before a write.
+fn halted(ctx: &Ctx) -> bool {
+    guard::locally_paused(&ctx.config)
+        || (ctx.check_userstore && guard::userstore_check(&ctx.config).is_err())
+}
+
 /// Reader positions: before a book is opened, its live sidecar must be the
 /// active reader's. Nothing happens (not even a read of the cache) unless
 /// the switch is on, and nothing unless it is in force: People on, so there
@@ -1357,11 +1619,7 @@ fn hold_for_active_reader(ctx: &Ctx, id: &str, path: &Path) -> Result<(), Notice
         .books
         .get(id)
         .and_then(|entry| entry.reader.as_deref());
-    let halted = || {
-        guard::locally_paused(config)
-            || (ctx.check_userstore && guard::userstore_check(config).is_err())
-    };
-    match positions::hold(config, &ctx.swap, &halted, id, path, reader, owner) {
+    match positions::hold(config, &ctx.swap, &|| halted(ctx), id, path, reader, owner) {
         Ok(Held::Swapped) => {
             if WAKE_READY.load(Ordering::SeqCst) {
                 signals::request_wake();
@@ -1375,31 +1633,186 @@ fn hold_for_active_reader(ctx: &Ctx, id: &str, path: &Path) -> Result<(), Notice
     }
 }
 
-/// `POST /open`: only an id that is in kindled's own state; the path comes
-/// from there, never from the request, and is re-checked before use. Under
-/// reader positions the book's live sidecar is made the active reader's
-/// first, and a book whose sidecar cannot be swapped is not opened.
-/// `None`: the launch was accepted (there is nothing to say); `Some`: why not.
-fn open_book(ctx: &Ctx, id: Option<&str>) -> Option<Notice> {
-    let config = &ctx.config;
-    let Some(id) = id.filter(|id| home_page::valid_id(id)) else {
-        return Some(Notice::Unknown);
-    };
-    let Some(state) = read_state(config) else {
-        return Some(Notice::Unknown);
-    };
-    let Some(book) = state.books.get(id) else {
-        return Some(Notice::Unknown);
-    };
-    if let Err(gate) = ctx.gate() {
-        return Some(notice_for(gate));
+/// The reader whose page on the website counts: the active one, with
+/// `RESUME=1` and reader positions in force.
+fn resuming<'a>(config: &Config, people: Option<&'a People>) -> Option<&'a str> {
+    let people = people?;
+    (config.resume && positions::in_force(config, people.readers.len()))
+        .then(|| active_id(Some(people)))
+        .flatten()
+}
+
+/// The website's page of a book, as far as it is known here, for the very file
+/// this Kindle holds. `None` while the clocks cannot be compared.
+fn website_offer(
+    ctx: &Ctx,
+    library: &home_cache::Library,
+    id: &str,
+    book: &BookState,
+    reader: &str,
+) -> Option<ResumeOffer> {
+    if !library.resume {
+        return None;
     }
+    let cached = library.books.get(id).and_then(|entry| entry.resume.get(reader));
+    ctx.resume
+        .offer(id, reader, cached, GOOD_PASS_UNIX.load(Ordering::SeqCst))
+        .filter(|offer| resume::fits(offer, &book.sha256))
+}
+
+/// The website's page of a book when it is the later one, with the page the
+/// reader has on this Kindle: what their button shows and a question is about.
+fn later_on_website(
+    ctx: &Ctx,
+    library: &home_cache::Library,
+    id: &str,
+    book: &BookState,
+    reader: &str,
+) -> Option<(ResumeOffer, Own)> {
+    let offer = website_offer(ctx, library, id, book, reader)?;
+    let owner = library.books.get(id).and_then(|entry| entry.reader.as_deref());
+    let own = resume::own(&ctx.config, id, &book.path, reader, owner);
+    (resume::decide(own, &offer, Some(offer.at)) != Verdict::Kindle).then_some((offer, own))
+}
+
+/// Where a tapped book is to open.
+enum Page {
+    /// Where the Kindle has it: nothing is written.
+    Kindle,
+    /// At the website's page. `seen` is the page that was compared with it.
+    Website { reader: String, offer: ResumeOffer, seen: Own },
+    /// Where it was before it was opened at the website's page.
+    Undo { reader: String },
+}
+
+/// Decides that, before anything is moved or written. `Err`: the book does not
+/// open now, because the reader is asked first or their answer cannot be
+/// followed.
+fn page_for(ctx: &Ctx, form: &Form, id: &str, book: &BookState) -> Result<Page, Opening> {
+    let config = &ctx.config;
+    if !config.resume {
+        return Ok(Page::Kindle);
+    }
+    let library = home_cache::load(config);
+    let people = people_of(&library);
+    let Some(reader) = resuming(config, people.as_ref()) else {
+        return Ok(Page::Kindle);
+    };
+    let owner = library.books.get(id).and_then(|entry| entry.reader.as_deref());
+    resume::forget_unmade(config, &ctx.swap, &|| halted(ctx), id, book, reader, owner);
+    let answer = Answer::from_code(form.get("at"));
+    match answer {
+        Some(Answer::Kindle) => return Ok(Page::Kindle),
+        Some(Answer::Keep) => {
+            resume::keep(config, &ctx.swap, &|| halted(ctx), id, reader);
+            return Ok(Page::Kindle);
+        }
+        Some(Answer::Undo) => {
+            return match resume::undoable(config, id, book, reader, owner) {
+                Some(_) => Ok(Page::Undo { reader: reader.to_string() }),
+                None => Err(Opening::No(Notice::NoBack)),
+            }
+        }
+        Some(Answer::Website) | None => {}
+    }
+    let Some(offer) = website_offer(ctx, &library, id, book, reader) else {
+        // The page somebody has just chosen is no longer to be had: the book
+        // must not open anywhere else without a word.
+        return if answer.is_some() {
+            Err(Opening::No(Notice::NoResume))
+        } else {
+            Ok(Page::Kindle)
+        };
+    };
+    let seen = resume::own(config, id, &book.path, reader, owner);
+    if seen == Own::Unclear {
+        logln!(
+            "resume: the page of {id} for reader {reader} cannot be read on this Kindle; the \
+             website's is not used"
+        );
+    }
+    let said = form.get("w").and_then(|at| at.parse::<i64>().ok());
+    let website = |offer| Page::Website { reader: reader.to_string(), offer, seen };
+    match (resume::decide(seen, &offer, said), answer) {
+        (Verdict::Kindle, _) => Ok(Page::Kindle),
+        // The answer is about the page the question showed, not a later one.
+        (_, Some(_)) if said == Some(offer.at) => Ok(website(offer)),
+        (Verdict::Website, None) => Ok(website(offer)),
+        _ => Err(Opening::Ask),
+    }
+}
+
+/// Puts the book, which the reader holds by now, on the page it is to open
+/// at. `Err`: it is not there, and the book must not open.
+fn set_page(ctx: &Ctx, id: &str, book: &BookState, page: &Page) -> Result<(), Notice> {
+    let config = &ctx.config;
+    let stopped = || halted(ctx);
+    let written = match page {
+        Page::Kindle => return Ok(()),
+        Page::Website { reader, offer, seen } => {
+            let written =
+                resume::write(config, &ctx.swap, &stopped, id, &book.path, reader, offer, *seen);
+            if written == Err(Refusal::Failed) {
+                ctx.resume.refuse(id, reader, offer);
+            }
+            written
+        }
+        Page::Undo { reader } => resume::undo(config, &ctx.swap, &stopped, id, book, reader),
+    };
+    written.map_err(|refusal| match refusal {
+        Refusal::Saving => Notice::Saving,
+        Refusal::Paused => Notice::Paused,
+        Refusal::Failed if matches!(page, Page::Undo { .. }) => Notice::NoBack,
+        Refusal::Failed => Notice::NoResume,
+    })
+}
+
+/// Asks Folio where the active reader is in the tapped book, unless the form
+/// says already where it is to open. True when that took a request: up to two
+/// seconds in which a pass may have replaced or removed the file.
+fn ask_folio(ctx: &Ctx, form: &Form, id: &str) -> bool {
+    let config = &ctx.config;
+    if !config.resume || Answer::from_code(form.get("at")).is_some() {
+        return false;
+    }
+    let library = home_cache::load(config);
+    let people = people_of(&library);
+    resuming(config, people.as_ref())
+        .filter(|_| library.resume)
+        .is_some_and(|reader| ctx.resume.ask(config, id, reader))
+}
+
+/// What became of a tap on a book.
+enum Opening {
+    /// The launch was accepted: there is nothing to say.
+    Opened,
+    /// The reader is asked where to go on first.
+    Ask,
+    /// Why not.
+    No(Notice),
+}
+
+/// The book `id` as kindled's own state has it, when it may be opened now:
+/// the path comes from there, never from the request, and is checked before
+/// use. A child opens only the books that suit them: any other is unknown.
+fn openable(ctx: &Ctx, id: &str) -> Result<BookState, Notice> {
+    let config = &ctx.config;
+    let book = read_state(config)
+        .and_then(|mut state| state.books.remove(id))
+        .ok_or(Notice::Unknown)?;
+    let library = home_cache::load(config);
+    if child_of(people_of(&library).as_ref())
+        .is_some_and(|child| !suits(library.books.get(id), child))
+    {
+        return Err(Notice::Unknown);
+    }
+    ctx.gate().map_err(notice_for)?;
     let path = &book.path;
     if !directly_in(&config.document_dir, path) {
-        return Some(Notice::Unknown);
+        return Err(Notice::Unknown);
     }
     if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return Some(Notice::Missing);
+        return Err(Notice::Missing);
     }
     let inside = match (
         fs::canonicalize(path),
@@ -1408,11 +1821,48 @@ fn open_book(ctx: &Ctx, id: Option<&str>) -> Option<Notice> {
         (Ok(real), Ok(documents)) => real.starts_with(documents),
         _ => false,
     };
-    if !inside {
-        return Some(Notice::Unknown);
+    if inside {
+        Ok(book)
+    } else {
+        Err(Notice::Unknown)
     }
-    if let Err(notice) = hold_for_active_reader(ctx, id, path) {
-        return Some(notice);
+}
+
+/// `POST /open`: only an [`openable`] book. Under
+/// reader positions the book's live sidecar is made the active reader's
+/// first, and a book whose sidecar cannot be swapped is not opened. Where the
+/// website has a later page the book is put there, or the reader is asked
+/// (`page_for`); a page that cannot be set opens nothing either.
+fn open_book(ctx: &Ctx, form: &Form) -> Opening {
+    let config = &ctx.config;
+    let Some(id) = form.get("id").filter(|id| home_page::valid_id(id)) else {
+        return Opening::No(Notice::Unknown);
+    };
+    let mut book = match openable(ctx, id) {
+        Ok(book) => book,
+        Err(notice) => return Opening::No(notice),
+    };
+    if ask_folio(ctx, form, id) {
+        // Everything is looked at again after the wait. A pass that has just
+        // replaced or removed the file has not necessarily said so in the
+        // state yet.
+        book = match openable(ctx, id) {
+            Ok(now) if now.path == book.path && now.sha256 == book.sha256 => now,
+            Ok(_) | Err(Notice::Unknown | Notice::Missing) => {
+                return Opening::No(Notice::Saving)
+            }
+            Err(notice) => return Opening::No(notice),
+        };
+    }
+    let path = &book.path;
+    let page = match page_for(ctx, form, id, &book) {
+        Ok(page) => page,
+        Err(instead) => return instead,
+    };
+    if let Err(notice) =
+        hold_for_active_reader(ctx, id, path).and_then(|()| set_page(ctx, id, &book, &page))
+    {
+        return Opening::No(notice);
     }
     let encoded = home_page::percent_encode_path(path.as_os_str().as_bytes());
     // Armed (and subscribed to the app events) BEFORE the launch, so the
@@ -1428,9 +1878,9 @@ fn open_book(ctx: &Ctx, id: Option<&str>) -> Option<Notice> {
             ctx.bars.not_opened();
         }
         home_watch::disarm("the Kindle did not accept the book");
-        return Some(Notice::Failed);
+        return Opening::No(Notice::Failed);
     }
-    None
+    Opening::Opened
 }
 
 /// Asks the Kindle to show Folio Home itself when the book is closed, without
@@ -1586,10 +2036,100 @@ fn places(
         .collect()
 }
 
+/// The website's page is where the book will open or what the reader will be
+/// asked about: their place says so, whatever number the server sent.
+fn show_website(places: &mut Vec<Place>, web: &WebPlace) {
+    let (progress, read) = (Some(web.percent), u64::try_from(web.at).ok());
+    match places.iter_mut().find(|place| place.reader == web.reader) {
+        Some(place) => {
+            place.progress = progress;
+            place.last_read = place.last_read.max(read);
+        }
+        None => places.push(Place { reader: web.reader.clone(), progress, last_read: read }),
+    }
+}
+
+/// The question where `reader` wants to go on in the book `id`, or (`undo`)
+/// whether they want to go back. `None` when there is nothing to ask: the
+/// Kindle has the later page by now, or the day to go back is over.
+fn question_of(
+    ctx: &Ctx,
+    library: &home_cache::Library,
+    state: &State,
+    shown: &[BookView],
+    reader: &str,
+    (id, undo): &(String, bool),
+) -> Option<Question> {
+    let view = shown.iter().find(|view| view.id == *id && view.available)?;
+    let (title, id) = (view.title.clone(), id.clone());
+    if *undo {
+        let undo = undoable(&ctx.config, library, state, &id, reader)?;
+        return Some(Question {
+            id,
+            title,
+            undo: true,
+            certain: true,
+            website: Where { percent: undo.web.percent, at: Some(undo.at) },
+            kindle: undo.kindle.map(|kindle| Where {
+                percent: resume::percent(kindle.position, undo.length),
+                at: None,
+            }),
+            kindle_first: true,
+        });
+    }
+    let (offer, own) = later_on_website(ctx, library, &id, state.books.get(&id)?, reader)?;
+    Some(Question {
+        id,
+        title,
+        undo: false,
+        certain: offer.exact,
+        website: Where { percent: offer.percent, at: Some(offer.at) },
+        kindle: match own {
+            Own::Left { position, at } => Some(Where {
+                percent: resume::percent(position, offer.length),
+                at: Some(at),
+            }),
+            Own::Nothing | Own::Unclear => None,
+        },
+        kindle_first: matches!(own, Own::Left { position, .. } if position > offer.position),
+    })
+}
+
+/// `resume::undoable` for a book of the state.
+fn undoable(
+    config: &Config,
+    library: &home_cache::Library,
+    state: &State,
+    id: &str,
+    reader: &str,
+) -> Option<Undo> {
+    let owner = library.books.get(id).and_then(|entry| entry.reader.as_deref());
+    resume::undoable(config, id, state.books.get(id)?, reader, owner)
+}
+
+/// The last book `reader` was taken to the website's page in, while they can
+/// still go back.
+fn undone_of(
+    config: &Config,
+    library: &home_cache::Library,
+    state: &State,
+    shown: &[BookView],
+    reader: &str,
+) -> Option<Undone> {
+    shown
+        .iter()
+        .filter(|view| view.available)
+        .filter_map(|view| Some((view, undoable(config, library, state, &view.id, reader)?)))
+        .max_by_key(|(_, undo)| undo.applied)
+        .map(|(view, undo)| Undone { id: view.id.clone(), percent: undo.web.percent })
+}
+
 /// Everything the page shows, read from local files only (no request to the
 /// server, ever). `library` is the cache as just loaded, `people` the reader
 /// profiles it holds (`None`: People is off, and no book has an owner),
 /// `gate` what `Ctx::gate` said and `frame` the window `frame_for` made.
+/// While a child is reading, the books, the titles on their way and the
+/// links that are not for them are left out here, so no page can show one.
 fn build_model(
     ctx: &Ctx,
     library: &home_cache::Library,
@@ -1621,10 +2161,14 @@ fn build_model(
         .as_ref()
         .map_or(&[], |people| people.readers.as_slice());
     let own_places = positions::in_force(config, readers.len());
+    let child = child_of(people.as_ref());
+    let shown = |entry: Option<&home_cache::Entry>| child.is_none_or(|child| suits(entry, child));
+    let resuming = resuming(config, people.as_ref());
 
     let books: Vec<BookView> = state
         .books
         .iter()
+        .filter(|(id, _)| shown(library.books.get(*id)))
         .map(|(id, book)| {
             let entry = library.books.get(id);
             let stem = book
@@ -1638,7 +2182,7 @@ fn build_model(
                 .unwrap_or_else(|| id.clone());
             let local_read = sdr::latest_mtime(&sdr::sdr_dir_for(&book.path));
             let owner = owner_of(entry);
-            let places = own_places.then(|| {
+            let mut places = own_places.then(|| {
                 places(
                     readers,
                     entry,
@@ -1647,6 +2191,13 @@ fn build_model(
                     &positions::local(config, id),
                 )
             });
+            let web = resuming.and_then(|reader| {
+                let (offer, _) = later_on_website(ctx, library, id, book, reader)?;
+                Some(WebPlace { reader: reader.to_string(), percent: offer.percent, at: offer.at })
+            });
+            if let (Some(places), Some(web)) = (places.as_mut(), web.as_ref()) {
+                show_website(places, web);
+            }
             BookView {
                 id: id.clone(),
                 title,
@@ -1667,35 +2218,57 @@ fn build_model(
                     && fs::symlink_metadata(&book.path).is_ok_and(|meta| meta.is_file()),
                 owner,
                 places,
+                web,
+                children: entry
+                    .map(|entry| entry.children.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();
     let mut pending: Vec<Pending> = library
         .books
         .iter()
-        .filter(|(id, _)| !state.books.contains_key(*id))
+        .filter(|(id, entry)| !state.books.contains_key(*id) && shown(Some(*entry)))
         .map(|(_, entry)| Pending {
             title: entry.title.clone(),
             owner: owner_of(Some(entry)),
+            children: entry.children.clone(),
         })
         .collect();
     // Books sent from this Kindle that Home's own list does not know yet
-    // (nor whose they are: until the next pass they are on every shelf).
+    // (nor whose they are: until the next pass they are on every grown-up's
+    // shelf). A child has only what they sent themselves.
     if let Some(catalog) = ctx.catalog.as_ref() {
-        for (id, title) in catalog.sent(&|id| state.books.contains_key(id)) {
-            if !library.books.contains_key(&id) {
-                pending.push(Pending { title, owner: None });
+        for (id, title, sender) in catalog.sent(&|id| state.books.contains_key(id)) {
+            if !library.books.contains_key(&id) && child.is_none_or(|child| child.id == sender) {
+                pending.push(Pending {
+                    title,
+                    owner: None,
+                    children: vec![sender],
+                });
             }
         }
     }
     let on_way = pending.len();
+    let links = if child.is_some() {
+        Vec::new()
+    } else {
+        config.home_links.clone()
+    };
+    let leave = leave_of(ctx, library, people.as_ref(), ask.view);
+    let question = resuming
+        .zip(ask.question.as_ref())
+        .and_then(|(reader, asked)| question_of(ctx, library, &state, &books, reader, asked));
+    let undone = resuming
+        .filter(|_| ask.view == View::Home)
+        .and_then(|reader| undone_of(config, library, &state, &books, reader));
 
     PageModel {
         frame,
         token: ctx.token.clone(),
         books,
         pending,
-        links: config.home_links.clone(),
+        links,
         gate,
         storage_ok,
         sync: last_sync_status(config),
@@ -1711,6 +2284,9 @@ fn build_model(
         catalog: ctx.catalog.is_some(),
         on_way,
         people,
+        leave,
+        question,
+        undone,
         shelf: ask.shelf,
         sort: ask.sort,
     }
@@ -1818,6 +2394,41 @@ pub fn positions_text(config: &Config) -> (bool, String) {
             format!("on but not in force: needs two readers (reader profiles); {books}"),
         )
     }
+}
+
+/// The website's page in one line, for doctor and `kindled home status`:
+/// `(is_warning, text)`.
+pub fn resume_text(config: &Config) -> (bool, String) {
+    if !config.resume {
+        return (false, "off (RESUME=0)".to_string());
+    }
+    let restores = "a book delivered again gets its page and highlights back";
+    if !config.positions || !config.home || !config.lipc {
+        return (
+            true,
+            format!("on, but only {restores}: the website's page needs POSITIONS=1, HOME=1 and LIPC=1"),
+        );
+    }
+    let library = home_cache::load(config);
+    let readers = people_of(&library).map_or(0, |people| people.readers.len());
+    if !positions::in_force(config, readers) {
+        return (
+            false,
+            format!("on, but only {restores}: the website's page needs two readers (reader profiles)"),
+        );
+    }
+    if !library.resume {
+        return (
+            true,
+            format!(
+                "on, but only {restores}: at the last sync the clock was more than {} s off the \
+                 server's, or there was no sync yet",
+                crate::sync::CLOCK_SKEW_LIMIT_SECS
+            ),
+        );
+    }
+    let books = library.books.values().filter(|entry| !entry.resume.is_empty()).count();
+    (false, format!("in force; {books} book(s) with a page on the website"))
 }
 
 /// What full screen still needs (`HOME=1`, `LIPC=1` or both); `None` when
@@ -1970,6 +2581,7 @@ pub fn status_lines(config: &Config) -> Vec<String> {
         readers_text(&home_cache::load(config))
     ));
     out.push(format!("positions:     {}", positions_text(config).1));
+    out.push(format!("resume:        {}", resume_text(config).1));
     out.push(format!(
         "full screen:   {}",
         match (config.fullscreen, full_screen_needs(config)) {
@@ -2249,7 +2861,6 @@ pub fn remove_launcher(link: Option<usize>) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::state::BookState;
-    use std::sync::MutexGuard;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const PORT: u16 = 8765;
@@ -2285,6 +2896,8 @@ mod tests {
             WAKE_READY.store(true, Ordering::SeqCst);
             signals::take_wake();
             GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
+            PASS_BEGAN_UNIX.store(0, Ordering::SeqCst);
+            GOOD_PASS_UNIX.store(0, Ordering::SeqCst);
             PASS_RUNNING.store(false, Ordering::SeqCst);
             LAST_PASS_UNIX.store(0, Ordering::SeqCst);
             home_cache::forget_chosen_reader();
@@ -2299,6 +2912,8 @@ mod tests {
                 catalog: None,
                 bars: Arc::new(BarKeeper::new()),
                 swap: swap_options(&root),
+                code: Mutex::default(),
+                resume: Folio::default(),
             };
             Fixture {
                 _guard: guard,
@@ -2901,6 +3516,8 @@ mod tests {
             catalog: None,
             bars: Arc::new(BarKeeper::new()),
             swap: swap_options(&fixture.root),
+            code: Mutex::default(),
+            resume: Folio::default(),
         };
         std::thread::spawn(move || serve(listener, &ctx));
         port
@@ -3424,6 +4041,8 @@ mod tests {
             catalog: None,
             bars: Arc::new(BarKeeper::new()),
             swap: swap_options(&fixture.root),
+            code: Mutex::default(),
+            resume: Folio::default(),
         };
         ctx.config.home = true;
         std::thread::spawn(move || {
@@ -4361,6 +4980,8 @@ mod tests {
                 catalog: None,
                 bars: Arc::new(BarKeeper::listening()),
                 swap: swap_options(&fixture.root),
+                code: Mutex::default(),
+                resume: Folio::default(),
             };
             let server = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
@@ -4969,6 +5590,456 @@ mod tests {
         // A tab that names nobody is the active reader's.
         assert_eq!(page(&fixture, "/home?v=lib&t=9"), mine);
         assert_eq!(page(&fixture, "/home?v=lib&t=1"), mine);
+    }
+
+    // ---- children ----
+
+    const CODE: &str = "4711";
+
+    /// Writes the cache of a family: Nicola (1, the default), Serena (2) and
+    /// the children Egon (5) and Elmer (6), the digest of `code`, and
+    /// `books`, an object of entries as `library.json` keeps them (each is
+    /// given a title).
+    fn family(fixture: &Fixture, code: Option<&str>, mut books: serde_json::Value) {
+        let cache = home_cache::dir(&fixture.ctx.config);
+        fs::create_dir_all(&cache).unwrap();
+        for (id, entry) in books.as_object_mut().unwrap() {
+            entry["title"] = serde_json::json!(format!("Title {id}"));
+        }
+        let mut library = serde_json::json!({
+            "version": 1,
+            "books": books,
+            "readers": [
+                {"id": "1", "name": "Nicola"},
+                {"id": "2", "name": "Serena"},
+                {"id": "5", "name": "Egon", "child": true},
+                {"id": "6", "name": "Elmer", "child": true}
+            ],
+            "default_reader": "1",
+        });
+        if let Some(code) = code {
+            library["leave_code"] = serde_json::json!(home_cache::leave_code_digest(code));
+        }
+        fs::write(cache.join("library.json"), library.to_string()).unwrap();
+    }
+
+    /// The books of the family: one of Egon's own, one of Nicola's that suits
+    /// him, one of Serena's that does not, one of Elmer's, and one the server
+    /// said nothing about; on their way, one that suits Egon and one that
+    /// does not. One more file is on the Kindle that the cache has no entry of.
+    fn family_books(fixture: &Fixture) -> serde_json::Value {
+        for id in ["his", "given", "hers", "elmers", "silent", "Stray"] {
+            fixture.book(id, &format!("{id}.azw3"));
+        }
+        serde_json::json!({
+            "his": {"reader": "5", "children": ["5"]},
+            "given": {"reader": "1", "children": ["5", "6"], "progress_percent": 34.0},
+            "hers": {"reader": "2", "children": []},
+            "elmers": {"reader": "6", "children": ["6"]},
+            "silent": {},
+            "soon": {"reader": "1", "children": ["5"]},
+            "later": {"reader": "2"}
+        })
+    }
+
+    const NOT_EGONS: [&str; 5] = ["Title hers", "Title elmers", "Title silent", "Stray", "Title later"];
+
+    fn body_of(page: String) -> String {
+        page.split("</head>").nth(1).unwrap().to_string()
+    }
+
+    /// The titles of a page, in the order of `NOT_EGONS`.
+    fn hidden_titles(page: &str) -> Vec<&'static str> {
+        NOT_EGONS.into_iter().filter(|title| page.contains(title)).collect()
+    }
+
+    #[test]
+    fn a_childs_pages_name_no_book_that_is_not_for_them() {
+        let mut fixture = Fixture::new("child-pages");
+        fixture.config().home_links = vec![HomeLink::plain(1, "Notes", "https://notes.example/")];
+        let books = family_books(&fixture);
+        family(&fixture, None, books);
+        // A grown-up's pages have them all, so there is something to hide.
+        let all = body_of(page(&fixture, "/home?v=lib&t=all"));
+        assert_eq!(hidden_titles(&all), NOT_EGONS);
+        assert!(page(&fixture, "/home?v=more").contains("notes.example"));
+
+        home_cache::choose_reader("5");
+        let mine = body_of(page(&fixture, "/home?v=lib"));
+        for path in [
+            "/home",
+            "/home?v=lib",
+            "/home?v=lib&t=all",
+            "/home?v=lib&t=1",
+            "/home?v=lib&t=2&s=title",
+            "/home?v=more",
+            "/home?v=who",
+            "/home?v=code",
+        ] {
+            let page = body_of(page(&fixture, path));
+            assert_eq!(hidden_titles(&page), [""; 0], "{path} {page}");
+            assert!(!page.contains("Notes") && !page.contains("t=all"), "{path} {page}");
+        }
+        // The Library is one tab with the two books of his, whatever tab the
+        // address names; whose the other one is stands on its cover.
+        assert_eq!(body_of(page(&fixture, "/home?v=lib&t=all")), mine);
+        assert_eq!(body_of(page(&fixture, "/home?v=lib&t=1")), mine);
+        assert!(mine.contains("<span>Egon</span><u>2</u></a>\n</div>"), "{mine}");
+        assert!(mine.contains("Title his") && mine.contains("Title given") && mine.contains("Title soon"));
+        assert!(mine.contains("<em class='ob'>Nicola</em>"), "{mine}");
+        let home = body_of(page(&fixture, "/home"));
+        assert!(home.contains("Title his") && home.contains("Title given"), "{home}");
+        let more = body_of(page(&fixture, "/home?v=more"));
+        assert!(more.contains("2 here \u{b7} 1 on the way"), "{more}");
+        // The others are names: no title, no number.
+        let who = body_of(page(&fixture, "/home?v=who"));
+        assert!(who.contains("<span>2 books on this Kindle</span>"), "{who}");
+        assert!(who.contains("<b>Title given</b> \u{b7} 34%</span><span class='ps'>2 books</span>"), "{who}");
+        for name in ["Nicola", "Serena", "Elmer"] {
+            assert!(
+                who.contains(&format!("<span class='pn'><b>{name}</b></span></span><u>\u{203a}</u>")),
+                "{who}"
+            );
+        }
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_parent_sees_on_a_childs_tab_what_the_child_sees() {
+        let fixture = Fixture::new("child-tab");
+        let books = family_books(&fixture);
+        family(&fixture, None, books);
+        let tab = body_of(page(&fixture, "/home?v=lib&t=5"));
+        assert!(tab.contains("<span>Egon</span><u>2</u>") && tab.contains("<span>Elmer</span><u>2</u>"), "{tab}");
+        assert!(tab.contains("Title his") && tab.contains("Title given") && tab.contains("Title soon"));
+        assert_eq!(hidden_titles(&tab), [""; 0], "{tab}");
+        // On Home nothing has changed: his own, and what is shared.
+        let home = body_of(page(&fixture, "/home"));
+        assert!(home.contains("Title given") && !home.contains("Title his"), "{home}");
+    }
+
+    #[test]
+    fn a_book_folio_said_nothing_about_is_hidden_from_a_child() {
+        let fixture = Fixture::new("child-silent");
+        fixture.book("a", "Alpha.azw3");
+        fixture.book("b", "Beta.azw3");
+        // An older server names no children; the second file has no entry.
+        family(&fixture, None, serde_json::json!({"a": {"reader": "5"}}));
+        home_cache::choose_reader("5");
+        let home = body_of(page(&fixture, "/home"));
+        assert!(home.contains("<h1>No books yet</h1>"), "{home}");
+        assert!(!home.contains("Title a") && !home.contains("Beta"), "{home}");
+        for id in ["a", "b"] {
+            assert!(location(&open(&fixture, id)).contains("&n=unknown"), "{id}");
+        }
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_button_on_an_old_page_does_not_open_a_hidden_book() {
+        let fixture = Fixture::new("child-open");
+        let books = family_books(&fixture);
+        family(&fixture, None, books);
+        home_cache::choose_reader("5");
+        let before = spawns();
+        for id in ["hers", "elmers", "silent", "Stray"] {
+            assert_eq!(
+                location(&open(&fixture, id)),
+                format!("/{TOKEN}/home?v=home&p=2&n=unknown"),
+                "{id}"
+            );
+        }
+        assert_opened_nothing(before);
+        // What suits him opens, whoever it belongs to.
+        for id in ["his", "given"] {
+            assert_eq!(location(&open(&fixture, id)), format!("/{TOKEN}/home"), "{id}");
+        }
+        assert_eq!(spawns(), before + 2);
+        // And in Serena's hands so does her book.
+        home_cache::choose_reader("2");
+        assert_eq!(location(&open(&fixture, "hers")), format!("/{TOKEN}/home"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn leaving_a_childs_profile_asks_for_the_code_and_a_wrong_one_changes_nothing() {
+        let fixture = Fixture::new("child-code");
+        family(&fixture, Some(CODE), serde_json::json!({}));
+        let keypad = format!("/{TOKEN}/home?v=code");
+        let key = |body: &str| location(&respond(&fixture.ctx, &post(&format!("/{TOKEN}/code"), body)));
+        let typed = || body_of(page(&fixture, "/home?v=code")).matches("<i class='on'></i>").count();
+
+        // Into a child's profile there is no code.
+        let who = format!("/{TOKEN}/who");
+        assert_eq!(location(&respond(&fixture.ctx, &post(&who, "id=5"))), format!("/{TOKEN}/home"));
+        let people = body_of(page(&fixture, "/home?v=who"));
+        assert_eq!(people.matches("Asks for the code").count(), 2, "Nicola and Serena: {people}");
+        // Nobody was asked for yet: there is no keypad, and no key counts.
+        assert!(!page(&fixture, "/home?v=code").contains("/code'"));
+        assert_eq!(key("d=4"), format!("/{TOKEN}/home?v=who"));
+
+        assert_eq!(location(&respond(&fixture.ctx, &post(&who, "id=2"))), keypad);
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("5"));
+        let page_of_keys = body_of(page(&fixture, "/home?v=code"));
+        assert!(page_of_keys.contains("<h1>Code for Serena</h1>"), "{page_of_keys}");
+        assert!(page_of_keys.contains("Leaving Egon&#39;s profile needs a code."));
+
+        // Four wrong digits: said so, and all of them gone.
+        for (at, digit) in ["4", "7", "1"].into_iter().enumerate() {
+            assert_eq!(key(&format!("d={digit}")), keypad);
+            assert_eq!(typed(), at + 1);
+        }
+        assert_eq!(key("d=2"), format!("{keypad}&n=wrongcode"));
+        let wrong = page(&fixture, "/home?v=code&n=wrongcode");
+        assert!(wrong.contains("<b>That was not the code.</b>"), "{wrong}");
+        assert_eq!(typed(), 0);
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("5"));
+        assert!(page(&fixture, "/home").contains("<span>Egon</span>"));
+
+        // Clear starts again, and what is no digit counts for nothing.
+        key("d=4");
+        key("d=4");
+        assert_eq!(key("x=1"), keypad);
+        for body in ["", "d=", "d=a", "d=47", "d=-", "d=%D9%A4"] {
+            assert_eq!(key(body), keypad, "{body}");
+            assert_eq!(typed(), 0, "{body}");
+        }
+        // The right code leads to the reader who was asked for.
+        for digit in ["4", "7", "1"] {
+            key(&format!("d={digit}"));
+        }
+        assert_eq!(key("d=1"), format!("/{TOKEN}/home"));
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("2"));
+        // The last digit tapped twice: the second tap finds a grown-up
+        // reading, and ends on their Home like the first.
+        assert_eq!(key("d=1"), format!("/{TOKEN}/home"));
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("2"));
+        assert!(!page(&fixture, "/home?v=code").contains("/code'"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn digits_typed_before_cancel_are_gone_when_a_child_returns_to_the_keypad() {
+        let mut fixture = Fixture::new("child-cancel");
+        with_catalog(&mut fixture);
+        family(&fixture, Some(CODE), serde_json::json!({}));
+        home_cache::choose_reader("5");
+        let key = |body: &str| location(&respond(&fixture.ctx, &post(&format!("/{TOKEN}/code"), body)));
+        respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), "id=1"));
+        // Cancel, the chip, More and the catalog all lead away from it.
+        for elsewhere in ["/home", "/home?v=who", "/home?v=more", "/cat"] {
+            for digit in ["4", "7", "1"] {
+                key(&format!("d={digit}"));
+            }
+            assert_eq!(page(&fixture, "/home?v=code").matches("<i class='on'></i>").count(), 3);
+            page(&fixture, elsewhere);
+            let keypad = page(&fixture, "/home?v=code");
+            assert!(keypad.contains("<h1>Code for Nicola</h1>"), "{elsewhere}");
+            assert!(!keypad.contains("<i class='on'></i>"), "{elsewhere}");
+            // The one digit that was missing opens nothing.
+            assert_eq!(key("d=1"), format!("/{TOKEN}/home?v=code"), "{elsewhere}");
+            assert_eq!(home_cache::chosen_reader().as_deref(), Some("5"), "{elsewhere}");
+            key("x=1");
+        }
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn the_digits_never_appear_in_an_address_nor_the_code_on_a_page() {
+        let fixture = Fixture::new("child-digits");
+        family(&fixture, Some("9038"), serde_json::json!({}));
+        home_cache::choose_reader("5");
+        let mut addresses =
+            vec![location(&respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), "id=1")))];
+        let mut pages = Vec::new();
+        for digit in ["9", "0", "3", "7", "9", "0", "3", "8"] {
+            let answer = respond(&fixture.ctx, &post(&format!("/{TOKEN}/code"), &format!("d={digit}")));
+            addresses.push(location(&answer));
+            pages.push(page(&fixture, "/home?v=code"));
+        }
+        let keypad = format!("/{TOKEN}/home?v=code");
+        let wrong = format!("{keypad}&n=wrongcode");
+        let home = format!("/{TOKEN}/home");
+        let [once, wrong, home] = [&keypad, &wrong, &home];
+        assert_eq!(
+            addresses.iter().collect::<Vec<_>>(),
+            [once, once, once, once, wrong, once, once, once, home]
+        );
+        // Two pages with as many digits typed are the same page, whichever
+        // digits they were.
+        assert_eq!(pages[0], pages[4]);
+        assert_eq!(pages[2], pages[6]);
+        let digest = home_cache::leave_code_digest("9038");
+        assert!(pages.iter().all(|page| !page.contains(&digest) && !page.contains("9038")));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn the_code_route_keeps_the_token_origin_and_type_discipline() {
+        let fixture = Fixture::new("child-code-discipline");
+        family(&fixture, Some(CODE), serde_json::json!({}));
+        home_cache::choose_reader("5");
+        respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), "id=1"));
+        let code = format!("/{TOKEN}/code");
+        for request in [
+            post(&format!("/{}/code", "f".repeat(64)), "d=4"),
+            replacing(post(&code, "d=4"), "host", "evil.example.test"),
+            replacing(post(&code, "d=4"), "origin", "http://evil.example.test"),
+            replacing(post(&code, "d=4"), "content-type", "text/plain"),
+            get(&format!("{code}?d=4")),
+        ] {
+            assert_eq!(respond(&fixture.ctx, &request).to_bytes(), not_found_bytes());
+        }
+        assert!(!page(&fixture, "/home?v=code").contains("<i class='on'></i>"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn another_child_needs_no_code_and_without_one_neither_does_a_grown_up() {
+        let fixture = Fixture::new("child-siblings");
+        let who = |id: &str| {
+            location(&respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), &format!("id={id}"))))
+        };
+        let home = format!("/{TOKEN}/home");
+        family(&fixture, Some(CODE), serde_json::json!({}));
+        assert_eq!(who("5"), home);
+        assert_eq!(who("6"), home);
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("6"));
+
+        // The code is taken away while it is being asked for.
+        assert_eq!(who("1"), format!("{home}?v=code"));
+        family(&fixture, None, serde_json::json!({}));
+        let key = respond(&fixture.ctx, &post(&format!("/{TOKEN}/code"), "d=4"));
+        assert_eq!(location(&key), format!("{home}?v=who"));
+        assert!(!page(&fixture, "/home?v=who").contains("Asks for the code"));
+        assert_eq!(who("1"), home);
+        assert_eq!(home_cache::chosen_reader().as_deref(), Some("1"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_book_a_parent_just_sent_is_not_on_the_childs_home() {
+        let mut fixture = Fixture::new("child-sent");
+        with_catalog(&mut fixture);
+        family(&fixture, None, serde_json::json!({}));
+        let send = || {
+            // The front has named the book to whoever sends it.
+            page(&fixture, "/cat");
+            let sent = respond(&fixture.ctx, &post(&format!("/{TOKEN}/send"), &cat_form(CAT_BOOK)));
+            assert_eq!(location(&sent), format!("/{TOKEN}/cat?k=book:{CAT_BOOK}&n=sent"));
+        };
+        let title = "Cartographer";
+        send();
+        assert!(page(&fixture, "/home?v=more").contains(title));
+        home_cache::choose_reader("5");
+        assert!(page(&fixture, "/home").contains("<h1>No books yet</h1>"));
+        assert!(!page(&fixture, "/home?v=more").contains(title));
+        assert!(!page(&fixture, "/cat").contains("on the way</b>"));
+        // What he sends himself is on its way to him.
+        send();
+        assert!(page(&fixture, "/home").contains("<h1>On the way</h1>"));
+        assert!(page(&fixture, "/home?v=more").contains(title));
+        assert!(page(&fixture, "/cat").contains("<b>1 on the way</b>"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_childs_profile_knows_no_link_of_the_owner_in_either_window() {
+        let x = FakeX::with_browser();
+        let mut fixture = full_fixture("child-links", &x);
+        fixture.config().home_links = vec![
+            HomeLink::plain(1, "Maps", "https://maps.example/"),
+            site(2, "Notes", "https://notes.example/"),
+        ];
+        family(&fixture, None, serde_json::json!({}));
+        let at = |path: &str| respond(&fixture.ctx, &get(&format!("/{TOKEN}{path}")));
+        assert_eq!(at("/site/2").status, 200);
+        assert_eq!(location(&at("/out?l=1")), "https://maps.example/");
+
+        home_cache::choose_reader("5");
+        for path in ["/site/2", "/out?l=1", "/out?l=2"] {
+            page(&fixture, "/home");
+            assert_eq!(at(path).to_bytes(), not_found_bytes(), "{path}");
+            assert_eq!(x.shown(), Some(screen::Bars::Stock), "{path}");
+        }
+        // Nor does the icon of the site bring it back.
+        let opening = respond(&fixture.ctx, &post(&format!("/{TOKEN}/opening"), "l=2"));
+        assert_eq!(opening.to_bytes(), not_found_bytes());
+        for frame in ["full", "stock"] {
+            let more = body_of(page(&fixture, "/home?v=more"));
+            assert_eq!(more.contains("class='fh'"), frame == "full");
+            assert!(!more.contains("<b>Links</b>"), "{more}");
+            assert!(!more.contains("/site/") && !more.contains("/out") && !more.contains("example"), "{more}");
+            fixture.config().fullscreen = false;
+        }
+        assert_eq!(
+            respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2"))).to_bytes(),
+            not_found_bytes()
+        );
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_switch_to_or_from_a_child_is_stored_at_once() {
+        let fixture = Fixture::new("child-wake");
+        family(&fixture, None, serde_json::json!({}));
+        assert!(!fixture.ctx.config.positions);
+        for id in ["5", "1"] {
+            respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), &format!("id={id}")));
+            assert!(signals::take_wake(), "{id}");
+        }
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn without_a_child_among_the_readers_every_page_is_byte_for_byte_the_same() {
+        let mut fixture = Fixture::new("no-child");
+        fixture.config().home_links = vec![HomeLink::plain(1, "Notes", "https://notes.example/")];
+        fixture.book("n1", "n1.azw3");
+        fixture.book("s1", "s1.azw3");
+        fixture.book("sh", "sh.azw3");
+        let paths = [
+            "/home",
+            "/home?v=lib",
+            "/home?v=lib&t=2",
+            "/home?v=lib&t=all&s=title",
+            "/home?v=who",
+            // Neither the keypad nor its answer is there without a child.
+            "/home?v=code",
+            "/home?n=wrongcode",
+        ];
+        let pages = |fixture: &Fixture| -> Vec<String> {
+            let mut pages: Vec<String> = paths.iter().map(|path| page(fixture, path)).collect();
+            let switched = respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), "id=2"));
+            assert_eq!(location(&switched), format!("/{TOKEN}/home"));
+            let code = respond(&fixture.ctx, &post(&format!("/{TOKEN}/code"), "d=4"));
+            assert_eq!(code.to_bytes(), not_found_bytes());
+            pages.extend(paths.iter().map(|path| page(fixture, path)));
+            home_cache::forget_chosen_reader();
+            pages
+        };
+        cache_with(
+            &fixture,
+            &NICOLA_AND_SERENA,
+            &[("n1", Some("1")), ("s1", Some("2")), ("sh", None)],
+        );
+        let before = pages(&fixture);
+        assert_eq!(before[5], before[0]);
+        assert_eq!(before[6], before[0]);
+        // The same Kindle after a pass against a server that knows children,
+        // has none, and still holds a code.
+        let file = home_cache::dir(&fixture.ctx.config).join("library.json");
+        let mut library: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        library["leave_code"] = serde_json::json!(home_cache::leave_code_digest(CODE));
+        for reader in library["readers"].as_array_mut().unwrap() {
+            reader["child"] = serde_json::json!(false);
+        }
+        for (_, book) in library["books"].as_object_mut().unwrap() {
+            book["children"] = serde_json::json!([]);
+        }
+        fs::write(&file, library.to_string()).unwrap();
+        assert_eq!(pages(&fixture), before);
     }
 
     // ---- reader positions ----
@@ -5698,5 +6769,545 @@ mod tests {
         assert_eq!(sidecar_of(&live).as_deref(), Some("Serena"));
         signals::take_wake();
         home_cache::forget_chosen_reader();
+    }
+
+    // ---- the website's page ----
+
+    use crate::krds::{self, samples};
+
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// A Kindle with Nicola's Wharf on it, his sidecar beside it, and Serena
+    /// using it. She left the book at byte 12,000 of 100,000 a day before the
+    /// website's page, ten minutes ago.
+    struct Website {
+        fixture: Fixture,
+        book: PathBuf,
+        /// When she was on the website's page.
+        at: i64,
+    }
+
+    impl Website {
+        fn new(tag: &str) -> Website {
+            let mut fixture = Fixture::new(tag);
+            let book = nicolas_book(&mut fixture, true);
+            let config = fixture.config();
+            config.resume = true;
+            // Nothing listens there: a request ends at once, and the page of
+            // the last pass counts.
+            config.server_url = "http://127.0.0.1:1".into();
+            let mut state = State::read_quiet(&config.state_file).unwrap();
+            state.books.get_mut("n1").unwrap().sha256 = SHA.into();
+            state.save(&config.state_file).unwrap();
+            let website = Website { fixture, book, at: unix_now() - 600 };
+            website.slot(r#"{"version":1,"holder":"1","first":"1","stems":{"2":"Wharf"}}"#);
+            website.she_left(&samples::left_on(12_000, website.at - 86_400), website.at - 86_400);
+            website.says(34_000, true);
+            GOOD_PASS_UNIX.store(unix_now(), Ordering::SeqCst);
+            home_cache::choose_reader("2");
+            website
+        }
+
+        fn slot(&self, json: &str) {
+            let file = positions::slot_file(&self.fixture.ctx.config, "n1").unwrap();
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, json).unwrap();
+        }
+
+        /// Her sidecar, put aside while Nicola's is beside the book.
+        fn she_left(&self, page: &[u8], at: i64) {
+            let dir = aside(&self.fixture, "n1", "2");
+            fs::create_dir_all(&dir).unwrap();
+            for (name, bytes) in [("Wharf.azw3f", page), ("Wharf.azw3r", b"her notes".as_slice())] {
+                fs::write(dir.join(name), bytes).unwrap();
+                let date = std::time::UNIX_EPOCH + Duration::from_secs(at as u64);
+                fs::File::options()
+                    .write(true)
+                    .open(dir.join(name))
+                    .unwrap()
+                    .set_modified(date)
+                    .unwrap();
+            }
+        }
+
+        /// The cache of the last pass: Folio has her at `position`.
+        fn says(&self, position: u64, exact: bool) {
+            let percent = resume::percent(position, 100_000);
+            let library = serde_json::json!({
+                "version": 1,
+                "resume": true,
+                "readers": [{"id": "1", "name": "Nicola"}, {"id": "2", "name": "Serena"}],
+                "default_reader": "1",
+                "books": {"n1": {
+                    "title": "Wharf", "reader": "1",
+                    "readers": {"2": {"progress_percent": 12.0, "last_read_at": self.at - 86_400}},
+                    "resume": {"2": {
+                        "position": position, "length": 100_000, "percent": percent,
+                        "at": self.at, "exact": exact, "sha256": SHA
+                    }}
+                }}
+            });
+            let file = home_cache::dir(&self.fixture.ctx.config).join("library.json");
+            fs::write(file, library.to_string()).unwrap();
+        }
+
+        /// A tap on a button that opens the book, with these fields.
+        fn tap(&self, fields: &str) -> String {
+            let body = format!("id=n1&v=home&p=1{fields}");
+            location(&respond(&self.fixture.ctx, &post(&format!("/{TOKEN}/open"), &body)))
+        }
+
+        /// The button she sees: it said which page of the website it showed.
+        fn said(&self) -> String {
+            format!("&w={}", self.at)
+        }
+
+        /// The page the book opens on for whoever holds it now.
+        fn live(&self) -> Option<u64> {
+            krds::position(&fs::read(sdr::sdr_dir_for(&self.book).join("Wharf.azw3f")).ok()?)
+        }
+
+        fn home(&self) -> String {
+            page(&self.fixture, "/home")
+        }
+    }
+
+    impl Drop for Website {
+        fn drop(&mut self) {
+            signals::take_wake();
+            home_cache::forget_chosen_reader();
+        }
+    }
+
+    fn at_home() -> String {
+        format!("/{TOKEN}/home")
+    }
+
+    fn asked() -> String {
+        format!("/{TOKEN}/home?v=resume&id=n1")
+    }
+
+    #[test]
+    fn a_book_opens_at_the_websites_page_its_button_showed_and_home_leads_back() {
+        let website = Website::new("web-forward");
+        let home = website.home();
+        assert!(home.contains("<b>34%</b> \u{b7} from the website"), "{home}");
+        let field = format!("<input type='hidden' name='w' value='{}'>", website.at);
+        assert_eq!(home.matches(&field).count(), 1);
+
+        let before = spawns();
+        assert_eq!(website.tap(&website.said()), at_home());
+        assert_eq!(spawns(), before + 1, "opened, once");
+        assert_eq!(website.live(), Some(34_000));
+        // Her notes came with her sidecar as they were; his page is aside.
+        let notes = sdr::sdr_dir_for(&website.book).join("Wharf.azw3r");
+        assert_eq!(fs::read(notes).unwrap(), b"her notes");
+        assert_eq!(sidecar_of(&aside(&website.fixture, "n1", "1")).as_deref(), Some("Nicola"));
+
+        // The way back, for a day: a band, a question, the old page.
+        let home = website.home();
+        assert!(home.contains("<b>Opened at 34% from the website.</b>"), "{home}");
+        assert!(home.contains("&amp;id=n1&amp;at=undo'"));
+        assert!(!home.contains("name='w'"), "the website has nothing new to say");
+        let question = page(&website.fixture, "/home?v=resume&id=n1&at=undo");
+        assert!(question.contains("<b>Go back to 12%</b>") && question.contains("<b>Keep 34%</b>"));
+        // Nicola's Home has no such band.
+        home_cache::choose_reader("1");
+        assert!(!website.home().contains("Opened at"));
+        home_cache::choose_reader("2");
+        assert_eq!(website.tap("&at=undo"), at_home());
+        assert_eq!(website.live(), Some(12_000));
+        assert!(!website.home().contains("Opened at"));
+    }
+
+    #[test]
+    fn staying_at_the_websites_page_opens_the_book_and_takes_the_band_away() {
+        let website = Website::new("web-keep");
+        website.tap(&website.said());
+        assert_eq!(website.tap("&at=keep"), at_home());
+        assert_eq!(website.live(), Some(34_000));
+        assert!(!website.home().contains("Opened at"));
+        // With the offer gone an old page's button goes nowhere else.
+        let before = spawns();
+        assert_eq!(website.tap("&at=undo"), format!("/{TOKEN}/home?v=home&p=1&n=noback"));
+        assert_opened_nothing(before);
+        assert_eq!(website.live(), Some(34_000));
+    }
+
+    #[test]
+    fn a_way_back_that_fails_or_comes_too_late_says_nothing_that_the_next_tap_belies() {
+        let website = Website::new("web-no-back");
+        website.tap(&website.said());
+        let before = spawns();
+        let no_back = format!("/{TOKEN}/home?v=home&p=1&n=noback");
+        // The new file has no place to be written.
+        let kept = positions::book_dir(&website.fixture.ctx.config, "n1").unwrap();
+        fs::create_dir(kept.join("2.page")).unwrap();
+        assert_eq!(website.tap("&at=undo"), no_back);
+        // Its day is over.
+        fs::remove_dir(kept.join("2.page")).unwrap();
+        let record = kept.join("resume.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        value["undo"]["2"]["applied"] = serde_json::json!(unix_now() - 86_400);
+        fs::write(&record, value.to_string()).unwrap();
+        assert_eq!(website.tap("&at=undo"), no_back);
+        assert_opened_nothing(before);
+        assert_eq!(website.live(), Some(34_000));
+
+        let home = page(&website.fixture, "/home?n=noback");
+        assert!(home.contains("<b>Could not go back to the old page.</b> That works for 24 hours. The book is as it was."), "{home}");
+        assert!(!home.contains("where the Kindle left it"));
+        assert_eq!(website.tap(""), at_home());
+        assert_eq!(website.live(), Some(34_000), "as it was");
+    }
+
+    #[test]
+    fn a_question_swaps_nothing_and_opens_nothing() {
+        for (doubt, position, exact, said) in [
+            ("the button did not say so", 34_000, true, false),
+            ("the website is behind", 5_000, true, true),
+            ("the page is known only roughly", 34_000, false, true),
+            ("the page is near the end", 97_000, true, true),
+        ] {
+            let website = Website::new("web-ask");
+            website.says(position, exact);
+            let fields = if said { website.said() } else { String::new() };
+            let (files, before) = (tree(&website.fixture.root), spawns());
+            assert_eq!(website.tap(&fields), asked(), "{doubt}");
+            assert_opened_nothing(before);
+            assert_eq!(tree(&website.fixture.root), files, "{doubt}");
+
+            // The page asks; drawing it changes nothing either.
+            let question = page(&website.fixture, "/home?v=resume&id=n1");
+            assert!(question.contains("<h1>Where do you want to continue?</h1>"), "{doubt}: {question}");
+            let kindle = question.find("where you left the Kindle").unwrap();
+            let web = question.find("from the website").unwrap();
+            assert_eq!(kindle < web, position == 5_000, "{doubt}");
+            assert_eq!(tree(&website.fixture.root), files, "{doubt}");
+
+            // Either answer opens the book, at the page it named.
+            let answer = format!("&at=web{}", website.said());
+            assert_eq!(website.tap(&answer), at_home(), "{doubt}");
+            assert_eq!(website.live(), Some(position), "{doubt}");
+        }
+        let website = Website::new("web-ask-kindle");
+        assert_eq!(website.tap(&format!("&at=kindle{}", website.said())), at_home());
+        assert_eq!(website.live(), Some(12_000));
+        assert!(!website.home().contains("Opened at"), "nothing was changed");
+    }
+
+    #[test]
+    fn an_answer_about_a_page_that_is_no_longer_the_websites_is_asked_again() {
+        let website = Website::new("web-stale-answer");
+        let before = spawns();
+        assert_eq!(website.tap(&format!("&at=web&w={}", website.at - 60)), asked());
+        assert_opened_nothing(before);
+        // And without any page there the book does not open somewhere else.
+        cache_with(&website.fixture, &NICOLA_AND_SERENA, &[("n1", Some("1"))]);
+        assert_eq!(
+            website.tap(&format!("&at=web{}", website.said())),
+            format!("/{TOKEN}/home?v=home&p=1&n=noresume")
+        );
+        assert_opened_nothing(before);
+        // An unknown answer is none.
+        assert_eq!(website.tap("&at=elsewhere"), at_home());
+        assert_eq!(website.live(), Some(12_000));
+    }
+
+    #[test]
+    fn a_reader_who_has_not_opened_the_book_here_starts_at_the_websites_page() {
+        let website = Website::new("web-new");
+        fs::remove_dir_all(aside(&website.fixture, "n1", "2")).unwrap();
+        assert_eq!(website.tap(""), at_home());
+        let file = sdr::sdr_dir_for(&website.book).join("Wharf.azw3f");
+        assert_eq!(fs::read(file).unwrap(), krds::first(34_000, website.at));
+    }
+
+    #[test]
+    fn a_book_opens_as_ever_when_the_kindle_has_the_page_or_nothing_can_be_compared() {
+        let day = 86_400;
+        for case in [
+            "nobody left it on the website",
+            "the same page",
+            "read later on the Kindle",
+            "a position file in an unknown form",
+            "a sidecar without a position file",
+            "a page for another file",
+            "the clocks do not agree",
+        ] {
+            let website = Website::new("web-as-ever");
+            let at = website.at;
+            let library = home_cache::dir(&website.fixture.ctx.config).join("library.json");
+            let replace = |from: &str, to: &str| {
+                let text = fs::read_to_string(&library).unwrap();
+                assert!(text.contains(from), "{from} in {text}");
+                fs::write(&library, text.replace(from, to)).unwrap();
+            };
+            let mut page = samples::left_on(12_000, at - day);
+            match case {
+                "nobody left it on the website" => {
+                    cache_with(&website.fixture, &NICOLA_AND_SERENA, &[("n1", Some("1"))]);
+                }
+                "the same page" => website.says(13_400, true),
+                "read later on the Kindle" => {
+                    page = samples::left_on(12_000, at + 60);
+                    website.she_left(&page, at + 60);
+                }
+                "a position file in an unknown form" => {
+                    page = samples::with_texts("12000", "somewhere", 0);
+                    website.she_left(&page, at - day);
+                }
+                "a sidecar without a position file" => {
+                    fs::remove_file(aside(&website.fixture, "n1", "2").join("Wharf.azw3f")).unwrap();
+                }
+                "a page for another file" => replace(SHA, &"b".repeat(64)),
+                _ => replace("\"resume\":true", "\"resume\":false"),
+            }
+            assert!(!website.home().contains("from the website"), "{case}");
+            let before = spawns();
+            assert_eq!(website.tap(&website.said()), at_home(), "{case}");
+            assert_eq!(spawns(), before + 1, "{case}");
+            let live = fs::read(sdr::sdr_dir_for(&website.book).join("Wharf.azw3f")).ok();
+            let expected = (case != "a sidecar without a position file").then_some(page);
+            assert_eq!(live, expected, "{case}");
+            assert!(!website.home().contains("Opened at"), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_book_that_cannot_be_put_on_its_page_is_not_opened_and_the_page_says_why() {
+        let mut website = Website::new("web-refuse");
+        // She holds the book already, so no swap stands in front of the write.
+        website.tap("&at=kindle");
+        let before = spawns();
+        let answer = |notice: &str| format!("/{TOKEN}/home?v=home&p=1&n={notice}");
+
+        website.fixture.ctx.swap.foreground = Some(Arc::new(|| Some(lipc::APP_READER.to_string())));
+        assert_eq!(website.tap(&website.said()), answer("saving"));
+        website.fixture.ctx.swap = swap_options(&website.fixture.root);
+
+        // The copy of the old file has no place to go.
+        let kept = positions::book_dir(&website.fixture.ctx.config, "n1").unwrap();
+        fs::write(kept.join("2.before"), b"in the way").unwrap();
+        assert_eq!(website.tap(&website.said()), answer("noresume"));
+        assert_opened_nothing(before);
+        assert_eq!(website.live(), Some(12_000));
+        let home = page(&website.fixture, "/home?n=noresume");
+        assert!(home.contains("<b>The page could not be set.</b>"), "{home}");
+        assert!(!home.contains("from the website"), "the offer is not made again");
+        // The next tap opens it where the Kindle left it.
+        assert_eq!(website.tap(&website.said()), at_home());
+        assert_eq!(website.live(), Some(12_000));
+
+        // A slot nobody can read stops the book, as it does without all this.
+        website.slot(r#"{"version":2,"holder":"2"}"#);
+        assert_eq!(website.tap(&website.said()), answer("noswap"));
+    }
+
+    /// A Folio that answers every request with `body` (nothing at all: with
+    /// `None`), and how many requests came.
+    fn folio(body: Option<String>) -> (String, Arc<AtomicU32>) {
+        folio_during(body, || ())
+    }
+
+    /// [`folio`], with something else going on while the request waits.
+    fn folio_during(
+        body: Option<String>,
+        meanwhile: impl Fn() + Send + 'static,
+    ) -> (String, Arc<AtomicU32>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                assert!(head.starts_with("get /api/v1/books/n1/resume "), "{head}");
+                assert!(head.contains("x-reader-id: 2"), "{head}");
+                meanwhile();
+                seen.fetch_add(1, Ordering::SeqCst);
+                match &body {
+                    Some(body) => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    None => open.push(stream),
+                }
+            }
+        });
+        (url, count)
+    }
+
+    #[test]
+    fn a_tap_asks_folio_for_the_newest_page_and_an_answer_keeps_for_a_minute() {
+        let mut website = Website::new("web-newest");
+        let newest = website.at + 300;
+        let (url, asks) = folio(Some(format!(
+            r#"{{"ok":true,"v":1,"resume":{{"position":48000,"length":100000,"percent":48.0,
+                "at":{newest},"exact":true,"sha256":"{SHA}"}}}}"#
+        )));
+        website.fixture.config().server_url = url;
+        // She read on since the last pass: the button still says 34%, so the
+        // book does not open at 48% without a word.
+        GOOD_PASS_UNIX.store(unix_now() - 300, Ordering::SeqCst);
+        assert_eq!(website.tap(&website.said()), asked());
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+        assert!(page(&website.fixture, "/home?v=resume&id=n1").contains("<b>48%</b>"));
+        // Home knows it by now, and its button opens the book there.
+        assert!(website.home().contains("<b>48%</b> \u{b7} from the website"));
+        assert_eq!(website.tap(&format!("&w={newest}")), at_home());
+        assert_eq!(website.live(), Some(48_000));
+        assert_eq!(asks.load(Ordering::SeqCst), 1, "one question a minute");
+    }
+
+    #[test]
+    fn a_sync_right_before_the_tap_does_not_count_as_folios_newest_word() {
+        let mut website = Website::new("web-just-synced");
+        let (url, asks) = folio(Some(format!(
+            r#"{{"ok":true,"v":1,"resume":{{"position":48000,"length":100000,"percent":48.0,
+                "at":{},"exact":true,"sha256":"{SHA}"}}}}"#,
+            website.at
+        )));
+        website.fixture.config().server_url = url;
+        // Her name on the People page started a sync, and Folio had not found
+        // her page in the Kindle's file yet.
+        let library = home_cache::dir(&website.fixture.ctx.config).join("library.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&library).unwrap()).unwrap();
+        value["books"]["n1"].as_object_mut().unwrap().remove("resume");
+        fs::write(&library, value.to_string()).unwrap();
+        assert!(!website.home().contains("from the website"));
+
+        assert_eq!(website.tap(""), asked());
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+        // Another such sync while she reads the question changes nothing.
+        GOOD_PASS_UNIX.store(unix_now() + 1, Ordering::SeqCst);
+        assert!(page(&website.fixture, "/home?v=resume&id=n1").contains("<b>48%</b>"));
+        assert_eq!(website.tap(&format!("&at=web{}", website.said())), at_home());
+        assert_eq!(website.live(), Some(48_000));
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_file_that_goes_or_changes_while_folio_is_asked_swaps_nothing_and_opens_nothing() {
+        for case in ["renamed", "renamed, state not saved yet", "removed", "another version"] {
+            let mut website = Website::new("web-meanwhile");
+            let config = website.fixture.ctx.config.clone();
+            let (old, new) = (website.book.clone(), website.book.with_file_name("New.azw3"));
+            let to = new.clone();
+            let (url, asks) = folio_during(Some(r#"{"ok":true,"v":1,"resume":null}"#.into()), move || {
+                let mut state = State::read_quiet(&config.state_file).unwrap();
+                let book = state.books.get_mut("n1").unwrap();
+                match case {
+                    "removed" => {
+                        fs::remove_file(&old).unwrap();
+                        fs::remove_dir_all(sdr::sdr_dir_for(&old)).unwrap();
+                        state.books.remove("n1");
+                    }
+                    "another version" => book.sha256 = "b".repeat(64),
+                    _ => {
+                        fs::rename(&old, &to).unwrap();
+                        fs::rename(sdr::sdr_dir_for(&old), sdr::sdr_dir_for(&to)).unwrap();
+                        book.path = to.clone();
+                    }
+                }
+                if case != "renamed, state not saved yet" {
+                    state.save(&config.state_file).unwrap();
+                }
+            });
+            website.fixture.config().server_url = url;
+            let slot = positions::slot_file(&website.fixture.ctx.config, "n1").unwrap();
+            let held = fs::read(&slot).unwrap();
+
+            let before = spawns();
+            assert_eq!(website.tap(""), format!("/{TOKEN}/home?v=home&p=1&n=saving"), "{case}");
+            assert_eq!(asks.load(Ordering::SeqCst), 1, "{case}");
+            assert_opened_nothing(before);
+            assert_eq!(fs::read(&slot).unwrap(), held, "{case}: Nicola still holds it");
+            assert!(aside(&website.fixture, "n1", "2").exists(), "{case}");
+            if case.starts_with("renamed") {
+                assert!(!sdr::sdr_dir_for(&website.book).exists(), "{case}");
+                assert_eq!(sidecar_of(&sdr::sdr_dir_for(&new)).as_deref(), Some("Nicola"), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_costs_two_seconds_and_opens_the_cached_place() {
+        let mut website = Website::new("web-silent");
+        let (url, asks) = folio(None);
+        website.fixture.config().server_url = url;
+        GOOD_PASS_UNIX.store(unix_now() - 300, Ordering::SeqCst);
+        let began = Instant::now();
+        assert_eq!(website.tap(&website.said()), at_home());
+        let waited = began.elapsed();
+        assert!((1900..4000).contains(&waited.as_millis()), "{waited:?}");
+        assert_eq!(website.live(), Some(34_000));
+        // Not a second time within the minute.
+        let began = Instant::now();
+        assert_eq!(website.tap(""), at_home());
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn with_resume_off_the_websites_page_changes_no_page_no_file_and_asks_nobody() {
+        let mut website = Website::new("web-off");
+        website.fixture.config().resume = false;
+        GOOD_PASS_UNIX.store(0, Ordering::SeqCst);
+        let offered = website.home();
+        assert!(!offered.contains("website") && !offered.contains("name='w'"), "{offered}");
+        for old in ["/home?v=resume&id=n1", "/home?v=resume&id=n1&at=undo", "/home?n=noresume", "/home?n=noback"] {
+            assert_eq!(page(&website.fixture, old), offered, "{old}");
+        }
+        // The same cache without a word of the website draws the same page.
+        let library = home_cache::dir(&website.fixture.ctx.config).join("library.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&library).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("resume");
+        value["books"]["n1"].as_object_mut().unwrap().remove("resume");
+        fs::write(&library, value.to_string()).unwrap();
+        assert_eq!(website.home(), offered);
+
+        website.says(34_000, true);
+        assert_eq!(website.tap(&format!("&at=web{}", website.said())), at_home());
+        assert_eq!(website.live(), Some(12_000));
+        let kept = positions::book_dir(&website.fixture.ctx.config, "n1").unwrap();
+        let mut names: Vec<String> = fs::read_dir(kept)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["1", "slot.json"], "a swap, and nothing else");
+    }
+
+    #[test]
+    fn the_status_says_whether_the_websites_page_is_used_and_what_it_lacks() {
+        let mut website = Website::new("web-status");
+        assert_eq!(
+            resume_text(&website.fixture.ctx.config),
+            (false, "in force; 1 book(s) with a page on the website".into())
+        );
+        let library = home_cache::dir(&website.fixture.ctx.config).join("library.json");
+        let text = fs::read_to_string(&library).unwrap();
+        fs::write(&library, text.replace("\"resume\":true", "\"resume\":false")).unwrap();
+        let (warn, text) = resume_text(&website.fixture.ctx.config);
+        assert!(warn && text.contains("the clock was more than 120 s off"), "{text}");
+        website.fixture.config().positions = false;
+        let (warn, text) = resume_text(&website.fixture.ctx.config);
+        assert!(warn && text.contains("needs POSITIONS=1"), "{text}");
+        website.fixture.config().resume = false;
+        assert_eq!(resume_text(&website.fixture.ctx.config), (false, "off (RESUME=0)".into()));
     }
 }

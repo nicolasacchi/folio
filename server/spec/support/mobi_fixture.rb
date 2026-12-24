@@ -113,38 +113,74 @@ module MobiFixture
   # compressed and/or with trailing entries appended, as needed) — the
   # spec builds those explicitly so it controls exactly what's being
   # exercised; this just assembles the PalmDB container and a MOBI
-  # header (with a real header length, so `extra_flags` lands at the
-  # right offset) around them.
-  def build_with_text(text_records:, text_length:, compression: 2, extra_flags: 0, mobi_header_length: 264)
-    palmdoc_header = [ compression, 0, text_length, text_records.size, 4096, 0, 0 ].pack("nnNnnnn")
-    mobi_header = "MOBI" + [ mobi_header_length ].pack("N") + ("\x00" * (mobi_header_length - 8))
-    if mobi_header_length >= 0xF2 + 2
-      mobi_header = mobi_header.dup
-      mobi_header[0xF2, 2] = [ extra_flags ].pack("n")
-    end
-
-    record0 = palmdoc_header + mobi_header
-    records = [ record0 ] + text_records
-
-    header = "spec-rawtext".ljust(32, "\x00")
-    header += [ 0, 0 ].pack("nn") + ([ 0 ] * 6).pack("N6")
-    header += "BOOK" + "MOBI" + [ 0, 0 ].pack("NN")
-    header += [ records.size ].pack("n")
-
-    offset = header.bytesize + records.size * 8 + 2
-    entries = +""
-    records.each do |record|
-      entries << [ offset, 0 ].pack("NN")
-      offset += record.bytesize
-    end
-
-    header + entries + "\x00\x00" + records.join
+  # header around them.
+  def build_with_text(text_records:, text_length:, **header)
+    palm_db([ text_header(text_length: text_length, text_record_count: text_records.size, **header) ] + text_records)
   end
 
   def write_with_text(path, **kwargs)
     FileUtils.mkdir_p(File.dirname(path))
     File.binwrite(path, build_with_text(**kwargs))
     path
+  end
+
+  # A file whose KF8 half holds the markup +kf8+ followed by a second flow
+  # (+styles+), as calibre makes one: behind the MOBI6 half +mobi6+ in a
+  # joint file, or on its own (an AZW3) with +mobi6+ nil. Both texts are
+  # stored uncompressed in records of 4096 bytes.
+  def build_with_halves(kf8:, mobi6: nil, styles: "p { margin: 0 }")
+    raw = kf8.b + styles.b
+    kf8_text = raw.scan(/.{1,4096}/mn)
+    fdst = "FDST" + [ 12, 2, 0, kf8.bytesize, kf8.bytesize, raw.bytesize ].pack("N6")
+    kf8_half = [
+      text_header(text_length: raw.bytesize, text_record_count: kf8_text.size, compression: 1, version: 8,
+                  fdst: kf8_text.size + 1),
+      *kf8_text, fdst
+    ]
+    return palm_db(kf8_half) unless mobi6
+
+    mobi6_text = mobi6.b.scan(/.{1,4096}/mn)
+    boundary = mobi6_text.size + 2 # after the MOBI6 header, its text and the BOUNDARY record
+    mobi6_header = text_header(text_length: mobi6.bytesize, text_record_count: mobi6_text.size, compression: 1,
+                               exth: { 121 => [ boundary ].pack("N") })
+    palm_db([ mobi6_header, *mobi6_text, "BOUNDARY", *kf8_half ])
+  end
+
+  def write_with_halves(path, **kwargs)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.binwrite(path, build_with_halves(**kwargs))
+    path
+  end
+
+  # The header record of a text. Field offsets count from the start of the
+  # record: 36 the version, 0xC0 the record that lists a KF8 text's flows
+  # (counted from this header), 0xF2 the flags of the trailing entries.
+  def text_header(text_length:, text_record_count:, compression: 2, extra_flags: 0, mobi_header_length: 264,
+                  version: 6, fdst: nil, exth: {})
+    record = [ compression, 0, text_length, text_record_count, 4096, 0, 0 ].pack("nnNnnnn")
+    record << "MOBI".b << [ mobi_header_length ].pack("N") << ("\x00".b * (mobi_header_length - 8))
+    record[36, 4] = [ version ].pack("N")
+    record[0xC0, 8] = [ fdst, 2 ].pack("NN") if fdst
+    record[0xF2, 2] = [ extra_flags ].pack("n") if mobi_header_length >= 0xE4
+    return record if exth.empty?
+
+    exth_records = exth.map { |type, value| [ type, value.bytesize + 8, value ].pack("NNa*") }.join
+    record << "EXTH".b << [ exth_block_length(exth_records), exth.size ].pack("NN") << exth_records
+  end
+
+  # The PalmDB container around +records+.
+  def palm_db(records)
+    header = "spec-text".ljust(32, "\x00").b
+    header << [ 0, 0 ].pack("nn") << ([ 0 ] * 6).pack("N6")
+    header << "BOOK" << "MOBI" << [ 0, 0 ].pack("NN")
+    header << [ records.size ].pack("n")
+
+    offset = header.bytesize + records.size * 8 + 2
+    records.each do |record|
+      header << [ offset, 0 ].pack("NN")
+      offset += record.bytesize
+    end
+    header << "\x00\x00" << records.map(&:b).join
   end
 
   # A single-byte backward vint encoding a trailing entry of total size

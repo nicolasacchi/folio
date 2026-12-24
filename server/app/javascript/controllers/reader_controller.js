@@ -2728,10 +2728,10 @@ export default class extends Controller {
   // (flushPosition(), above) as plain rendered-text snippets anchored at
   // the relocate event's own `range` — foliate-js's "visible range", i.e.
   // this page's/viewport's start (see paginator.js's #getVisibleRange).
-  // Server-side, Reader::Anchor.locate() re-normalizes whatever we send
-  // (strip tags, decode entities, collapse whitespace) to resolve a raw
-  // byte offset in the Kindle's own MOBI text stream for write-back (see
-  // KindleWritebackJob) — so this only needs a best-effort, *bounded* walk
+  // Server-side, Reader::Anchor.locate() compares letters and digits only,
+  // to resolve a raw byte offset in the text of the Kindle's own file, for
+  // write-back (KindleWritebackJob) and for a Kindle that opens the book at
+  // this page (Reader::WebPlace) — so this only needs a best-effort, *bounded* walk
   // of the rendered DOM text near that point, not anything byte-precise.
   buildPositionContext(range) {
     if (!range?.startContainer) return {}

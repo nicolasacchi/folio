@@ -40,7 +40,7 @@ RSpec.describe "API v1 manifest (Folio Home fields)", type: :request do
     expect(response.parsed_body["version"]).to eq(4)
   end
 
-  it "gives every item a home object with exactly the five members, and readers while Reader profiles is on" do
+  it "gives every item a home object with exactly the five members, and readers and children while Reader profiles is on" do
     other = create(:book, title: "Other")
     create(:book_file, :on_disk, book: other, format: "azw3")
     create(:delivery, book: other, device: device)
@@ -50,7 +50,7 @@ RSpec.describe "API v1 manifest (Folio Home fields)", type: :request do
     list.each do |item|
       expect(item["home"]).to be_a(Hash)
       expect(item["home"].keys).to contain_exactly("progress_percent", "last_read_at", "cover", "cover_large", "reader",
-                                                   "readers")
+                                                   "readers", "children")
     end
 
     device.update!(reader_profiles: false)

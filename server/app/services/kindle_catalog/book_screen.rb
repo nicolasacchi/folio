@@ -6,12 +6,13 @@ module KindleCatalog
   module BookScreen
     module_function
 
-    # reader: the user the Kindle says is using it, or nil. Only then does the
-    # page say whose the book is (`reader`) and offer to make it theirs
+    # audience: who is using the Kindle. Only for a reader does the page say
+    # whose the book is (`reader`) and offer to make it theirs
     # (`delivery.can_claim`); for nobody both keys are there and say nothing.
     # size: a PageSize, which says how much of the description is sent.
-    def call(device, public_id, reader, size)
-      book = Book.includes(:book_files, :conversions).find_by(public_id: public_id)
+    def call(device, public_id, audience, size)
+      reader = audience.reader
+      book = audience.books.includes(:book_files, :conversions).find_by(public_id: public_id)
       raise NotFound unless book
 
       delivery = device.deliveries.active.includes(:owner).find_by(book_id: book.id)
@@ -21,7 +22,7 @@ module KindleCatalog
                blurb: Text.plain(book.description, size.blurb), cover: cover(book),
                delivery: status.to_delivery.merge(can_claim: claimable?(delivery, reader)),
                device: { paused: device.paused?, removals: boolean_or_nil(device.reported_removals) },
-               reader: owner(delivery, reader), links: links(book, device))
+               reader: owner(delivery, reader), links: links(book, device, audience))
     end
 
     # "Make it mine": the book is on its way to or on this Kindle, and is
@@ -55,15 +56,15 @@ module KindleCatalog
       Library::HomeCovers.summary(book)
     end
 
-    def links(book, device)
+    def links(book, device, audience)
       list = []
       if book.series.present?
-        count = Book.where(series: book.series).count
+        count = audience.books.where(series: book.series).count
         list << { k: "ser:#{Keys.digest("series", book.series)}", label: "More in this series (#{count})" }
       end
       list << { k: "author:#{Keys.digest("author", book.author)}", label: "More by this author" } if book.author.present?
       if device.catalog_notes?
-        notes = Notes.scope(book).count
+        notes = Notes.scope(audience, book).count
         list << { k: "notes:#{book.public_id}", label: "Notes (#{notes})" } if notes.positive?
       end
       list.first(3)

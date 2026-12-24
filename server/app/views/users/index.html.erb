@@ -3,13 +3,19 @@
 <p class="kicker">Access</p>
 <h1 class="page-title">Users</h1>
 <p class="muted small">
-  Everyone here can sign in to the library, and is a reader: once signed in,
-  anyone can switch to any other reader from the menu in the header, with no
-  password in between. The name is what a reader is called here and on the
-  Kindle; the email is only for signing in. Admins manage users and see
+  Everyone here but a child can sign in to the library, and is a reader: once
+  signed in, anyone can switch to any other reader from the menu in the header,
+  with no password in between. The name is what a reader is called here and on
+  the Kindle; the email is only for signing in. Admins manage users and see
   this page. Leave the password blank when adding someone to get a
   generated one (shown once). Because a session can be any reader, removing
   a user or changing a password signs out everyone but you.
+</p>
+<p class="muted small">
+  A <em>child</em> reads on the Kindle, where the catalog shows them only the
+  books of the categories you choose, the books you add on a book's page and
+  the ones sent to them. They cannot sign in here, and marking somebody as a
+  child signs out everyone but you.
 </p>
 
 <% if @generated_password.present? %>
@@ -35,6 +41,7 @@
     <span class="grow">
       <b><%= user.name %></b>
       <% if user.admin? %><span class="stamp stamp--ready">admin</span><% end %>
+      <% if user.child? %><span class="stamp">child</span><% end %>
       <% if user == Current.user %><span class="stamp">you</span><% end %>
       <br>
       <span class="small muted">
@@ -53,8 +60,28 @@
         <label class="small muted">
           <%= form.check_box :admin, id: dom_id(user, :admin) %> admin
         </label>
+        <label class="small muted">
+          <%= form.check_box :child, id: dom_id(user, :child) %> child
+        </label>
       <% end %>
       <%= form.submit "Save", class: "btn btn--quiet" %>
+      <% if user.child? && user != Current.user %>
+        <details class="child-shelves small">
+          <summary>What <%= user.name %> sees</summary>
+          <%# The blank one is what is sent when every box is off: only the
+              books a parent added. %>
+          <%= hidden_field_tag "user[child_categories][]", "", id: nil %>
+          <% child_category_options(user).each do |key, label, count| %>
+            <label class="small muted">
+              <%= check_box_tag "user[child_categories][]", key, user.child_categories.include?(key),
+                    id: dom_id(user, "category_#{key.tr("/", "_")}") %>
+              <%= label %> (<%= number_with_delimiter(count) %>)
+            </label>
+          <% end %>
+          <%= link_to "See #{user.name}'s catalog (#{pluralize(number_with_delimiter(ChildCatalog.books(user).count), "book")})",
+                root_path(child: user.id) %>
+        </details>
+      <% end %>
     <% end %>
 
     <% unless user == Current.user %>
@@ -73,6 +100,7 @@
   <%= form.label :password, "Password (blank = generate)" %>
   <%= form.password_field :password, autocomplete: "new-password" %>
   <label class="small muted"><%= form.check_box :admin %> admin</label>
+  <label class="small muted"><%= form.check_box :child %> child</label>
   <div class="actions">
     <%= form.submit "Add user", class: "btn btn--primary" %>
   </div>
