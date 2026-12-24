@@ -416,15 +416,19 @@ fn out_response(ctx: &Ctx, query: &str) -> Response {
 }
 
 /// `GET /site/<n>`: the page around `HOME_LINK_n`, for a link that
-/// `FULLSCREEN_LINKS` names; the uniform 404 for every other, and for every
-/// one while a child is reading. A window that keeps the browser's bars has
-/// no use for a second header: there the same address leads to the site
+/// `FULLSCREEN_LINKS` names; the uniform 404 for every other. While a child
+/// is reading it leads to their Home: the icon in the Kindle's library is
+/// there for whoever holds the Kindle. A window that keeps the browser's bars
+/// has no use for a second header: there the same address leads to the site
 /// itself, so the icon of a link works also with full screen off, on a paused
 /// device and when the X server does not answer.
 fn site_response(ctx: &Ctx, number: &str) -> Response {
-    let Some(link) = site_for(ctx, Some(number)) else {
+    let Some(link) = site_link(&ctx.config, Some(number)) else {
         return reject("route");
     };
+    if child_reads(&ctx.config) {
+        return Response::see_other(format!("/{}/home", ctx.token));
+    }
     let wish = Wish {
         target: Target::Site(link.number),
         ..Wish::default()
@@ -982,15 +986,19 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
             }
         }
         // `kindled home open`, right before it starts the browser; with `l`
-        // for the site of that link.
+        // for the site of that link, which is Home while a child is reading.
         (Method::Post, ["opening"]) if screen::enabled(&ctx.config) => {
             match post_form(request, ctx.port) {
                 Ok(form) => {
                     let target = match form.get("l") {
                         None => Some(Target::Home),
-                        number => {
-                            site_for(ctx, number).map(|link| Target::Site(link.number))
-                        }
+                        number => site_link(&ctx.config, number).map(|link| {
+                            if child_reads(&ctx.config) {
+                                Target::Home
+                            } else {
+                                Target::Site(link.number)
+                            }
+                        }),
                     };
                     match target {
                         Some(target) => {
@@ -5957,14 +5965,20 @@ mod tests {
         assert_eq!(location(&at("/out?l=1")), "https://maps.example/");
 
         home_cache::choose_reader("5");
-        for path in ["/site/2", "/out?l=1", "/out?l=2"] {
+        for path in ["/site/1", "/site/3", "/out?l=1", "/out?l=2"] {
             page(&fixture, "/home");
             assert_eq!(at(path).to_bytes(), not_found_bytes(), "{path}");
             assert_eq!(x.shown(), Some(screen::Bars::Stock), "{path}");
         }
-        // Nor does the icon of the site bring it back.
-        let opening = respond(&fixture.ctx, &post(&format!("/{TOKEN}/opening"), "l=2"));
-        assert_eq!(opening.to_bytes(), not_found_bytes());
+        // The icon of the site leads to the child's own Home.
+        let icon = || respond(&fixture.ctx, &post(&format!("/{TOKEN}/opening"), "l=2"));
+        assert_eq!(icon().status, 204);
+        assert_eq!(fixture.ctx.bars.expected(), Some(Target::Home));
+        assert_eq!(location(&at("/site/2")), format!("/{TOKEN}/home"));
+        page(&fixture, "/home");
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        let unknown = respond(&fixture.ctx, &post(&format!("/{TOKEN}/opening"), "l=1"));
+        assert_eq!(unknown.to_bytes(), not_found_bytes());
         for frame in ["full", "stock"] {
             let more = body_of(page(&fixture, "/home?v=more"));
             assert_eq!(more.contains("class='fh'"), frame == "full");
@@ -5972,10 +5986,8 @@ mod tests {
             assert!(!more.contains("/site/") && !more.contains("/out") && !more.contains("example"), "{more}");
             fixture.config().fullscreen = false;
         }
-        assert_eq!(
-            respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2"))).to_bytes(),
-            not_found_bytes()
-        );
+        let stock = respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2")));
+        assert_eq!(location(&stock), format!("/{TOKEN}/home"));
         home_cache::forget_chosen_reader();
     }
 

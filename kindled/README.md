@@ -695,7 +695,7 @@ alone, without books or numbers. Notes lists only what the child marked. A child
 can send themselves books from their catalog, under the same limits as everybody.
 
 **Links are hidden.** While a child is reading, More has none of your links, and
-a [site in full screen](#sites-in-full-screen) is *Not found*, from its icon too.
+the icon of a [site in full screen](#sites-in-full-screen) opens the child's Home.
 
 **Leaving.** The Kindle goes from a child to a grown-up with one tap, or, when a
 code is set for this Kindle on its page in Folio, after its four digits. Between
@@ -1101,9 +1101,10 @@ Tests do not say what a Kindle does. This does.
 | full screen: a browser that was not running, 4 times from the Kindle's home screen and 10 times through the library icon, always ending on Home in full screen; in some of them another site or Amazon's bookmarks showed first, for two or three seconds | the same |
 | full screen: the bars coming back when the Kindle's settings are opened, after a look-up from inside a book (within about 5 seconds), with `PAUSE`, after `kindled stop`, after `kill -9` (within 3 seconds) and by `kindled screen-guard < /dev/null`; a book closing onto the Kindle's library after a stop; `FULLSCREEN=0` | the same |
 | a site in full screen, with a public test site: its icon (5 starts out of 5 with no browser running), the handle, the label, *‹ Folio*, *Close*, the bars after the Kindle's settings and with `PAUSE`, Folio Home after a book, sleep and wake, `kill -9`; `doctor --online` for a site that allows the frame and one that forbids it | the same |
+| kb in full screen: its lists, a document read page by page and opened again at the same page, a comment written with the keyboard, the text size it keeps in a cookie | the same, and in kb |
 | `RESUME=1`, with two readers and two books: a book opening at the very line that was first on the website's page, three times; a book never opened here; the question a few seconds after reading on the website; going back, with highlights and a note unharmed; two readers in turn; the question when the website is behind; a book removed and delivered again with the pages and highlights of both its readers; the website's place arriving with nobody touching the Kindle | on the screen, and in the files |
 | `REMOVALS=1`: a book taken off by Folio, not within five minutes of being read | in the log and the files |
-| a child's profile: Home, the Library, *Who's reading?*, More and the catalog; a grown-up's book neither found nor opened, a site *Not found*; the code, wrong and right, with three taps half a second apart; the pages from before once the child is no longer marked | the same |
+| a child's profile, also without books: Home, the Library, *Who's reading?*, More and the catalog; a grown-up's book neither found nor opened; the icon of a site opening the child's Home; the code, wrong and right, with three taps half a second apart; the pages from before once the child is no longer marked | the same |
 
 | Not tried on it yet, or not recorded | Runbook |
 | --- | --- |
@@ -1111,10 +1112,9 @@ Tests do not say what a Kindle does. This does.
 | `REMOVALS=1`: free space running low | stage 7 |
 | a restart of the Kindle, and the boot job | stage 9 |
 | removing a book from the catalog; the catalog offline | stage 11, C7 and C10 |
-| a reader with no books | stage 12, P5 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
 | full screen after a restart of the Kindle | stage 14, F10 |
-| a site in full screen: kb itself in the frame, a comment and a cookie there, Wi-Fi off, a real finger | stage 15, L4 and L7 |
+| a site in full screen: Wi-Fi off, a real finger | stage 15, L4 and L7 |
 | `RESUME=1` without Wi-Fi | stage 16, R6 |
 | a child's profile without a network, and a restart then | stage 17, K4 |
 | battery use over weeks | R11, C12, P9, S10 |
