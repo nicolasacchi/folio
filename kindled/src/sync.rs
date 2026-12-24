@@ -1572,6 +1572,12 @@ fn still_there(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// No sidecar at `path`: nothing at all, or the empty folder the Kindle's
+/// indexer makes beside a book.
+fn no_sidecar(path: &Path) -> bool {
+    !still_there(path) || sdr::is_empty_dir(path)
+}
+
 /// Delete a book (plus sidecar and any installed thumbnail) at the
 /// server's request, then ack so the delivery row is closed out. Newer
 /// local reading state is pushed first — finishing position survives the
@@ -2331,7 +2337,7 @@ pub fn restore_plan(
     let Some(seen) = positions::current(config, &item.id) else {
         return Vec::new();
     };
-    let missing = !still_there(&sdr::sdr_dir_for(destination))
+    let missing = no_sidecar(&sdr::sdr_dir_for(destination))
         && goes_along(config, book, destination).is_none();
     let known = |id: &str| readers.iter().any(|reader| reader.id == id);
     let whole = |summary: &api::ReadingStateSummary, reader: Option<&str>, live: bool| Restore {
@@ -2364,7 +2370,7 @@ pub fn restore_plan(
         if id == holder {
             missing
         } else {
-            positions::stash_dir(config, &item.id, id).is_some_and(|dir| !still_there(&dir))
+            positions::stash_dir(config, &item.id, id).is_some_and(|dir| no_sidecar(&dir))
         }
     };
     theirs
@@ -2445,7 +2451,7 @@ fn copy_along(
         return Err(failed("the book was opened by another reader just now"));
     }
     let budget = unpack_budget(config).unwrap_or(0);
-    let backup = sdr::unpack_prepared(&bundle, &new, budget, &|files| {
+    let backup = sdr::unpack_prepared(&bundle, &new, &new, budget, &|files| {
         positions::rename_stem(files, from, to);
         set_dir_mtimes(files, local);
         Ok(())
@@ -2595,8 +2601,9 @@ fn place_restore(
             item.title
         ))));
     }
+    let live = sdr::sdr_dir_for(destination);
     let unpack = |dir: &Path| -> std::io::Result<()> {
-        sdr::unpack_prepared(bundle, dir, budget, &|files| {
+        sdr::unpack_prepared(bundle, dir, &live, budget, &|files| {
             name_after(files, stem)?;
             set_dir_mtimes(files, wanted.mtime);
             Ok(())
@@ -2604,13 +2611,12 @@ fn place_restore(
         .map(|_| ())
     };
     let restored = if wanted.live {
-        let dir = sdr::sdr_dir_for(destination);
         let still = positions::current(config, &item.id)
             .is_some_and(|now| now.holder.as_deref() == whose);
-        if !still || still_there(&dir) {
+        if !still || !no_sidecar(&live) {
             return Ok(false);
         }
-        unpack(&dir).map(|()| true)
+        unpack(&live).map(|()| true)
     } else {
         positions::restore_aside(config, &item.id, whose.unwrap_or(""), stem, &unpack)
     };
@@ -2885,8 +2891,9 @@ fn discard_or_take_along(
         sdr::remove_backups(old_sdr);
         return;
     }
-    if !still_there(old_sdr) {
+    if no_sidecar(old_sdr) {
         // The new holder has no sidecar yet: there is nothing to take along.
+        sdr::clear_empty(old_sdr);
         return;
     }
     match positions::follow_rename(config, old_path, destination) {
@@ -8850,6 +8857,9 @@ mod tests {
             r#"{"version":1,"holder":"1","first":"1","stems":{"2":"Book"}}"#
         );
         assert_eq!(positions::opened_at(&fixture.config, "a"), Some(0), "nobody opened it");
+        // Made beside the book, so the userstore renames it back there.
+        assert!(!sdr::birthplace::marked(&aside));
+        assert_eq!(fixture.names(), ["Book.azw3", "Book.sdr"]);
 
         // They carry the server's date: nothing is sent back, now or later.
         assert_eq!(sdr::latest_mtime(&live), Some(LEFT));
@@ -8862,6 +8872,11 @@ mod tests {
         let held = positions::hold(&fixture.config, &options, &|| false, "a", &book, "2", Some("1"));
         assert_eq!(held, Ok(Held::Swapped));
         assert_eq!(page_in(&live), (Some(12_000), "Serena's highlights".into()));
+        // And Nicola again, on his.
+        let held = positions::hold(&fixture.config, &options, &|| false, "a", &book, "1", Some("1"));
+        assert_eq!(held, Ok(Held::Swapped));
+        assert_eq!(page_in(&live), (Some(31_000), "Nicola's highlights".into()));
+        assert_eq!(page_in(&aside), (Some(12_000), "Serena's highlights".into()));
     }
 
     #[test]
@@ -9002,6 +9017,39 @@ mod tests {
     }
 
     #[test]
+    fn the_indexers_empty_folder_keeps_no_reading_state_from_coming_back_and_is_never_sent() {
+        let bundles = [page_bundle("folder", "Book", 31_000, "Nicola"), page_bundle("folder", "Book", 12_000, "Serena")];
+        let manifest = again(Some("1"), &bundles[0], &bundles[1]);
+        let server = readers_server(
+            manifest,
+            move |reader| Some(bundles[usize::from(reader == Some("2"))].clone()),
+            |_| 200,
+        );
+        let fixture = restoring("again-folder", &server.url, true);
+        let live = fixture.docs().join("Book.sdr");
+        let aside = positions::stash_dir(&fixture.config, "a", "2").unwrap();
+        slot(&fixture, "a", r#"{"version":1,"holder":"1","first":"1"}"#);
+        for dir in [&live, &aside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let report = fixture.run();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.downloaded, report.applied_states), (1, 2));
+        assert_eq!(page_in(&live), (Some(31_000), "Nicola's highlights".into()));
+        assert_eq!(page_in(&aside), (Some(12_000), "Serena's highlights".into()));
+        assert_eq!(fixture.names(), ["Book.azw3", "Book.sdr"], "no backup of an empty folder");
+
+        // A book nobody has opened, with the folders alone.
+        for dir in [&live, &aside] {
+            fs::remove_dir_all(dir).unwrap();
+            fs::create_dir(dir).unwrap();
+        }
+        let report = fixture.run();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(uploads_made(&server), 0);
+    }
+
+    #[test]
     fn a_book_that_never_left_is_not_restored_and_with_resume_off_nothing_is() {
         let bundle = page_bundle("off", "Book", 31_000, "Nicola");
         let sent = bundle.clone();
@@ -9042,6 +9090,7 @@ mod tests {
         let aside = put_aside(&fixture, "a", "2", "hers", LEFT);
         assert_eq!(plan(None), [of("1", true)]);
         fs::create_dir_all(fixture.docs().join("Book.sdr")).unwrap();
+        fs::write(fixture.docs().join("Book.sdr/Book.azw3r"), b"highlights").unwrap();
         assert!(plan(None).is_empty());
         // A live sidecar of a shared book nobody holds: nobody knows whose.
         fs::remove_dir_all(&aside).unwrap();

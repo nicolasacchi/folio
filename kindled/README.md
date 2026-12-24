@@ -167,7 +167,7 @@ kindled home [status]           # Folio Home: switches, port, links, readers, po
 kindled home open [n]           # show Folio Home in the browser, or the site of HOME_LINK_n
 kindled home install-launcher [n]  # write /mnt/us/documents/Folio.sh, or Folio-link-n.sh for that site
 kindled home remove-launcher [n]   # delete it again
-kindled version                 # e.g. kindled 0.10.0+abc1234
+kindled version                 # e.g. kindled 0.10.1+abc1234
 kindled help                    # version and usage; touches nothing
 ```
 
@@ -749,8 +749,9 @@ reader, the book's *holder*. Every other reader's is *put aside*, whole:
 When the active reader opens a book somebody else holds, kindled renames the
 live sidecar into its holder's directory, renames the active reader's back
 beside the book, writes the new holder into `slot.json`, and only then opens
-the book. A reader without a sidecar starts at the beginning. Nothing is copied
-and nothing is deleted. The sync loop is woken, so the sidecar put aside
+the book. A reader without a sidecar starts at the beginning. Nothing is deleted,
+and nothing is copied, except for a sidecar that was made outside `documents/`:
+the userstore does not rename such a one back beside the book. The sync loop is woken, so the sidecar put aside
 reaches Folio.
 
 **Whose the first bookmark is.** The owner's; a pass writes that down for every
@@ -812,11 +813,15 @@ owner. The runbook has the details.
 Who reads on the website and on the Kindle finds the book on the Kindle where they
 left it on the website, with `RESUME=1`. It needs [reader positions](#reader-positions)
 in force, a Folio that knows it, and two clocks that agree within two minutes.
-`kindled doctor` and `kindled home status` say what is missing.
+`kindled doctor` and `kindled home status` say what is missing. It also needs kindled
+0.10.1: the userstore refuses the way 0.10.0 renames the page file, so that version
+asks and then says *The page could not be set.*, and opens a book never opened here
+at its beginning.
 
 **The rule** is that a book opens at the page its button shows. When the website's
 page is the later one, the button shows its percent, and on Home the large one says
-*from the website*.
+*from the website*. The website and the Kindle count percent differently: the same
+page can differ by 1 to 3 points.
 
 | The website's page is later, and | The book |
 | --- | --- |
@@ -1082,8 +1087,8 @@ a book being opened and closed is a real capture.
 Tests do not say what a Kindle does. This does.
 
 **Paperwhite 12, firmware 5.18.5, in daily use** with `LIPC`, `HOME`,
-`HOME_RETURN`, `CATALOG`, `POSITIONS` and `THUMBNAILS` on, `SDR_APPLY` and
-`REMOVALS` off:
+`HOME_RETURN`, `CATALOG`, `POSITIONS`, `THUMBNAILS` and `REMOVALS` on,
+`SDR_APPLY` off:
 
 | Seen on the device | How |
 | --- | --- |
@@ -1096,18 +1101,22 @@ Tests do not say what a Kindle does. This does.
 | full screen: a browser that was not running, 4 times from the Kindle's home screen and 10 times through the library icon, always ending on Home in full screen; in some of them another site or Amazon's bookmarks showed first, for two or three seconds | the same |
 | full screen: the bars coming back when the Kindle's settings are opened, after a look-up from inside a book (within about 5 seconds), with `PAUSE`, after `kindled stop`, after `kill -9` (within 3 seconds) and by `kindled screen-guard < /dev/null`; a book closing onto the Kindle's library after a stop; `FULLSCREEN=0` | the same |
 | a site in full screen, with a public test site: its icon (5 starts out of 5 with no browser running), the handle, the label, *‹ Folio*, *Close*, the bars after the Kindle's settings and with `PAUSE`, Folio Home after a book, sleep and wake, `kill -9`; `doctor --online` for a site that allows the frame and one that forbids it | the same |
+| `RESUME=1`, with two readers and two books: a book opening at the very line that was first on the website's page, three times; a book never opened here; the question a few seconds after reading on the website; going back, with highlights and a note unharmed; two readers in turn; the question when the website is behind; a book removed and delivered again with the pages and highlights of both its readers; the website's place arriving with nobody touching the Kindle | on the screen, and in the files |
+| `REMOVALS=1`: a book taken off by Folio, not within five minutes of being read | in the log and the files |
+| a child's profile: Home, the Library, *Who's reading?*, More and the catalog; a grown-up's book neither found nor opened, a site *Not found*; the code, wrong and right, with three taps half a second apart; the pages from before once the child is no longer marked | the same |
 
 | Not tried on it yet, or not recorded | Runbook |
 | --- | --- |
-| `SDR_APPLY=1` and `REMOVALS=1` | stages 6 and 7 |
+| `SDR_APPLY=1` | stage 6 |
+| `REMOVALS=1`: free space running low | stage 7 |
 | a restart of the Kindle, and the boot job | stage 9 |
 | removing a book from the catalog; the catalog offline | stage 11, C7 and C10 |
 | a reader with no books | stage 12, P5 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
 | full screen after a restart of the Kindle | stage 14, F10 |
 | a site in full screen: kb itself in the frame, a comment and a cookie there, Wi-Fi off, a real finger | stage 15, L4 and L7 |
-| `RESUME=1`: a book opening at the website's page, for a reader with a sidecar and for one without, the question, going back, a book delivered again | stage 16, R1 to R8 |
-| a child's profile: the pages, the code and how fast its keys answer, a switch without a network | stage 17 |
+| `RESUME=1` without Wi-Fi | stage 16, R6 |
+| a child's profile without a network, and a restart then | stage 17, K4 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:
@@ -1150,8 +1159,12 @@ Tests do not say what a Kindle does. This does.
   bytes, written as decimal digits. All eight such files that Folio had from this
   Kindle have the same shape. All six highlights that could be compared stand
   exactly, at 0 bytes, where their words are in that text.
-- A rename between the documents and kindled's directory is a rename, not a
-  copy.
+- A page file kindled wrote is honoured: the book opens at that page.
+- The Kindle's indexer makes an empty sidecar directory beside a new book within
+  some 20 seconds.
+- Nothing that was made outside `documents/` can be renamed into it, file or
+  directory (*Cross-device link*, although it is one mount). What was made in there
+  can be renamed into kindled's directory and back, without a copy.
 
 **Paperwhite 11, firmware 5.19.2**: the sync, the boot job and hardening. Not
 Folio Home and nothing built on it.

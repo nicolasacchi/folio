@@ -297,9 +297,9 @@ pub fn with_pages(bytes: &[u8], pages: Pages, at: i64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A position file for a book its reader has not opened on this Kindle: the
-/// two objects that hold the page, as the reader application writes them.
-/// `at` in unix seconds.
+/// A position file for a book its reader has not opened on this Kindle: what
+/// the reader application itself writes when it opens a book for the first
+/// time. That has no furthest page yet. `at` in unix seconds.
 pub fn first(page: u64, at: i64) -> Vec<u8> {
     let digits = page.to_string();
     let text = |out: &mut Vec<u8>, text: &str| {
@@ -318,12 +318,8 @@ pub fn first(page: u64, at: i64) -> Vec<u8> {
     out.extend_from_slice(&2i32.to_be_bytes());
 
     out.push(OBJECT);
-    text(&mut out, "fpr");
-    out.push(STRING);
-    text(&mut out, &digits);
-    long(&mut out, -1);
-    long(&mut out, -1);
-    out.extend_from_slice(&[STRING, 1, STRING, 1, END]);
+    text(&mut out, "whisperstore.migration.status");
+    out.extend_from_slice(&[BOOL, 0, BOOL, 0, END]);
 
     out.push(OBJECT);
     text(&mut out, "lpr");
@@ -522,16 +518,17 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_has_the_page_in_the_two_objects_the_kindle_opens_it_by() {
-        let new = first(36_750, AT);
-        assert_eq!(
-            hex(&new),
-            hex(&blob(&[
-                object("fpr", &[text("36750"), long(-1), long(-1), vec![STRING, 1], vec![STRING, 1]]),
-                object("lpr", &[vec![BYTE, 2], text("36750"), long(AT * 1000)]),
-            ]))
+    fn a_new_file_is_the_one_the_kindle_writes_when_a_book_is_opened_for_the_first_time() {
+        // The bytes of a Paperwhite 12, up to the milliseconds of its clock.
+        const OPENED: &str = concat!(
+            "00000000001ab126", "020000000000000001", "0100000002",
+            "fe00001d", "7768697370657273746f72652e6d6967726174696f6e2e737461747573", "00000000ff",
+            "fe0000036c7072", "0702", "03000004", "31383734", "02000001a2a5828072ff",
         );
-        assert_eq!(position(&new), Some(36_750));
-        assert!(with_position(&new, 7, AT).is_some());
+        let new = first(1874, 1_798_073_122);
+        assert_eq!(hex(&new).replace("000001a2a5827cd0", "000001a2a5828072"), OPENED);
+        assert_eq!(pages(&new), Some(Pages { last: 1874, furthest: None }));
+        // It is a file like any other from then on.
+        assert_eq!(with_position(&new, 36_750, AT), Some(first(36_750, AT)));
     }
 }

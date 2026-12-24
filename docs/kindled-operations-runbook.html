@@ -873,8 +873,9 @@ away while the book is closed the book opens at the beginning and a new sidecar 
 written at once, with it moved back the book opens at the old page (Loc 73, 10%)
 and the highlights are there; on close the reader writes the sidecar within the
 second in which <code>activeApp</code> becomes <code>com.lab126.browser</code> and
-nothing in the 13&nbsp;s after; a directory renamed between the documents folder
-and <code>/mnt/us/privatecloud</code> is a rename, both ways; a modification time
+nothing in the 13&nbsp;s after; a directory made in the documents folder can be renamed
+to <code>/mnt/us/privatecloud</code> and back, without a copy (one made outside cannot be
+renamed into the documents folder: <em>Cross-device link</em>); a modification time
 set alone is answered with the current time (<code>touch -m -t</code>), set with
 the access time it sticks (<code>touch -t</code>). <strong>S0 to S4 were run there
 once with 0.7.0, the same day, over ssh</strong> (the requests the buttons make;
@@ -1487,20 +1488,52 @@ line, in <code>kindled.log</code>. Remove it before the rollback with
 names who may frame it.</p>
 
 <h3 id="stage-resume">Stage 16 &mdash; The page from the website</h3>
-<p><strong>The page from the website</strong> (kindled 0.10.0, <code>RESUME=1</code>)
+<p><strong>The page from the website</strong> (kindled 0.10.1, <code>RESUME=1</code>)
 opens a book from Folio Home where its reader left it on the website, when that is
 the later page: without asking when it is further on and the button said so, with a
 question when it is behind or uncertain. kindled writes the page into the reader's own
 <code>&lt;stem&gt;.azw3f</code> right before the book opens; <code>&lt;stem&gt;.azw3r</code>
 (highlights and notes) is never opened. A book that is delivered again gets its sidecar
 back before it can be opened. <strong>With <code>RESUME=0</code> (the default) nothing is
-asked of Folio, nothing is written and every page is the one of before.</strong></p>
+asked of Folio, nothing is written and every page is the one of before.</strong> Do not
+switch it on with 0.10.0: the userstore refuses the way that version renames the page
+file, so it asks and then says <em>The page could not be set.</em>, and a book never
+opened here opens at its beginning.</p>
 <p><strong>What this rests on was measured on the server</strong>, in what the
 Paperwhite 12 (firmware 5.18.5.0.1) had sent: all eight page files have the same shape,
 and six highlights of six stand at 0 bytes from their words in the KF8 text of the
-delivered file (<code>rake reading:measure_positions</code>). <strong>None of the steps
-below has been run on a Kindle</strong>, and that the reader application opens a book at
-a page kindled wrote is what R1 and R2 are for. Take each step once, in order, and stop
+delivered file (<code>rake reading:measure_positions</code>).</p>
+<p><strong>Seen on the Paperwhite 12</strong> on 2026-12-24, with two readers and two
+books:</p>
+<ul>
+  <li>The reader application opens a book at a page kindled wrote, at the very line that
+  was first on the website's page: three times, in two books.</li>
+  <li>The website's place reached the Kindle by itself, with nobody touching it.</li>
+  <li>R0: with 0.10.0 and <code>RESUME=0</code> the whole checklist of
+  <a href="#stage-fullscreen">stage 14</a> passes.</li>
+  <li>R2: the button said <em>14% &middot; from the website</em>; one tap, no question,
+  opened at that page.</li>
+  <li>R3: tapped about 5&nbsp;s after reading on the website, without a sync: the question
+  came with the page of a few seconds before, the website's 51% first, the Kindle's 2%
+  second.</li>
+  <li>R5: with two highlights and a note, the <code>.azw3r</code> is byte for byte the same
+  once the book is closed again; <em>Go back to 13%</em> opened the page of before, the
+  highlights and the note stayed, the band was gone.</li>
+  <li>R4: with the website behind, the question put the Kindle's 29% first and the
+  website's 11% second; the first opened the Kindle's page.</li>
+  <li>R7: the book left the Kindle five minutes after it was last closed, with the
+  sidecars of both readers. Sent again, it came with both, byte for byte the same, one
+  beside the book and one put aside; each reader opened at their own page.</li>
+  <li>R8: each reader opened at their own page, each sidecar intact.</li>
+</ul>
+<p><strong>Not run:</strong> R6 (without Wi-Fi). R1 was not run as written; R3 covers the
+same ground.</p>
+<p><strong>Two things that are no fault.</strong> The website and the Kindle count percent
+differently, so the same page can differ by 1 to 3 points (51% there, 48% here). And the
+reader application, on its own and without Folio too, renames its <code>.azw3r</code> to
+<code>.azw3r.bad_file</code> and writes a new one when a book without highlights or notes is
+opened for the second time; a file that holds some is not affected.</p>
+<p>Take each step once, in order, and stop
 at the first failed check. <strong>Before anything:</strong>
 <a href="#stage-positions">reader positions</a> are in force on this Kindle, the server
 is deployed, and you have a book that is no PDF, that you do not mind losing the page
@@ -1514,7 +1547,7 @@ restart. Pages that were set stay; the file from before the last change is
 the book and copy it over the one in <code>$S</code> while that reader holds the
 book.</p>
 <ol>
-  <li id="resume-r0"><strong>R0 &mdash; the binary, switch off.</strong> Install 0.10.0 by
+  <li id="resume-r0"><strong>R0 &mdash; the binary, switch off.</strong> Install 0.10.1 by
   <a href="#deploy-rollback">Deploy / upgrade</a> and do not touch the config.
   <strong>Pass when:</strong> Home, the Library tabs, People and a catalog book page look
   like the screenshots from before; <code>./kindled home status</code> prints
@@ -1539,7 +1572,9 @@ ls -l "$S"</pre>
   switch to them on the Kindle and tap the book. <strong>Pass when:</strong> it opens at
   the website's page without a question; <code>$S</code> holds <code>&lt;stem&gt;.azw3f</code>
   and, after closing, whatever else the reader application writes; the other reader's
-  sidecar is in <code>$P/&lt;reader id&gt;/</code>.</li>
+  sidecar, if they have one, is in <code>$P/&lt;reader id&gt;/</code>. Before the first
+  tap <code>$S</code> may be there and empty: the Kindle's indexer makes the folder within
+  some 20&nbsp;s of the delivery, and it counts as no sidecar.</li>
   <li id="resume-r3"><strong>R3 &mdash; from the phone to the Kindle.</strong> Turn a page on
   the phone, put it down, wake the Kindle and tap the book within ten seconds, without a
   sync. <strong>Pass when:</strong> the tap waits two seconds at most; the book opens at
@@ -1554,9 +1589,10 @@ ls -l "$S"</pre>
   <li id="resume-r5"><strong>R5 &mdash; highlights, and going back.</strong> Make a highlight
   and a note on the Kindle, close the book, note the hash, go further on the website, sync,
   tap the book.
-<pre>sha256sum "$S"/*.azw3r        # before the tap, and right after the book has opened</pre>
-  <strong>Pass when:</strong> both hashes are equal, and the highlight and the note are in
-  the book. Make one more highlight, close the book: Home says <em>Opened at &hellip; from
+<pre>sha256sum "$S"/*.azw3r        # before the tap, and after the book was closed again</pre>
+  While the book is open the reader application keeps the file in another form, so compare
+  only after closing, with nothing marked in between. <strong>Pass when:</strong> both
+  hashes are equal, and the highlight and the note are in the book. Make one more highlight, close the book: Home says <em>Opened at &hellip; from
   the website.</em> <em>Change</em> offers to go back and to stay; going back opens the
   page from before, with all the highlights; the band is gone.</li>
   <li id="resume-r6"><strong>R6 &mdash; without Wi-Fi.</strong> Go further on the website,
@@ -1589,8 +1625,20 @@ removed; it can be deleted by hand.</p>
 Kindle they see only the books that suit them, on Home, in the Library and in the catalog,
 and none of your links. An optional code of four digits, set on the device page, is asked
 for on the way to a grown-up's profile. There is no key for it on the Kindle.
-<strong>Without a child among the readers every page is the one of before.</strong> None
-of this has been tried on a Kindle. <strong>Before anything:</strong>
+<strong>Without a child among the readers every page is the one of before.</strong></p>
+<p><strong>Seen on the Paperwhite 12</strong> (firmware 5.18.5.0.1) on 2026-12-24:</p>
+<ul>
+  <li>K1: a catalog of 215 books, one child in <code>library.json</code>.</li>
+  <li>K2: Home, Library with one tab, the other readers by name only, More without links,
+  the catalog; a search for a grown-up's book finds nothing, a request to open one is
+  answered as unknown, and the page of a site is <em>Not found</em>.</li>
+  <li>K3: three taps half a second apart gave three dots; a wrong code says <em>That was
+  not the code.</em>; the right one opened the grown-up's Home; nothing about it in the
+  log.</li>
+  <li>K5: no longer marked, the pages are the ones from before.</li>
+</ul>
+<p><strong>Not run:</strong> K4 (without a network, and a restart). <strong>Before
+anything:</strong>
 <a href="#stage-people">reader profiles</a> work, 0.10.0 is installed, and at least one book
 of the children's shelf and one that is not are on the Kindle.</p>
 <p><strong>What the code does not protect:</strong> the books on the Kindle. <em>Close</em>,
@@ -2224,7 +2272,7 @@ symptoms may have other causes.</p>
     Folio did not answer within two seconds (<code>resume: Folio did not say where the
     book was left</code> in the log). <em>The page could not be set.</em> on Home means that
     the page file could not be changed; the reason is in the log, and the next tap opens the
-    book where the Kindle has it.</li>
+    book where the Kindle has it. With kindled 0.10.0 that is always so: install 0.10.1.</li>
   <li id="ts-child-books"><strong>A child does not see a book, or sees one too
     many</strong> — Folio decides: the book's page says why it is or is not in the child's
     catalog, with <em>Show to</em>, <em>Hide from</em> and <em>Undo</em>. The catalog
