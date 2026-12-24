@@ -383,6 +383,9 @@ fn cmd_daemon() -> Result<(), String> {
     while !signals::stopping() {
         log::flush_repeats();
         housekeeping(&config);
+        if let Some(home) = &home {
+            home.keep_runtime();
+        }
         if guard::locally_paused(&config) {
             home::disarm_watch("paused");
         }
@@ -442,7 +445,7 @@ fn cmd_daemon() -> Result<(), String> {
         if signals::stopping() {
             break;
         }
-        wait_for_work(&config, last_version, &mut memory, consecutive_failures, quiet);
+        wait_for_work(&config, home.as_ref(), last_version, &mut memory, consecutive_failures, quiet);
     }
     if let Some(home) = home {
         home.shutdown();
@@ -859,12 +862,16 @@ fn tick_loop(
 
 struct RealTicker<'a> {
     config: &'a Config,
+    home: Option<&'a home::Home>,
     state: State,
 }
 
 impl Ticker for RealTicker<'_> {
     fn sleep(&mut self, secs: u64) {
         signals::sleep_wakeable(Duration::from_secs(secs));
+        if let Some(home) = self.home {
+            home.keep_runtime();
+        }
     }
     fn wake_requested(&self) -> bool {
         signals::wake_pending()
@@ -904,6 +911,7 @@ const HOME_WAKE_LINE: &str = "home: sync requested from Folio Home — syncing n
 
 fn wait_for_work(
     config: &Config,
+    home: Option<&home::Home>,
     last_version: Option<u64>,
     memory: &mut WakeMemory,
     consecutive_failures: u32,
@@ -925,7 +933,7 @@ fn wait_for_work(
     // state.json while the daemon sleeps — the pass lock only keeps two
     // passes from overlapping. Worst case the stale watermarks cause one
     // early sync that finds nothing to do; `memory` stops it repeating.
-    let mut env = RealTicker { config, state: State::load(&config.state_file) };
+    let mut env = RealTicker { config, home, state: State::load(&config.state_file) };
     match tick_loop(schedule, consecutive_failures, last_version, memory, &mut env) {
         WaitEnd::Wake(WakeReason::ServerVersion) => {
             logln!("fast-poll: server version changed — syncing early")

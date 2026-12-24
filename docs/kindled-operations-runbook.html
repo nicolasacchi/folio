@@ -358,12 +358,15 @@ exists, the KUAL Start entry delegates to upstart; stop a KUAL-started daemon
 (or reboot) <em>before</em> the copy, and never <code>start kindled</code>
 while another daemon is alive. 0.3.0 adds a daemon-wide lock, so a second
 daemon exits at once with a log line instead of running beside the first.</p>
-<p>What the job does, as read from the file: starts on <code>started
-lab126_gui</code>, stops on <code>stopping lab126_gui</code>, respawns on
+<p>What the job does: starts on <code>framework_ready</code>, when the Kindle's
+interface is up, stops on <code>stopping lab126_gui</code>, respawns on
 crash with a limit of 5 respawns in 300 s, and its <code>pre-start</code>
 stops the job when <code>/mnt/us/privatecloud/kindled</code> is not an
 executable file. On the PW11 a <code>kill -9</code> produced a new pid in
-about 3 s. None of this has been observed on the PW12 — after installing,
+about 3 s. On the PW12 (firmware 5.18.5) the daemon is there about 40 s after
+the start, and the first sync comes by itself once the Wi-Fi is up. A job file
+from before 0.10.3 starts the daemon too early there, and the icon of Folio
+does not open: install the new one. After installing,
 reboot once and check <code>status kindled</code> and the tail of
 <code>kindled.log</code>, then rehearse the
 <a href="#kill-switches">kill switch</a> once while everything is healthy.

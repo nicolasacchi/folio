@@ -631,6 +631,21 @@ impl Home {
         self.port
     }
 
+    /// Writes the runtime file again when it is no longer private to this
+    /// user, or gone: the launcher takes no other. The Kindle's interface
+    /// opens everything in `/var/run` to a group of its own whenever it
+    /// starts, also while this daemon runs. One `stat` on tmpfs otherwise.
+    pub fn keep_runtime(&self) {
+        if fs::symlink_metadata(&self.runtime).is_ok_and(|meta| private_and_ours(&meta)) {
+            return;
+        }
+        let url = home_url(self.port, &self.token);
+        match write_runtime(std::slice::from_ref(&self.runtime), &url) {
+            Ok(_) => logln!("home: the launcher's file was open to others or gone; written again"),
+            Err(error) => logln!("home: cannot write the launcher's file again ({error})"),
+        }
+    }
+
     /// Clean stop: end the watcher, give the browser its bars back, remove
     /// the runtime file. The listener dies with the process.
     pub fn shutdown(self) {
@@ -3964,6 +3979,20 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.contains(&format!("url=http://kindle:{port}/{}/home\n", home.token)));
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        // Left alone as long as it is private; written again when the
+        // interface has opened it to its group, and when it is gone.
+        let inode = fs::metadata(&path).unwrap().ino();
+        home.keep_runtime();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(read_runtime_file(&path).is_err());
+        home.keep_runtime();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+        fs::remove_file(&path).unwrap();
+        home.keep_runtime();
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
 
         // A real request over a real socket, with the real Host.
         let fetch = |request: String| -> String {

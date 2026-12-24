@@ -128,7 +128,8 @@ cd /mnt/us/privatecloud && setsid nohup ./kindled daemon >> kindled.log 2>&1 < /
 The optional boot job in `upstart/kindled.conf` does it at every boot and
 restarts a daemon that died. Installing it is the one step that writes to the
 root filesystem (`/etc/upstart/kindled.conf`, by hand, after `mntroot rw`), and
-a firmware update removes it. It has only been used on the Paperwhite 11.
+a firmware update removes it. It has been used on the Paperwhite 11 and on the
+Paperwhite 12.
 
 ### KUAL
 
@@ -1095,6 +1096,7 @@ Tests do not say what a Kindle does. This does.
 | books delivered, reading state and clippings sent | the files and Folio's records |
 | Folio Home, the Library, *Who's reading?*, switching reader, the catalog's front, a book's page, the notes with their readers' names | screenshots |
 | the launcher, opening a book, and closing it bringing Folio Home back | by hand, and in the log |
+| a restart of the Kindle: without the boot job, Folio Home and kb in full screen from their icons; with it, the daemon and the first sync by themselves | three restarts, screenshots and the log |
 | two readers taking turns in one book, each on their own page | over ssh, checked in the files and in Folio |
 | each reader's highlights and notes staying their own | by hand, checked in what Folio received |
 | full screen: every main page, the handle and the tap that takes the status bar away, *Close* and the way back by the icon, a link on More and the browser's back arrow, a book closed straight onto Folio Home, the keyboard and a search, sleep and wake | mostly over ssh with simulated taps, comparing screenshots |
@@ -1110,10 +1112,8 @@ Tests do not say what a Kindle does. This does.
 | --- | --- |
 | `SDR_APPLY=1` | stage 6 |
 | `REMOVALS=1`: free space running low | stage 7 |
-| a restart of the Kindle, and the boot job | stage 9 |
 | removing a book from the catalog; the catalog offline | stage 11, C7 and C10 |
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
-| full screen after a restart of the Kindle | stage 14, F10 |
 | a site in full screen: Wi-Fi off, a real finger | stage 15, L4 and L7 |
 | `RESUME=1` without Wi-Fi | stage 16, R6 |
 | a child's profile without a network, and a restart then | stage 17, K4 |
