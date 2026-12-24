@@ -309,7 +309,7 @@ pub fn current(config: &Config, book_id: &str) -> Option<Seen> {
 /// Where `reader`'s own sidecar of the book is right now, and the stem its
 /// files are named after: beside the book when they hold it (and while nobody
 /// does, when `owner` is them or nobody), else put aside. `Ok(None)`: they
-/// have none on this Kindle. An error when that cannot be told: a swap is
+/// have none on this Kindle ([`sidecar_there`]). An error when that cannot be told: a swap is
 /// unfinished, the slot cannot be read, or something else is in the place of
 /// a sidecar. Nothing is locked and nothing is written; [`hold`] looks again.
 pub fn own_sidecar(
@@ -335,11 +335,12 @@ pub fn own_sidecar(
         let stem = slot.as_ref().and_then(|slot| slot.stems.get(reader).cloned());
         (book.stash(reader)?, stem.unwrap_or(book.stem))
     };
-    Ok(dir_there(&dir)?.then_some((dir, stem)))
+    Ok(sidecar_there(&dir)?.then_some((dir, stem)))
 }
 
 /// The readers whose sidecar of `book_id` is put aside, with the newest
-/// content mtime of each. Symbolic links are never followed.
+/// content mtime of each. Symbolic links are never followed, and an empty
+/// directory is nobody's sidecar.
 fn stashed(config: &Config, book_id: &str) -> Vec<(String, Option<u64>)> {
     let mut found = Vec::new();
     let Some(entries) = book_dir(config, book_id).and_then(|dir| fs::read_dir(dir).ok()) else {
@@ -349,8 +350,9 @@ fn stashed(config: &Config, book_id: &str) -> Vec<(String, Option<u64>)> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if api::valid_reader_id(&name) && is_real_dir(&entry.path()) {
-            let mtime = sdr::latest_mtime(&entry.path());
+        let dir = entry.path();
+        if api::valid_reader_id(&name) && is_real_dir(&dir) && !sdr::is_empty_dir(&dir) {
+            let mtime = sdr::latest_mtime(&dir);
             found.push((name, mtime));
         }
     }
@@ -397,7 +399,7 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
-/// Is there a sidecar at `path`? `Ok(true)` for a real directory and
+/// Is there a directory at `path`? `Ok(true)` for a real directory and
 /// `Ok(false)` when nothing is there. Anything else is an error, and never
 /// "there is none": a link or a file in a sidecar's place is not moved as
 /// one, and a path that cannot be examined says nothing about what is
@@ -411,6 +413,13 @@ fn dir_there(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Is there a sidecar at `path`: a directory ([`dir_there`]) with something
+/// in it? An empty one is the indexer's (`sdr::is_empty_dir`), and its reader
+/// has nothing here.
+pub(crate) fn sidecar_there(path: &Path) -> io::Result<bool> {
+    Ok(dir_there(path)? && sdr::has_content(path)?)
+}
+
 fn other(message: String) -> io::Error {
     io::Error::other(message)
 }
@@ -421,7 +430,11 @@ pub(crate) fn real_dir_or_create(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(other(format!("{} is not a directory", path.display()))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::create_dir(path) {
+            // Somebody else made it at this moment.
+            Err(_) if is_real_dir(path) => Ok(()),
+            made => made,
+        },
         Err(error) => Err(error),
     }
 }
@@ -484,7 +497,7 @@ fn write_slot(config: &Config, book_id: &str, slot: &Slot, stamp: Stamp) -> io::
         }
     }
     drop(file);
-    fs::rename(&tmp, &path)
+    state::rename_beside(&tmp, &path)
 }
 
 /// One tracked book as the write side needs it: its id, its live sidecar
@@ -532,7 +545,7 @@ impl<'a> Book<'a> {
             };
             let target = dir.join(name);
             if !exists(&target) {
-                fs::rename(path, &target)?;
+                sdr::move_dir(path, &target)?;
                 return Ok(target);
             }
         }
@@ -572,7 +585,7 @@ pub(crate) fn rename_stem(dir: &Path, old: &str, new: &str) {
             logln!("positions: {} already exists; {name} keeps its old name", target.display());
             continue;
         }
-        if let Err(error) = fs::rename(&source, &target) {
+        if let Err(error) = state::rename_beside(&source, &target) {
             logln!("positions: could not rename {} ({error})", source.display());
         }
     }
@@ -585,8 +598,8 @@ pub(crate) fn rename_stem(dir: &Path, old: &str, new: &str) {
 /// sidecar goes to `<H>/`, `<X>/` comes back as the live one, the slot names
 /// X. `stems` in the record says which of the two there were to move: `H`
 /// is in it when there was a live sidecar, `X` when X had one put aside.
-/// With `A` = `<H>/` exists, `L` = the live sidecar exists, `B` = `<X>/`
-/// exists:
+/// With `A` = `<H>/` exists, `L` = the live sidecar exists (an empty directory
+/// is none: the indexer makes one at any moment), `B` = `<X>/` exists:
 ///
 /// | A | L | B | record        | this is                         | done                              |
 /// |---|---|---|---------------|---------------------------------|-----------------------------------|
@@ -601,7 +614,13 @@ pub(crate) fn rename_stem(dir: &Path, old: &str, new: &str) {
 /// | A | L | B | any           | a live sidecar nobody moved     | live kept aside, then row 5       |
 /// | A | L | - | not X         | a live sidecar nobody moved     | live kept aside, then row 6       |
 /// | - | L | B | not H         | a live sidecar nobody moved     | live kept aside, then row 3       |
+/// | A | L | B | X, `L` = `B`  | X's was copied, not yet removed | `<X>/` removed, X holds           |
+/// | - | L | B | X, not H, `=` | the same, H had none            | `<X>/` removed, X holds           |
 /// | - | L | - | both, neither | H's or X's: cannot be told      | live kept aside, then row 4       |
+///
+/// The last two rows come before those of the same shape: a sidecar that cannot
+/// be renamed is copied (`sdr::move_dir`), and `=` means the same files with
+/// the same bytes.
 ///
 /// "Kept aside" is the rule for a state that no crash of a swap produces
 /// (the reader wrote a new sidecar in between, or somebody moved files by
@@ -638,9 +657,14 @@ fn settle(book: &Book, mut slot: Slot, stamp: Stamp) -> io::Result<Slot> {
     // Whose is the live sidecar?
     let mut live_is_froms = false;
     let mut live_is_tos = false;
-    if dir_there(&book.live)? {
+    if sidecar_there(&book.live)? {
+        let came_back = had_back && (a || !had_live);
+        let copied = b && came_back && sdr::same_content(&book.live, &back)?;
+        if copied {
+            sdr::discard(&back)?;
+        }
         live_is_froms = !a && had_live && (b || !had_back);
-        live_is_tos = !b && had_back && (a || !had_live);
+        live_is_tos = came_back && (copied || !b);
         if !live_is_froms && !live_is_tos {
             let kept = book.keep(&book.live, "live")?;
             logln!(
@@ -660,7 +684,7 @@ fn settle(book: &Book, mut slot: Slot, stamp: Stamp) -> io::Result<Slot> {
         true
     } else if a {
         if b {
-            fs::rename(&back, &book.live)?;
+            sdr::move_dir(&back, &book.live)?;
         }
         true
     } else {
@@ -718,7 +742,7 @@ fn recorded(mut slot: Slot, stem: &str, from: &str, to: &str, has_live: bool, ha
 }
 
 /// The swap itself (contract 6.2.4), under the sidecar lock: the record,
-/// the two renames, the stem fix-up, the slot. A step that fails takes back
+/// the two moves, the stem fix-up, the slot. A step that fails takes back
 /// what was done before it when it can; what it cannot take back stays
 /// recorded for [`settle`].
 fn swap(book: &Book, slot: Slot, from: &str, to: &str) -> io::Result<()> {
@@ -727,8 +751,14 @@ fn swap(book: &Book, slot: Slot, from: &str, to: &str) -> io::Result<()> {
     // An error is not "there is none": a reader whose sidecar could not be
     // looked at would start the book at its beginning, and the next swap
     // would put their real one out of the way.
-    let has_live = dir_there(&book.live)?;
-    let has_back = dir_there(&back)?;
+    let has_live = sidecar_there(&book.live)?;
+    let has_back = sidecar_there(&back)?;
+    // An empty directory under a reader's name is no sidecar, and must not
+    // look like one that was moved there if this swap is cut short.
+    for theirs in [&aside, &back] {
+        sdr::clear_empty(theirs);
+        sdr::clear_discarded(theirs);
+    }
     // Something already sits where the holder's sidecar is about to go: it
     // is not the holder's (theirs is the live one) and it is nobody else's.
     if has_live && exists(&aside) {
@@ -746,7 +776,7 @@ fn swap(book: &Book, slot: Slot, from: &str, to: &str) -> io::Result<()> {
     write_slot(book.config, book.id, &slot, Stamp::Opened)?;
 
     let take_back = |mut slot: Slot, moved: bool| {
-        if moved && fs::rename(&aside, &book.live).is_err() {
+        if moved && sdr::move_dir(&aside, &book.live).is_err() {
             return; // the record stays: `settle` finishes from here
         }
         slot.swap = None;
@@ -756,13 +786,13 @@ fn swap(book: &Book, slot: Slot, from: &str, to: &str) -> io::Result<()> {
         }
     };
     if has_live {
-        if let Err(error) = fs::rename(&book.live, &aside) {
+        if let Err(error) = sdr::move_dir(&book.live, &aside) {
             take_back(slot, false);
             return Err(error);
         }
     }
     if has_back {
-        if let Err(error) = fs::rename(&back, &book.live) {
+        if let Err(error) = sdr::move_dir(&back, &book.live) {
             take_back(slot, has_live);
             return Err(error);
         }
@@ -1101,7 +1131,7 @@ pub fn restore_aside(
         return Ok(false);
     };
     let theirs = slot.holder.as_deref().is_none_or(|holder| holder == reader);
-    if slot.swap.is_some() || theirs || exists(&dir) {
+    if slot.swap.is_some() || theirs || (exists(&dir) && !sdr::is_empty_dir(&dir)) {
         return Ok(false);
     }
     unpack(&dir)?;
@@ -1322,10 +1352,10 @@ pub fn follow_rename(config: &Config, old_book: &Path, new_book: &Path) -> io::R
         )));
     }
     let (old, new) = (sdr::sdr_dir_for(old_book), sdr::sdr_dir_for(new_book));
-    if !dir_there(&old)? || exists(&new) {
+    if !sidecar_there(&old)? || (exists(&new) && !sdr::is_empty_dir(&new)) {
         return Ok(false);
     }
-    fs::rename(&old, &new)?;
+    sdr::move_dir(&old, &new)?;
     rename_stem(&new, &old_stem, &new_stem);
     Ok(true)
 }
@@ -1682,6 +1712,162 @@ mod tests {
         assert_eq!(files(&device.live()), nicolas);
         assert!(!device.aside("1").exists() && !device.aside("2").exists());
         assert_eq!(device.slot_text(), r#"{"version":1,"holder":"1","first":"1"}"#);
+    }
+
+    #[test]
+    fn the_empty_folder_the_indexer_makes_is_nobodys_sidecar() {
+        // A book that was just delivered: Nicola's, opened by nobody.
+        let device = Device::new("indexer");
+        fs::create_dir(device.live()).unwrap();
+        let own = |reader: &str| {
+            own_sidecar(&device.config, BOOK, &device.book, reader, Some("1")).unwrap()
+        };
+        assert_eq!(own("1"), None);
+        // Serena opens it first: nothing is put aside for him.
+        assert_eq!(device.hold("2", Some("1")), Ok(Held::Swapped));
+        assert_eq!(device.slot_text(), r#"{"version":1,"holder":"2","first":"1"}"#);
+        assert!(!device.aside("1").exists());
+        assert_eq!((own("1"), own("2")), (None, None));
+        assert!(stashed(&device.config, BOOK).is_empty());
+
+        // She reads. Under his name is an empty folder all the same: it is not
+        // his sidecar either, and it does not keep hers from going aside.
+        sidecar(&device.live(), STEM, "Serena", 3600);
+        fs::create_dir(device.aside("1")).unwrap();
+        assert_eq!(own("1"), None);
+        assert!(stashed(&device.config, BOOK).is_empty());
+        assert_eq!(books_with_several(&device.config), 0);
+        assert_eq!(device.hold("1", Some("1")), Ok(Held::Swapped));
+        assert_eq!(whose(&device.aside("2")).as_deref(), Some("Serena"));
+        assert!(!device.live().exists() && !device.aside("1").exists());
+
+        // The indexer looks again: her sidecar takes the place of its folder.
+        fs::create_dir(device.live()).unwrap();
+        fs::create_dir(device.aside("1")).unwrap();
+        assert_eq!(device.hold("2", Some("1")), Ok(Held::Swapped));
+        assert_eq!(whose(&device.live()).as_deref(), Some("Serena"));
+        assert!(!device.aside("1").exists() && !device.aside("2").exists());
+        assert!(device.kept().is_empty(), "nothing was in the way");
+    }
+
+    #[test]
+    fn a_swap_cut_short_is_settled_the_same_when_the_indexer_made_its_folder_meanwhile() {
+        for (had_live, had_back, step) in [
+            (true, true, 1),
+            (true, false, 1),
+            (false, true, 0),
+            (false, false, 0),
+        ] {
+            let case = format!("live {had_live}, back {had_back}, step {step}");
+            let [plain, indexed] = [false, true].map(|folder| {
+                let device = Device::new(if folder { "cut-indexer" } else { "cut-plain" });
+                cut_short(&device, had_live, had_back, step);
+                assert!(!device.live().exists(), "{case}");
+                if folder {
+                    fs::create_dir(device.live()).unwrap();
+                }
+                let holder = device.settled().unwrap().holder;
+                let whose = [device.live(), device.aside("1"), device.aside("2")].map(|dir| whose(&dir));
+                assert!(device.kept().is_empty(), "{case}");
+                (holder, whose, device.slot_text())
+            });
+            assert_eq!(plain, indexed, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_sidecar_made_outside_the_documents_comes_back_whole_and_moves_freely_from_then_on() {
+        let device = Device::new("outside");
+        sidecar(&device.live(), STEM, "Nicola", 3600);
+        let hers = device.aside("2");
+        sidecar(&hers, STEM, "Serena", 7200);
+        fs::create_dir(hers.join("deep")).unwrap();
+        fs::write(hers.join("deep/more"), b"more").unwrap();
+        sdr::birthplace::mark(&hers).unwrap();
+        // What a cut left of an earlier one.
+        fs::create_dir(hers.with_file_name("2.gone")).unwrap();
+        let files_in = |dir: &Path| {
+            let mut found = tree(dir);
+            found.retain(|_, (bytes, _)| bytes.is_some());
+            found
+        };
+        let (nicolas, serenas) = (files_in(&device.live()), files_in(&hers));
+        write_slot(&device.config, &format!(r#"{{"version":1,"holder":"1","first":"1","stems":{{"2":"{STEM}"}}}}"#));
+
+        for (reader, live, aside) in
+            [("2", &serenas, &nicolas), ("1", &nicolas, &serenas), ("2", &serenas, &nicolas)]
+        {
+            assert_eq!(device.hold(reader, Some("1")), Ok(Held::Swapped));
+            let other = if reader == "1" { "2" } else { "1" };
+            assert_eq!(&files_in(&device.live()), live, "bytes and dates");
+            assert_eq!(&files_in(&device.aside(other)), aside);
+            assert!(!sdr::birthplace::marked(&device.live()));
+        }
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&device.config.document_dir), [format!("{STEM}.azw3"), format!("{STEM}.sdr")]);
+        assert_eq!(names(&book_dir(&device.config, BOOK).unwrap()), ["1", "slot.json"]);
+    }
+
+    #[test]
+    fn a_sidecar_that_can_be_neither_renamed_nor_copied_leaves_the_book_with_its_holder() {
+        let device = Device::new("outside-link");
+        sidecar(&device.live(), STEM, "Nicola", 3600);
+        let hers = device.aside("2");
+        sidecar(&hers, STEM, "Serena", 7200);
+        std::os::unix::fs::symlink(&device.book, hers.join("odd")).unwrap();
+        sdr::birthplace::mark(&hers).unwrap();
+        write_slot(&device.config, r#"{"version":1,"holder":"1","first":"1"}"#);
+        let documents = tree(&device.config.document_dir);
+        assert_eq!(device.hold("2", Some("1")), Err(Refusal::Failed));
+        assert_eq!(tree(&device.config.document_dir), documents);
+        assert_eq!((whose(&hers).as_deref(), device.slot().swap), (Some("Serena"), None));
+        assert_eq!(device.slot().holder.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_cut_between_the_copy_and_the_removal_of_its_original_shows_the_reader_their_own_pages() {
+        for had_live in [true, false] {
+            for read_on in [false, true] {
+                let case = format!("live={had_live} read_on={read_on}");
+                let device = Device::new(&format!("copy-{}{}", u8::from(had_live), u8::from(read_on)));
+                cut_short(&device, had_live, true, 1);
+                sidecar(&device.live(), STEM, "Serena", 7200);
+                if read_on {
+                    // Something wrote to the copy since: it is kept, as ever.
+                    let new = device.live().join("new");
+                    fs::write(&new, b"new").unwrap();
+                    set_mtime(&new, SystemTime::now() - Duration::from_secs(60));
+                }
+                device.settled().expect(&case);
+                assert_eq!(device.slot().swap, None, "{case}");
+                // Without his the swap starts over: hers is where it was.
+                let holder = if had_live || !read_on { "2" } else { "1" };
+                assert_eq!(device.slot().holder.as_deref(), Some(holder), "{case}");
+                let hers = if holder == "2" { device.live() } else { device.aside("2") };
+                assert_eq!(whose(&hers).as_deref(), Some("Serena"), "{case}");
+                assert_eq!(holder == "2", !device.aside("2").exists(), "{case}");
+                assert_eq!(whose(&device.aside("1")).as_deref(), had_live.then_some("Nicola"), "{case}");
+                assert_eq!(device.kept().len(), usize::from(read_on), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sidecar_follows_a_new_file_name_into_the_indexers_folder() {
+        let device = Device::new("follow-indexer");
+        sidecar(&device.live(), STEM, "Nicola", 3600);
+        let new = device.book.with_file_name("New.azw3");
+        fs::create_dir(sdr::sdr_dir_for(&new)).unwrap();
+        assert!(follow_rename(&device.config, &device.book, &new).unwrap());
+        assert!(sdr::sdr_dir_for(&new).join("New.azw3f").exists());
+        assert!(!device.live().exists());
     }
 
     #[test]
@@ -2229,7 +2415,7 @@ mod tests {
         // A second book with two put aside and a kept directory.
         let second = root(&device.config).join("second");
         for name in ["1", "2", "live.kept-1766400000"] {
-            fs::create_dir_all(second.join(name)).unwrap();
+            sidecar(&second.join(name), STEM, "Serena", 60);
         }
         assert_eq!(books_with_several(&device.config), 2);
     }

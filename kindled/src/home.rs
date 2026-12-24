@@ -6921,6 +6921,25 @@ mod tests {
     }
 
     #[test]
+    fn a_new_book_nobody_opened_here_opens_at_the_websites_page() {
+        let website = Website::new("web-new-book");
+        // Nicola's book has just arrived: the indexer has made its folder.
+        let live = sdr::sdr_dir_for(&website.book);
+        fs::remove_dir_all(&live).unwrap();
+        fs::create_dir(&live).unwrap();
+        fs::remove_dir_all(aside(&website.fixture, "n1", "2")).unwrap();
+        website.slot(r#"{"version":1,"holder":"1","first":"1"}"#);
+
+        assert!(website.home().contains("<b>34%</b> \u{b7} from the website"));
+        assert_eq!(website.tap(&website.said()), at_home());
+        assert_eq!(website.live(), Some(34_000));
+        assert!(!aside(&website.fixture, "n1", "1").exists(), "he has none to put aside");
+        assert!(website.home().contains("<b>Opened at 34% from the website.</b>"));
+        let question = page(&website.fixture, "/home?v=resume&id=n1&at=undo");
+        assert!(question.contains("<b>Go back to the beginning</b>"), "{question}");
+    }
+
+    #[test]
     fn staying_at_the_websites_page_opens_the_book_and_takes_the_band_away() {
         let website = Website::new("web-keep");
         website.tap(&website.said());
@@ -6942,10 +6961,11 @@ mod tests {
         let no_back = format!("/{TOKEN}/home?v=home&p=1&n=noback");
         // The new file has no place to be written.
         let kept = positions::book_dir(&website.fixture.ctx.config, "n1").unwrap();
-        fs::create_dir(kept.join("2.page")).unwrap();
+        let part = sdr::sdr_dir_for(&website.book).join(sdr::PART_FILE);
+        fs::create_dir(&part).unwrap();
         assert_eq!(website.tap("&at=undo"), no_back);
         // Its day is over.
-        fs::remove_dir(kept.join("2.page")).unwrap();
+        fs::remove_dir(&part).unwrap();
         let record = kept.join("resume.json");
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();

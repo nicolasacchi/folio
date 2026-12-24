@@ -18,7 +18,8 @@
 //! and nothing else of the sidecar: highlights and notes are in another file,
 //! which is never opened. [`write`] and [`undo`] run under the conditions of a
 //! swap (`positions::edit_live`), in this order: a copy of the file as it was,
-//! the way back, the new file whole beside the sidecar, and last one rename.
+//! the way back, the new file whole beside the old one (`sdr::PART_FILE`), and
+//! last one rename.
 //! A cut before the rename leaves the old page.
 //!
 //! ```text
@@ -454,10 +455,14 @@ pub fn forget_unmade(
 
 // ---- writing -----------------------------------------------------------------------
 
-/// Writes `bytes` to `part`, dates it, and renames it onto `target`.
+/// Writes `bytes` to `part`, dates it, and renames it onto `target`, which is
+/// in the same directory.
 fn replace_file(target: &Path, part: &Path, bytes: &[u8], date: Option<SystemTime>) -> io::Result<()> {
-    write_file(part, bytes, date)?;
-    fs::rename(part, target)
+    write_file(part, bytes, date)
+        .and_then(|()| state::rename_beside(part, target))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(part);
+        })
 }
 
 fn write_file(path: &Path, bytes: &[u8], date: Option<SystemTime>) -> io::Result<()> {
@@ -492,7 +497,7 @@ pub fn write(
 }
 
 fn apply(live: &Live, reader: &str, offer: &ResumeOffer, seen: Own) -> io::Result<()> {
-    let now = if positions::exists(&live.dir) {
+    let now = if positions::sidecar_there(&live.dir)? {
         own_in(&live.dir, &live.stem)
     } else {
         Own::Nothing
@@ -545,28 +550,19 @@ fn apply(live: &Live, reader: &str, offer: &ResumeOffer, seen: Own) -> io::Resul
         },
     );
     store_record(&live.kept, &record)?;
-    place(live, reader, &bytes, date, kindle.is_none()).inspect_err(|_| {
+    place(live, &bytes, date).inspect_err(|_| {
         // Nothing was changed, so there is nothing to go back from.
         let _ = store_record(&live.kept, &earlier);
     })
 }
 
 /// The last step of [`apply`]: the position file, complete and dated, takes
-/// its place by one rename. A reader without a sidecar (`new`) gets the whole
-/// directory that way.
-fn place(live: &Live, reader: &str, bytes: &[u8], date: SystemTime, new: bool) -> io::Result<()> {
-    if !new {
-        let part = live.kept.join(format!("{reader}.page"));
-        return replace_file(&position_file(&live.dir, &live.stem), &part, bytes, Some(date));
-    }
-    let dir = live.kept.join(format!("{reader}.new"));
-    if positions::exists(&dir) {
-        // Left behind by a cut; it never was a sidecar.
-        fs::remove_dir_all(&dir)?;
-    }
-    fs::create_dir(&dir)?;
-    write_file(&position_file(&dir, &live.stem), bytes, Some(date))?;
-    fs::rename(&dir, &live.dir)
+/// its place by one rename. For a reader without a sidecar its directory is
+/// made first, unless the indexer has; empty it still counts as none.
+fn place(live: &Live, bytes: &[u8], date: SystemTime) -> io::Result<()> {
+    positions::real_dir_or_create(&live.dir)?;
+    let part = live.dir.join(sdr::PART_FILE);
+    replace_file(&position_file(&live.dir, &live.stem), &part, bytes, Some(date))
 }
 
 /// Puts the pages the Kindle had into the live position file as it is now, so
@@ -595,7 +591,7 @@ pub fn undo(
         let file = position_file(&live.dir, &live.stem);
         let after = krds::with_pages(&read_file(&file)?, pages, unix_now())
             .ok_or_else(|| other("the position file is in no known form"))?;
-        replace_file(&file, &live.kept.join(format!("{reader}.page")), &after, None)?;
+        replace_file(&file, &live.dir.join(sdr::PART_FILE), &after, None)?;
         forget(&live.kept, reader);
         Ok(())
     };
@@ -841,20 +837,43 @@ mod tests {
 
     #[test]
     fn a_reader_without_a_sidecar_gets_one_with_the_page_in_it() {
-        let device = Device::new("new");
-        // What a cut left of an earlier try is no obstacle.
-        fs::create_dir(device.kept().join("2.new")).unwrap();
-        assert_eq!(device.own(), Own::Nothing);
-        let at = unix_now() - 600;
-        device.write(&offer(34_000, at)).unwrap();
-        assert_eq!(device.page_file(), krds::first(34_000, at));
-        assert_eq!(device.own(), left(34_000, at));
-        assert!(!device.kept().join("2.new").exists());
-        assert_eq!(device.undoable("2").unwrap().kindle, None);
+        // Also when the indexer has made its empty folder beside the new book.
+        for (tag, folder) in [("new", false), ("new-indexed", true)] {
+            let device = Device::new(tag);
+            if folder {
+                fs::create_dir(device.live()).unwrap();
+            }
+            assert_eq!(device.own(), Own::Nothing, "{tag}");
+            let at = unix_now() - 600;
+            device.write(&offer(34_000, at)).unwrap();
+            assert_eq!(device.page_file(), krds::first(34_000, at), "{tag}");
+            assert_eq!(device.own(), left(34_000, at), "{tag}");
+            assert_eq!(fs::read_dir(device.live()).unwrap().count(), 1, "{tag}");
+            assert_eq!(device.undoable("2").unwrap().kindle, None, "{tag}");
 
-        // Back is the beginning of the book.
-        device.undo().unwrap();
-        assert!(matches!(device.own(), Own::Left { position: 0, at: now } if now > at));
+            // Back is the beginning of the book.
+            device.undo().unwrap();
+            assert!(matches!(device.own(), Own::Left { position: 0, at: now } if now > at), "{tag}");
+        }
+    }
+
+    #[test]
+    fn an_empty_folder_is_no_sidecar_but_one_with_anything_in_it_is_left_alone() {
+        let device = Device::new("empty");
+        let aside = positions::stash_dir(&device.config, BOOK, "1").unwrap();
+        for dir in [device.live(), aside.clone()] {
+            fs::create_dir(dir).unwrap();
+        }
+        let his = || own(&device.config, BOOK, &device.book, "1", None);
+        assert_eq!((device.own(), his()), (Own::Nothing, Own::Nothing));
+        for dir in [device.live(), aside] {
+            let long_ago = UNIX_EPOCH + Duration::from_secs(READ as u64 - 86_400 * 365);
+            write_file(&dir.join(format!("{STEM}.azw3r")), b"highlights", Some(long_ago)).unwrap();
+        }
+        assert_eq!((device.own(), his()), (Own::Unclear, Own::Unclear));
+        let written = device.write(&offer(34_000, unix_now() - 600));
+        assert_eq!(written, Err(Refusal::Failed));
+        assert!(!position_file(&device.live(), STEM).exists());
     }
 
     #[test]
@@ -978,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_before_the_rename_leaves_the_old_page() {
+    fn a_sidecar_that_takes_no_new_file_keeps_the_old_page() {
         // Root renames whatever the mode of a directory says.
         if unsafe { libc::geteuid() } == 0 {
             return;
@@ -988,19 +1007,43 @@ mod tests {
         device.left_on(12_000, at - 86_400);
         let before = device.page_file();
         let mode = |mode| fs::set_permissions(device.live(), fs::Permissions::from_mode(mode)).unwrap();
-        // Everything but the last step works.
+        // Everything but the last step works: the record is written.
         mode(0o555);
         let written = device.write(&offer(34_000, at));
         mode(0o755);
         assert_eq!(written, Err(Refusal::Failed));
-        assert_eq!(krds::position(&fs::read(device.kept().join("2.page")).unwrap()), Some(34_000));
         assert_eq!(device.page_file(), before);
         assert_eq!(device.own(), left(12_000, at - 86_400));
         assert_eq!(device.undoable("2"), None, "nothing happened to go back from");
-        // What the cut left behind is in nobody's way.
-        assert!(positions::local(&device.config, BOOK).stashed.is_empty());
         device.write(&offer(34_000, at)).unwrap();
         assert_eq!(device.own(), left(34_000, at));
+    }
+
+    #[test]
+    fn a_cut_before_the_rename_leaves_the_old_page_and_nothing_that_moves_with_the_sidecar() {
+        let device = Device::new("part");
+        let at = unix_now() - 600;
+        let part = device.live().join(sdr::PART_FILE);
+        // The new page was written and the power went.
+        let cut = || fs::write(&part, krds::first(34_000, at)).unwrap();
+        fs::create_dir(device.live()).unwrap();
+        cut();
+        assert_eq!(device.own(), Own::Nothing);
+        device.left_on(12_000, at - 86_400);
+        assert_eq!(device.own(), left(12_000, at - 86_400));
+
+        // Nicola opens the book: her sidecar goes aside without it.
+        let hold = |reader: &str| {
+            positions::hold(&device.config, &device.options, &|| false, BOOK, &device.book, reader, None)
+        };
+        hold("1").unwrap();
+        let hers = positions::stash_dir(&device.config, BOOK, "2").unwrap();
+        assert_eq!(fs::read_dir(&hers).unwrap().count(), 2);
+        hold("2").unwrap();
+        cut();
+        device.write(&offer(34_000, at)).unwrap();
+        assert_eq!(device.own(), left(34_000, at));
+        assert!(!part.exists());
     }
 
     #[test]

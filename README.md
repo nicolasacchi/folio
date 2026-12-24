@@ -249,7 +249,7 @@ apostrophe.
   first. Design and open points:
   [docs/web-reader-plan.md](docs/web-reader-plan.md).
 - **From the website to the Kindle at the next tap.** With `RESUME=1`
-  (off by default, needs reader positions; `kindled` 0.10.0 or later) a book
+  (off by default, needs reader positions; `kindled` 0.10.1 or later) a book
   opened from Folio Home opens at the page its reader left on the website,
   when that is the later one and further on, as the button says; when it is
   behind or uncertain, a page asks. Folio works the place out in the exact

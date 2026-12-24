@@ -248,6 +248,18 @@ pub fn create_nofollow(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Renames the file `part` onto `target` in the same directory. The Kindle's
+/// userstore renames nothing into the documents folder that was not made in
+/// there: it answers EXDEV, although both are on one mount. A part that is made
+/// beside its target is always in the right place, and any other gets the same
+/// answer from here, so that it does not take a Kindle to find out.
+pub fn rename_beside(part: &Path, target: &Path) -> io::Result<()> {
+    if part.parent() != target.parent() {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    fs::rename(part, target)
+}
+
 /// Dates `file`: its modification time, and its access time with it. Both are
 /// always given. The Kindle's userstore answers a request that names the
 /// modification time alone by dating the file "now" (measured on a

@@ -179,9 +179,9 @@ pub fn install_at(target: &Path, tmp: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// The file a launcher is written through: beside its target, because on the
-/// Kindle's userstore (a FUSE mount) a rename from another directory fails
-/// with EXDEV even though both are on the same mount. Dot-prefixed so the
+/// The file a launcher is written through: beside its target, because the
+/// Kindle's userstore renames nothing into the documents folder that was not
+/// made in there (EXDEV, although both are on one mount). Dot-prefixed so the
 /// library does not list it, and named after the target so that two launchers
 /// written at the same time never share one.
 fn temp_beside(target: &Path) -> Option<PathBuf> {

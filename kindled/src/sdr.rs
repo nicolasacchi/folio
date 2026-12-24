@@ -4,12 +4,15 @@
 
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+
+use crate::state;
 
 /// `/x/Foo.azw3` -> `/x/Foo.sdr`
 pub fn sdr_dir_for(book_path: &Path) -> PathBuf {
@@ -19,6 +22,16 @@ pub fn sdr_dir_for(book_path: &Path) -> PathBuf {
 /// A real sidecar is two levels deep; this is far beyond that and far below
 /// any stack (the Home thread runs on 256 KiB).
 const MAX_DEPTH: usize = 8;
+
+/// The name under which kindled writes a new file into a sidecar, before it
+/// takes the place of the old one (`state::rename_beside`: the two have to be
+/// in one directory). It is no content of the sidecar. A cut can leave one:
+/// it is not dated, packed or moved with the sidecar.
+pub const PART_FILE: &str = ".kindled-part";
+
+fn clear_part(dir: &Path) {
+    let _ = fs::remove_file(dir.join(PART_FILE));
+}
 
 /// Newest content mtime (unix seconds) of any file inside the sidecar,
 /// or None when the directory is missing or empty. Directories deeper than
@@ -31,6 +44,9 @@ fn latest_mtime_at(dir: &Path, depth: usize) -> Option<u64> {
     let mut newest = None;
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
+        if entry.file_name() == PART_FILE {
+            continue;
+        }
         let path = entry.path();
         let mtime = if path.is_dir() {
             if depth >= MAX_DEPTH {
@@ -51,6 +67,225 @@ fn latest_mtime_at(dir: &Path, depth: usize) -> Option<u64> {
         }
     }
     newest
+}
+
+/// A real directory with nothing in it. In a sidecar's place that is no
+/// sidecar: the Kindle's indexer makes an empty `<stem>.sdr` beside every new
+/// book, some seconds after the file arrives, before anybody has opened it.
+pub fn is_empty_dir(path: &Path) -> bool {
+    is_real_dir(path) && has_content(path).is_ok_and(|content| !content)
+}
+
+/// Is there anything in the directory `dir`, a [`PART_FILE`] apart?
+pub fn has_content(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != PART_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Takes such a directory out of the way. What has something in it stays,
+/// also when that came in a moment ago.
+pub fn clear_empty(path: &Path) {
+    if is_empty_dir(path) {
+        clear_part(path);
+        let _ = fs::remove_dir(path);
+    }
+}
+
+/// Moves the sidecar `from` to `to`, where at most an empty directory is.
+///
+/// The Kindle's userstore renames nothing into the documents folder that was
+/// not made in there, file or directory, and says EXDEV: the folder has a
+/// project of its own for its disk quota. What was made in it may leave and
+/// come back. A sidecar that was made elsewhere is therefore copied
+/// ([`copy_dir`]), after which it is one that was made there.
+pub fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
+    clear_part(from);
+    match rename_onto_empty(from, to) {
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => copy_dir(from, to),
+        moved => moved,
+    }
+}
+
+/// The empty directory is removed first, since not every filesystem renames a
+/// directory over another, and again when the indexer makes one in between.
+fn rename_onto_empty(from: &Path, to: &Path) -> io::Result<()> {
+    clear_empty(to);
+    let moved = rename_dir(from, to);
+    if moved.is_ok() || !is_empty_dir(to) {
+        return moved;
+    }
+    clear_empty(to);
+    rename_dir(from, to)
+}
+
+fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if birthplace::refuses(from, to) {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    fs::rename(from, to)
+}
+
+fn create_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)?;
+    #[cfg(test)]
+    birthplace::note(path)?;
+    Ok(())
+}
+
+/// [`move_dir`] by a copy beside `to`, complete and on disk before it takes
+/// its place. Then `from` goes in one step. A cut before the copy is in place
+/// leaves a scratch directory ([`sweep_stale_scratch`]); one between the two
+/// steps leaves the sidecar in both places, the same in each, which
+/// `positions::settle` knows. On an error `from` is as it was and `to` is not
+/// there.
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    let scratch = scratch_path(to);
+    let copied = create_dir(&scratch)
+        .and_then(|()| copy_tree(from, &scratch, 0))
+        .and_then(|()| sync_tree(&scratch))
+        .and_then(|()| rename_onto_empty(&scratch, to));
+    if copied.is_ok() {
+        sync_dir(to.parent().unwrap_or_else(|| Path::new(".")));
+    }
+    let done = copied.and_then(|()| {
+        discard(from).inspect_err(|_| {
+            let _ = fs::rename(to, &scratch);
+        })
+    });
+    if done.is_err() {
+        let _ = fs::remove_dir_all(&scratch);
+    }
+    done
+}
+
+/// Copies plain files with their dates, and directories, into the directory
+/// `to`. A link or anything else in there is an error, as for [`pack`].
+fn copy_tree(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_dir() && depth < MAX_DEPTH {
+            create_dir(&target)?;
+            copy_tree(&source, &target, depth + 1)?;
+        } else if kind.is_file() {
+            let mut file = open_nofollow(&source)?;
+            let date = file.metadata()?.modified()?;
+            let mut copy = state::create_nofollow(&target)?;
+            io::copy(&mut file, &mut copy)?;
+            // The date after the bytes: a later flush would move it again.
+            copy.sync_all()?;
+            state::set_file_time(&copy, date)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is no plain file; the sidecar is not copied", source.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn open_nofollow(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+}
+
+/// Do two sidecars hold the same files with the same bytes? Anything but plain
+/// files and directories in one of them, or a tree that is too deep, is "no".
+pub fn same_content(one: &Path, other: &Path) -> io::Result<bool> {
+    same_content_at(one, other, 0)
+}
+
+fn same_content_at(one: &Path, other: &Path, depth: usize) -> io::Result<bool> {
+    let names = |dir: &Path| -> io::Result<std::collections::BTreeSet<_>> {
+        fs::read_dir(dir)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .filter(|name| !name.as_ref().is_ok_and(|name| name == PART_FILE))
+            .collect()
+    };
+    let listed = names(one)?;
+    if listed != names(other)? {
+        return Ok(false);
+    }
+    for name in listed {
+        let (left, right) = (one.join(&name), other.join(&name));
+        let (kind, twin) = (fs::symlink_metadata(&left)?, fs::symlink_metadata(&right)?);
+        let same = if kind.is_dir() && twin.is_dir() && depth < MAX_DEPTH {
+            same_content_at(&left, &right, depth + 1)?
+        } else {
+            kind.is_file()
+                && twin.is_file()
+                && kind.len() == twin.len()
+                && fs::read(&left)? == fs::read(&right)?
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Where [`discard`] puts a sidecar before it deletes it. As a name under
+/// `positions` it is no reader's.
+fn discarded(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".gone");
+    dir.with_file_name(name)
+}
+
+/// Deletes a sidecar in one step: a cut never leaves a part of it in its
+/// place. What is left under the other name goes with [`clear_discarded`].
+pub fn discard(dir: &Path) -> io::Result<()> {
+    clear_discarded(dir);
+    fs::rename(dir, discarded(dir))?;
+    clear_discarded(dir);
+    Ok(())
+}
+
+/// Removes what a cut left of a [`discard`] of `dir`.
+pub fn clear_discarded(dir: &Path) {
+    let _ = fs::remove_dir_all(discarded(dir));
+}
+
+/// The tests run where a rename goes anywhere. This is the rule of the
+/// Kindle's userstore for them: a directory made under a `positions` directory
+/// carries a mark (the sticky bit, which moves with it and is not copied), and
+/// is not renamed to a place outside.
+#[cfg(test)]
+pub(crate) mod birthplace {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const MARK: u32 = 0o1000;
+
+    fn outside(path: &Path) -> bool {
+        path.components().any(|part| part.as_os_str() == "positions")
+    }
+
+    pub(super) fn note(dir: &Path) -> io::Result<()> {
+        if outside(dir) {
+            mark(dir)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark(dir: &Path) -> io::Result<()> {
+        let mode = fs::metadata(dir)?.permissions().mode();
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | MARK))
+    }
+
+    pub(crate) fn marked(dir: &Path) -> bool {
+        fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & MARK != 0)
+    }
+
+    pub(super) fn refuses(from: &Path, to: &Path) -> bool {
+        marked(from) && !outside(to)
+    }
 }
 
 /// Largest bundle the server accepts (and the largest one we upload or
@@ -112,8 +347,10 @@ fn find_link(dir: &Path) -> Option<PathBuf> {
 /// Tars and gzips the sidecar directory. Entry paths are relative to the
 /// directory itself, so bundles restore cleanly next to any book file.
 /// `Ok(None)` means the compressed bundle would exceed `max_bytes`: packing
-/// stops there, so memory use is bounded by the cap.
+/// stops there, so memory use is bounded by the cap. The caller holds the
+/// sidecar lock, so a [`PART_FILE`] is what a cut left, and goes.
 pub fn pack(dir: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    clear_part(dir);
     if let Some(link) = find_link(dir) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -159,16 +396,21 @@ pub fn unpack_limited(
     dir: &Path,
     max_unpacked: u64,
 ) -> io::Result<Option<PathBuf>> {
-    unpack_prepared(bundle, dir, max_unpacked, &|_| Ok(()))
+    unpack_prepared(bundle, dir, dir, max_unpacked, &|_| Ok(()))
 }
 
 /// [`unpack_limited`], with `prepare` run on the unpacked files before they
 /// become the sidecar. When it fails, nothing of the bundle stays. The files
 /// are on disk before the rename: a sidecar that was there may go right after
 /// it, and a power cut must not leave empty files as the only copy.
+///
+/// The files are unpacked beside `live`, the book's sidecar, which is `dir`
+/// itself unless `dir` is a reader's place under `positions`: a sidecar that
+/// is made there could not be renamed back beside the book ([`move_dir`]).
 pub fn unpack_prepared(
     bundle: &[u8],
     dir: &Path,
+    live: &Path,
     max_unpacked: u64,
     prepare: &dyn Fn(&Path) -> io::Result<()>,
 ) -> io::Result<Option<PathBuf>> {
@@ -188,10 +430,10 @@ pub fn unpack_prepared(
             format!("{} does not exist; not creating it", parent.display()),
         ));
     }
-    let scratch = scratch_path(dir);
+    let scratch = scratch_path(live);
     // A stale scratch dir from a previous killed attempt would collide.
     let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir(&scratch)?;
+    create_dir(&scratch)?;
 
     if let Err(error) =
         // Once more after `prepare`, for the names and dates it gave. The
@@ -209,13 +451,13 @@ pub fn unpack_prepared(
         return Err(error);
     }
 
-    let backup = if dir.exists() {
+    let backup = if dir.exists() && !is_empty_dir(dir) {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let backup = dir.with_extension(format!("sdr{BACKUP_INFIX}{stamp}"));
-        if let Err(error) = fs::rename(dir, &backup) {
+        if let Err(error) = move_dir(dir, &backup) {
             let _ = fs::remove_dir_all(&scratch);
             return Err(error);
         }
@@ -224,10 +466,10 @@ pub fn unpack_prepared(
         None
     };
 
-    if let Err(error) = fs::rename(&scratch, dir) {
+    if let Err(error) = move_dir(&scratch, dir) {
         // Put the original back so a failed swap doesn't lose it.
         if let Some(backup) = &backup {
-            let _ = fs::rename(backup, dir);
+            let _ = move_dir(backup, dir);
         }
         let _ = fs::remove_dir_all(&scratch);
         return Err(error);
@@ -515,13 +757,71 @@ mod tests {
         fs::write(sdr.join("deep/Book.azw3r"), b"theirs").unwrap();
         let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
         fs::write(sdr.join("deep/Book.azw3r"), b"ours").unwrap();
-        let unpacked = unpack_prepared(&bundle, &sdr, MAX_UNPACKED_BYTES, &|files| {
+        let unpacked = unpack_prepared(&bundle, &sdr, &sdr, MAX_UNPACKED_BYTES, &|files| {
             // Out of reach for the sync that has to come before the rename.
             fs::set_permissions(files.join("deep/Book.azw3r"), fs::Permissions::from_mode(0o000))
         });
         assert_eq!(unpacked.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(sdr.join("deep/Book.azw3r")).unwrap(), b"ours");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no scratch and no backup");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_folder_the_indexer_made_gives_way_to_a_sidecar_and_is_no_backup() {
+        let root = temp_dir("indexer");
+        let (sdr, new) = (root.join("Book.sdr"), root.join("New.sdr"));
+        fs::create_dir_all(&sdr).unwrap();
+        fs::write(sdr.join("Book.azw3f"), b"page").unwrap();
+        let bundle = pack(&sdr, MAX_BUNDLE_BYTES).unwrap().unwrap();
+        for early in [true, false] {
+            if early {
+                fs::create_dir(&new).unwrap();
+            }
+            let backup = unpack_prepared(&bundle, &new, &new, MAX_UNPACKED_BYTES, &|_| {
+                // Or it is made while the bundle is being unpacked.
+                if early { Ok(()) } else { fs::create_dir(&new) }
+            });
+            assert_eq!(backup.unwrap(), None);
+            assert_eq!(fs::read(new.join("Book.azw3f")).unwrap(), b"page");
+            fs::remove_dir_all(&new).unwrap();
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // Something in it is a sidecar, which nothing is moved onto.
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("Book.azw3r"), b"highlights").unwrap();
+        assert!(move_dir(&sdr, &new).is_err());
+        assert!(sdr.join("Book.azw3f").exists() && new.join("Book.azw3r").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_part_a_cut_left_in_a_sidecar_is_never_taken_for_its_content() {
+        let root = temp_dir("part");
+        let (sdr, moved) = (root.join("Book.sdr"), root.join("2"));
+        fs::create_dir(&sdr).unwrap();
+        fs::write(sdr.join(PART_FILE), b"half a page").unwrap();
+        // Alone it does not make the folder a sidecar.
+        assert_eq!(latest_mtime(&sdr), None);
+        assert!(is_empty_dir(&sdr));
+        clear_empty(&sdr);
+        assert!(!sdr.exists());
+
+        fs::create_dir(&sdr).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::write(sdr.join("Book.azw3f"), b"page").unwrap();
+        fs::File::options().write(true).open(sdr.join("Book.azw3f")).unwrap().set_modified(old).unwrap();
+        let dated = latest_mtime(&sdr);
+        fs::write(sdr.join(PART_FILE), b"half a page").unwrap();
+        assert_eq!(latest_mtime(&sdr), dated);
+        move_dir(&sdr, &moved).unwrap();
+        assert!(!moved.join(PART_FILE).exists());
+        fs::write(moved.join(PART_FILE), b"half a page").unwrap();
+        let bundle = pack(&moved, MAX_BUNDLE_BYTES).unwrap().unwrap();
+        unpack(&bundle, &sdr).unwrap();
+        let names: Vec<_> = fs::read_dir(&sdr).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["Book.azw3f"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
