@@ -31,8 +31,10 @@ module FailedJobs
 
   module_function
 
+  # What the groups hold together. A failure can outlive its job's row; it is
+  # in no group, and nobody could run it again or dismiss it.
   def count
-    SolidQueue::FailedExecution.count
+    SolidQueue::FailedExecution.joins(:job).count
   end
 
   # The kind that failed last comes first.

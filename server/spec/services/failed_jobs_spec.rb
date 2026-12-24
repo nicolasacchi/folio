@@ -15,6 +15,18 @@ RSpec.describe FailedJobs do
       expect(described_class.count).to eq(0)
     end
 
+    it "neither lists nor counts a failure whose job is gone" do
+      book = create(:book)
+      orphan = fail_job(IndexBookJob.new(book.id))
+      fail_job(IndexBookJob.new(book.id))
+      # The key is checked at commit, which an example never reaches.
+      SolidQueue::Record.connection.execute("PRAGMA defer_foreign_keys = ON")
+      SolidQueue::FailedExecution.where(job_id: orphan.id).update_all(job_id: 0)
+
+      expect(described_class.groups.sole.count).to eq(1)
+      expect(described_class.count).to eq(1)
+    end
+
     it "groups the failures by kind of job, the last kind to fail first, with the newest error's first line" do
       dune = create(:book, title: "Dune")
       emma = create(:book, title: "Emma")
