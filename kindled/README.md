@@ -341,7 +341,8 @@ file is put in place.
 
 A note stays with the highlight it was made on. With `SDR_PUSH=0` Folio may not have a
 highlight: then the highlights and notes in that sidecar stay as they are, and only the
-page moves.
+page moves. The same goes for one sidecar that Folio refuses for good, because it no
+longer knows the reader or the bundle is too large; the other readers' move.
 
 - **While a book is open** in the reader the new version waits (`book_in_use`), also
   when it is another book. So it does when the page changed while Folio was asked, and
@@ -840,7 +841,7 @@ somebody else's bookmark.
 | The page says | Because |
 | --- | --- |
 | *The bookmark of this book is still being saved. Try again in a moment.* | the reader application is in front, the sidecar was written less than two seconds ago, a pass is packing it, or the book's file is being replaced under a new name |
-| *This book is being updated. Try again in a moment.* | a pass is replacing the book's file at this moment; or a replacement was cut short and its places cannot be put right yet, because the reader application is in front or another kindled is at work. This is said with reader positions off too |
+| *This book is being updated. Try again in a moment.* | a pass is replacing the book's file at this moment. Under a new file name that lasts for the whole download, which on slow Wi-Fi is minutes: the old sidecar was sent before it and is deleted after it, so what is read in between would be lost. Or a replacement was cut short and its places cannot be put right yet, because the reader application is in front or another kindled is at work. This is said with reader positions off too |
 | *Your bookmark of this book could not be put in place.* | anything else, with the reason in `kindled.log` |
 | the paused page | the `PAUSE` file, or the userstore check |
 

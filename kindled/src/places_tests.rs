@@ -70,6 +70,8 @@ struct Folio {
     say: Arc<Mutex<Say>>,
     /// How it answers an upload.
     takes: Arc<AtomicU16>,
+    /// The reader whose uploads it refuses, and with which status.
+    refuses: Arc<Mutex<Option<(&'static str, u16)>>>,
     /// What happens on the Kindle while the next file comes down.
     meanwhile: Arc<Mutex<Option<Do>>>,
 }
@@ -79,6 +81,8 @@ impl Folio {
         let version = Arc::new(Mutex::new(SECOND));
         let say: Arc<Mutex<Say>> = Arc::new(Mutex::new(Box::new(answer)));
         let takes = ok_puts();
+        let refuses: Arc<Mutex<Option<(&'static str, u16)>>> = Arc::default();
+        let refused = Arc::clone(&refuses);
         let meanwhile: Arc<Mutex<Option<Do>>> = Arc::default();
         let (now, says) = (Arc::clone(&version), Arc::clone(&say));
         let (put, happens) = (Arc::clone(&takes), Arc::clone(&meanwhile));
@@ -96,12 +100,17 @@ impl Folio {
                     (says.lock().unwrap())(&serde_json::from_slice(&request.body).unwrap())
                 }
                 ("PUT", p) if p.contains("reading_state") => {
-                    put_reply(put.load(Ordering::SeqCst), request)
+                    match *refused.lock().unwrap() {
+                        Some((reader, status)) if request.reader.as_deref() == Some(reader) => {
+                            (status, br#"{"error":"unknown reader"}"#.to_vec())
+                        }
+                        _ => put_reply(put.load(Ordering::SeqCst), request),
+                    }
                 }
                 _ => (200, br#"{"ok":true}"#.to_vec()),
             }
         });
-        Folio { server, version, say, takes, meanwhile }
+        Folio { server, version, say, takes, refuses, meanwhile }
     }
 
     fn has(&self, version: &'static [u8]) {
@@ -817,6 +826,61 @@ fn a_folio_that_never_takes_a_highlight_costs_the_new_version_nothing_but_its_pl
     assert_eq!(downloads, [0, 0, 1]);
     assert_eq!(fs::read(kindle.book()).unwrap(), SECOND);
     assert_eq!(kindle.places()[1], (notes_file(0), LIVE + 7));
+}
+
+#[test]
+fn a_sidecar_folio_refuses_for_good_keeps_its_own_highlights_and_nobody_elses() {
+    // A reader who was deleted there, and a bundle it calls too large.
+    for status in [422, 413] {
+        let folio = Folio::new();
+        let kindle = Kindle::new(&format!("refused-{status}"), &folio);
+        *folio.refuses.lock().unwrap() = Some(("3", status));
+        fs::write(kindle.aside().join("Early title.azw3r"), notes_file(0)).unwrap();
+        set_dir_mtimes(&kindle.aside(), ASIDE + 7);
+        // The first pass does it: waiting would change nothing.
+        let report = kindle.fixture.run();
+        assert_eq!(report.downloaded, 1, "{status}: {report:?}");
+        assert_eq!(fs::read(kindle.book()).unwrap(), SECOND, "{status}");
+        let places = kindle.places();
+        assert_eq!(places[..2], moved(100, 1)[..2], "{status}: Serena's");
+        assert_eq!(places[2], (page(40_100, 30_100), ASIDE + 8), "{status}: Elmer's page");
+        assert_eq!(places[3], (notes_file(0), ASIDE + 7), "{status}: Elmer's highlights");
+
+        // Folio knows him again: the next version finds them by their words.
+        *folio.refuses.lock().unwrap() = None;
+        folio.has(THIRD);
+        kindle.fixture.run();
+        assert_eq!(kindle.places()[3].0, notes_file(5_100), "{status}");
+    }
+}
+
+#[test]
+fn a_book_whose_places_cannot_be_written_is_marked_until_its_new_file_is_there() {
+    let folio = Folio::new();
+    let kindle = Kindle::new("mark", &folio);
+    for _ in 0..2 {
+        cut::SPOIL.set(1);
+        assert_eq!(kindle.fixture.run().downloaded, 0);
+    }
+    // The third time it is replaced with nothing moved. What the pass holds
+    // while it places the file has to keep Folio Home off the book.
+    let config = &kindle.fixture.config;
+    let (client, options) = (Client::new(config), kindle.fixture.options());
+    let halt = Halt::new(config, &options);
+    let item = manifest_of(manifest(SECOND)).items.remove(0);
+    let mut state = kindle.fixture.state();
+    let mut book = state.books["a"].clone();
+    let mut report = SyncReport::default();
+    let _alone = DL_MARK_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cut::SPOIL.set(1);
+    let kept = crate::sync::places::keep(
+        config, &client, &halt, &mut state, &item, &kindle.book(), &mut book, &mut report,
+    )
+    .unwrap();
+    assert_eq!(kindle.places(), moved(0, 0));
+    assert!(being_replaced("a"));
+    drop(kept);
+    assert!(!being_replaced("a"));
 }
 
 #[test]

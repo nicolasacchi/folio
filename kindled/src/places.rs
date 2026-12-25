@@ -870,8 +870,10 @@ pub(super) fn keep(
             }
         };
         if answers.gone(&sidecar) > 0 && !folio_has(book, &seen, &sidecar) {
-            // An underline is in no other place than this file until then.
-            if config.sdr_push {
+            // An underline is in no other place than this file until then. One
+            // that Folio will never have keeps the notes of its own sidecar
+            // where they are, and nobody else's.
+            let never = if config.sdr_push {
                 match send(config, client, halt, item, &seen, &sidecar, book) {
                     Ok(PushOutcome::Pushed) => {
                         report.pushed_states = report.pushed_states.saturating_add(1);
@@ -879,24 +881,26 @@ pub(super) fn keep(
                         for book in tracked.into_iter().chain([&mut *book]) {
                             sent(book, &seen, &sidecar);
                         }
+                        None
                     }
                     Ok(PushOutcome::Changed | PushOutcome::Moved) => {
                         return Err(open_now(item, report))
                     }
-                    Ok(PushOutcome::TooLarge) => {
-                        let why = "a highlight would go that is in no bundle Folio takes";
-                        return later(config, item, destination, book, report, why);
-                    }
+                    Ok(PushOutcome::TooLarge) => Some("its bundle is too large".to_string()),
                     Err(ApiError::Interrupted) => return Err(ApiError::Interrupted),
+                    Err(error) if error.is_definitive_rejection() => Some(error.to_string()),
                     Err(error) => {
                         let why = format!("a highlight would go that Folio does not have ({error})");
                         return later(config, item, destination, book, report, &why);
                     }
                 }
             } else {
+                Some("SDR_PUSH=0".to_string())
+            };
+            if let Some(why) = never {
                 logln!(
                     "places: the highlights and notes in {} stay as they are: the words of one are \
-                     gone, and with SDR_PUSH=0 Folio does not have it",
+                     gone, and Folio does not get it ({why})",
                     sidecar.dir.display()
                 );
                 answers.leave_notes();
@@ -946,6 +950,9 @@ pub(super) fn keep(
             if let Some(plan) = plan(config, &item.id) {
                 take_back(config, &item.id, destination, &plan)?;
             }
+            // There is one mark for all: this one going later would take the
+            // one with it that `later` may set.
+            drop(closed);
             return later(config, item, destination, book, report, &error.to_string());
         }
         versions
