@@ -33,6 +33,17 @@ RSpec.describe Reader::KindleText do
 
   def move(new, offset = here) = version(old).move_offset(offset, to: version(new))
 
+  describe "#sentence" do
+    it "has a word once when the place is inside it" do
+      whole = [ "Elmer 30 said: “", old[30][/“(\w+)/, 1] ]
+
+      [ 0, 1, 3 ].each do |letters|
+        from = at(old, old[30]) + whole.first.bytesize + letters
+        expect(version(old).sentence(from, from + 1)).to eq(whole)
+      end
+    end
+  end
+
   describe "#move_offset" do
     it "stays on the sentence when a paragraph is added before it" do
       new = old.dup.insert(10, "Serena wrote a new paragraph.").insert(20, "Egon added another one.")

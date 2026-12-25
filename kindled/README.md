@@ -1289,7 +1289,7 @@ Tests do not say what a Kindle does. This does.
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
 | a site in full screen: Wi-Fi off, a real finger | stage 15, L4 and L7 |
 | `RESUME=1` without Wi-Fi | stage 16, R6 |
-| `KEEP_PLACES=1`: whether the reader takes an `.azw3r` that kindled wrote, and shows the highlights and notes on their words | not in the runbook yet |
+| `KEEP_PLACES=1`: whether the reader takes an `.azw3r` that kindled wrote, and shows the highlights and notes on their words | stage 19, V3 to V6 |
 | a child's profile without a network, and a restart then | stage 17, K4 |
 | `OFFLINE=1`: the bar and *Turn on Wi-Fi*; the sync within seconds of the network's return; the answer to the airplane mode question by kindled itself; hours without a network, asleep and awake | stage 18, N1 to N5 |
 | `OFFLINE=1`: a book sent without a network, over a restart of the Kindle; the chosen reader after one | stage 18, N6 and N7 |
