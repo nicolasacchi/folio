@@ -49,6 +49,8 @@ Rails.application.routes.draw do
     end
   end
   resources :users, only: [ :index, :create, :update, :destroy ]
+  # The programs that may send books (admins, on the Users page).
+  resources :import_tokens, only: [ :create, :destroy ]
   # What a parent adds to a child's catalog or hides from it; destroy takes
   # that word back.
   resources :child_books, only: [ :create, :destroy ]
@@ -153,6 +155,10 @@ Rails.application.routes.draw do
       post "device/status", to: "device_statuses#create", as: :device_status
       post "removals/:id/ack", to: "removals#ack", as: :ack_removal
       put "clippings", to: "clippings#update", as: :clippings
+
+      # A book from another program, under a key of its own (an ImportToken, not
+      # a device's token). Any key gets here, so that a bad one is told so.
+      put "library/:key", to: "library#update", as: :library_book, format: false, constraints: { key: %r{[^/]+} }
 
       # The Kindle catalog (per-device switch, see Api::V1::Catalog::BaseController).
       namespace :catalog do

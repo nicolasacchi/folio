@@ -37,6 +37,44 @@ class Library::Ingest
         scan_roots).call
   end
 
+  # What a book is called here, given what its file says of itself
+  # (Calibre.metadata). Library::Import asks the same of an old and a new
+  # version of a file, to tell what was changed in Folio since.
+  def self.book_attributes(meta, original_filename)
+    title = meta[:title].presence
+    author = meta[:author].presence
+    fallback_title, fallback_author = split_stem(File.basename(original_filename.to_s, ".*").strip)
+
+    # For bare formats (txt, pdf without metadata) ebook-meta reports the
+    # filename stem as the title; split "Title -- Author" out of it.
+    if title && author.nil?
+      split_title, split_author = split_stem(title)
+      title, author = split_title, split_author if split_author
+    end
+
+    {
+      title: title || fallback_title.presence || "Untitled",
+      author: author || fallback_author,
+      series: meta[:series],
+      series_index: meta[:series_index],
+      language: meta[:language],
+      description: meta[:description],
+      published_year: meta[:published_year]
+    }
+  end
+
+  # "Title -- Author" or "Title - Author", as used by the existing
+  # sideload convention.
+  def self.split_stem(stem)
+    [ " -- ", " - " ].each do |separator|
+      next unless stem.include?(separator)
+      title, author = stem.split(separator, 2)
+      return [ title.strip.presence || stem, author.strip.presence ]
+    end
+    [ stem, nil ]
+  end
+  private_class_method :split_stem
+
   def initialize(source_path, original_filename, book, source, enqueue_followups, mode, metadata, cover_source,
                  category, scan_roots)
     @source_path = Pathname.new(source_path)
@@ -169,47 +207,17 @@ class Library::Ingest
 
   def build_book(format)
     meta = @metadata || calibre_metadata
-    title = meta[:title].presence
-    author = meta[:author].presence
-    fallback_title, fallback_author = split_stem(File.basename(@original_filename.to_s, ".*").strip)
-
     # Formats without embedded metadata make ebook-meta echo the file stem
     # back as the title — worthless for uploads (Rack tempfile names).
-    title = nil if title == @source_path.basename(".*").to_s
+    meta = meta.except(:title) if meta[:title] == @source_path.basename(".*").to_s
 
-    # For bare formats (txt, pdf without metadata) ebook-meta reports the
-    # filename stem as the title; split "Title -- Author" out of it.
-    if title && author.nil?
-      split_title, split_author = split_stem(title)
-      title, author = split_title, split_author if split_author
-    end
-
-    Book.new(
-      title: title || fallback_title.presence || "Untitled",
-      author: author || fallback_author,
-      series: meta[:series],
-      series_index: meta[:series_index],
-      language: meta[:language],
-      description: meta[:description],
-      published_year: meta[:published_year]
-    )
+    Book.new(self.class.book_attributes(meta, @original_filename))
   end
 
   def calibre_metadata
     Calibre.metadata(@source_path)
   rescue Calibre::Error
     {}
-  end
-
-  # "Title -- Author" or "Title - Author", as used by the existing
-  # sideload convention.
-  def split_stem(stem)
-    [ " -- ", " - " ].each do |separator|
-      next unless stem.include?(separator)
-      title, author = stem.split(separator, 2)
-      return [ title.strip.presence || stem, author.strip.presence ]
-    end
-    [ stem, nil ]
   end
 
   def extract_cover(book, file_path)

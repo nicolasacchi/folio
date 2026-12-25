@@ -29,6 +29,42 @@ RSpec.describe Library::MergeBooks do
     expect(target.reading_samples.pluck(:progress_percent)).to eq([ 5.0 ])
   end
 
+  describe "the key a program sends a book under" do
+    let(:target) { create(:book, title: "Dune") }
+    let(:source) { create(:book, title: "Dune", import_key: "0f8fad5b-d9cb-469f-a165-70867728950e") }
+
+    before do
+      create(:book_file, :on_disk, book: source, format: "epub", path: "#{SecureRandom.hex(4)}/dune.epub")
+    end
+
+    it "follows the EPUB to the other book" do
+      key = source.import_key
+
+      described_class.call(source, target)
+
+      expect(Book.exists?(source.id)).to be(false)
+      expect(target.reload.import_key).to eq(key)
+    end
+
+    it "stays with the EPUB when that one cannot move" do
+      create(:book_file, :on_disk, book: target, format: "epub")
+
+      described_class.call(source, target)
+
+      expect(source.reload.import_key).to be_present
+      expect(target.reload.import_key).to be_nil
+    end
+
+    it "never takes the place of the other book's own" do
+      own = SecureRandom.uuid
+      target.update!(import_key: own)
+
+      described_class.call(source, target)
+
+      expect(target.reload.import_key).to eq(own)
+    end
+  end
+
   describe "what a parent said about either book for a child" do
     let(:egon) { create(:user, email_address: "egon@example.com", name: "Egon", child: true) }
     let(:target) { create(:book, title: "Dune", category: "fiction/kids_ya") }

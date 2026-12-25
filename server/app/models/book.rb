@@ -38,7 +38,8 @@ class Book < ApplicationRecord
   # "category" or "category/subcategory", lowercase kebab keys from
   # docs/library-taxonomy.yml; nil/blank means uncategorized (uploads with
   # no scan path). "_inbox" is a valid single segment.
-  validates :category, format: { with: %r{\A[a-z0-9_]+(?:/[a-z0-9_]+)?\z} }, allow_blank: true
+  CATEGORY_FORMAT = %r{\A[a-z0-9_]+(?:/[a-z0-9_]+)?\z}
+  validates :category, format: { with: CATEGORY_FORMAT }, allow_blank: true
 
   # File-less catalog entries (see #external_entry?): suggestions offered for
   # the free-text store field. "other" is a suggestion only; any text is valid.

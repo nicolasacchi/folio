@@ -8,8 +8,7 @@ class UsersController < ApplicationController
   before_action :set_user, only: [ :update, :destroy ]
 
   def index
-    @users = User.by_name
-    @user = User.new
+    load_page
   end
 
   def create
@@ -27,8 +26,7 @@ class UsersController < ApplicationController
       if generated && !user.child?
         @generated_password = attrs[:password]
         @created_email = user.email_address
-        @users = User.by_name
-        @user = User.new
+        load_page
         flash.now[:notice] = "#{user.name} added."
         render :index
       else
@@ -73,6 +71,12 @@ class UsersController < ApplicationController
   end
 
   private
+
+  def load_page
+    @users = User.by_name
+    @user = User.new
+    @import_tokens = ImportToken.includes(:user).by_name
+  end
 
   def set_user
     @user = User.find(params[:id])

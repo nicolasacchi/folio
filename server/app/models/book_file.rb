@@ -2,7 +2,8 @@ class BookFile < ApplicationRecord
   # Everything Calibre can reasonably take as conversion input and that is
   # worth keeping in a private library.
   FORMATS = %w[epub azw3 azw mobi prc kfx pdf txt cbz cbr djvu docx fb2 html htmlz lit odt rtf].freeze
-  SOURCES = %w[upload converted scan].freeze
+  # "import": sent by another program (Library::Import).
+  SOURCES = %w[upload converted scan import].freeze
 
   belongs_to :book
   # Book already cascades to conversions, but that only fires when the

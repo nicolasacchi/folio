@@ -37,6 +37,7 @@ class Library::MergeBooks
       end
       moved << file.format
     end
+    move_import_key(source, target) if moved.include?("epub")
 
     if !target.cover? && source.cover?
       FileUtils.mkdir_p(Library.covers_root)
@@ -56,6 +57,20 @@ class Library::MergeBooks
     BookSearch.index_book!(target)
     moved
   end
+
+  # The key a program sends the book under (Library::Import) names its EPUB, so
+  # it goes where the EPUB went: the next version replaces it there instead of
+  # making a new book. The column is unique, hence the source lets go first.
+  def self.move_import_key(source, target)
+    return if source.import_key.nil? || target.import_key
+
+    key = source.import_key
+    Book.transaction do
+      source.update!(import_key: nil)
+      target.update!(import_key: key)
+    end
+  end
+  private_class_method :move_import_key
 
   # What a parent said about the book for each child follows it too. Hidden
   # wins: whichever of the two was hidden from a child, the merged book is.
