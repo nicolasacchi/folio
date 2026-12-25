@@ -458,6 +458,10 @@ pub struct Response {
     pub offline: bool,
     /// Where the script is to go: a redirect that it can read.
     pub to: Option<String>,
+    /// The browser may keep it: the address names the very bytes, so they
+    /// never change under it. The address has the token in it, so what is kept
+    /// is found by nobody who could not ask for it, and never after a restart.
+    pub keep: bool,
     pub body: Vec<u8>,
 }
 
@@ -471,6 +475,7 @@ impl Response {
             csp: None,
             offline: false,
             to: None,
+            keep: false,
             body: page.into_bytes(),
         }
     }
@@ -508,6 +513,7 @@ impl Response {
             csp: None,
             offline: false,
             to: None,
+            keep: false,
             body: bytes,
         }
     }
@@ -523,6 +529,7 @@ impl Response {
             csp: None,
             offline: false,
             to: None,
+            keep: false,
             body: Vec::new(),
         }
     }
@@ -537,6 +544,7 @@ impl Response {
             csp: None,
             offline: false,
             to: None,
+            keep: false,
             body: Vec::new(),
         }
     }
@@ -553,6 +561,7 @@ impl Response {
             csp: None,
             offline: false,
             to: None,
+            keep: false,
             body: b"<!doctype html><title>404</title>Not found".to_vec(),
         }
     }
@@ -581,7 +590,11 @@ impl Response {
         }
         head.push_str("\r\nReferrer-Policy: same-origin\r\n");
         head.push_str("X-Content-Type-Options: nosniff\r\n");
-        head.push_str("Cache-Control: no-store\r\n");
+        head.push_str(if self.keep {
+            "Cache-Control: private, max-age=604800, immutable\r\n"
+        } else {
+            "Cache-Control: no-store\r\n"
+        });
         head.push_str("Connection: close\r\n");
         // A 204 has no body, so it must not describe one.
         if self.status != 204 {

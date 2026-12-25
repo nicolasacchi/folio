@@ -118,6 +118,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::api::{self, ApiError, Reader, ResumeOffer};
 use crate::catalog::{self, Catalog, Fetched, Mutated, Outcome};
 use crate::catalog_api::{self as capi, MutKind, Problem};
@@ -1037,7 +1039,7 @@ fn answer(ctx: &Ctx, request: &Request) -> Response {
     if !network::enabled(&ctx.config) {
         return respond(ctx, request);
     }
-    if loads_a_page(ctx, request) && network_now(ctx, ctx.gate().err()) == Network::Airplane {
+    if loads_a_page(ctx, request) && ctx.gate().is_ok() {
         network::watch_alert(&ctx.config);
     }
     let response = respond(ctx, request);
@@ -1828,6 +1830,11 @@ fn page_response(ctx: &Ctx, query: &str) -> Response {
     )))
 }
 
+/// `GET /cover/<sha256>.jpg`: a cover of the library, else the uniform 404. The
+/// browser keeps it, so a page does not fetch its covers again at every tap.
+/// Not one whose bytes are no longer those of its name: a damaged file would
+/// be shown long after the next sync has replaced it. The catalog's covers
+/// (`/ccover/<id>.jpg`) are named by their book, whose cover can change.
 fn cover_response(ctx: &Ctx, name: &str) -> Response {
     let Some(sha) = name
         .strip_suffix(".jpg")
@@ -1837,7 +1844,10 @@ fn cover_response(ctx: &Ctx, name: &str) -> Response {
     };
     let library = home_cache::load(&ctx.config);
     match home_cache::read_cover(&ctx.config, &library, sha) {
-        Some(bytes) => Response::jpeg(bytes),
+        Some(bytes) => Response {
+            keep: hex(&Sha256::digest(&bytes)) == sha,
+            ..Response::jpeg(bytes)
+        },
         None => reject("route"),
     }
 }
@@ -3676,6 +3686,49 @@ mod tests {
                 respond(ctx, &get(&format!("/{TOKEN}/cover/{name}.jpg"))).to_bytes(),
                 not_found_bytes()
             );
+        }
+    }
+
+    #[test]
+    fn the_browser_keeps_a_cover_whose_address_names_its_bytes_and_nothing_else() {
+        const STAYS: &str = "\r\nCache-Control: private, max-age=604800, immutable\r\n";
+        const GOES: &str = "\r\nCache-Control: no-store\r\n";
+        let mut fixture = Fixture::new("cover-kept");
+        with_catalog(&mut fixture);
+        let head = |fixture: &Fixture, path: &str| {
+            let bytes = respond(&fixture.ctx, &get(&format!("/{TOKEN}{path}"))).to_bytes();
+            let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 2;
+            String::from_utf8(bytes[..end].to_vec()).unwrap()
+        };
+        let bytes = [0xff, 0xd8, 0xff, 0xe0, 1, 2];
+        let (good, damaged) = (hex(&Sha256::digest(bytes)), "a".repeat(64));
+        let dir = home_cache::dir(&fixture.ctx.config);
+        fs::create_dir_all(dir.join("covers")).unwrap();
+        for sha in [&good, &damaged] {
+            fs::write(dir.join("covers").join(format!("{sha}.jpg")), bytes).unwrap();
+        }
+        fs::write(
+            dir.join("library.json"),
+            serde_json::json!({"version": 1, "books": {
+                "a": {"title": "A", "cover": good}, "b": {"title": "B", "cover": damaged}}})
+            .to_string(),
+        )
+        .unwrap();
+        let kept = head(&fixture, &format!("/cover/{good}.jpg"));
+        assert!(kept.contains(STAYS) && !kept.contains("no-store"), "{kept}");
+        // Nothing else about it is new.
+        let plain = Response::jpeg(bytes.to_vec()).to_bytes();
+        let plain = String::from_utf8_lossy(&plain).into_owned();
+        assert!(plain.starts_with(&kept.replace(STAYS, GOES)), "{kept}");
+
+        for path in [
+            format!("/cover/{damaged}.jpg"),
+            format!("/cover/{}.jpg", "d".repeat(64)),
+            "/home".into(),
+            "/cat".into(),
+        ] {
+            let head = head(&fixture, &path);
+            assert!(head.contains(GOES) && !head.contains("max-age"), "{path}: {head}");
         }
     }
 

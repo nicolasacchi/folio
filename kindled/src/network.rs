@@ -3,12 +3,13 @@
 //!
 //! Three things live here:
 //!   * [`state`]: two properties of the firmware, asked through lipc.rs and
-//!     remembered for a few seconds. With the switch off, or when the Kindle
-//!     cannot be asked, the answer is `Online`: then nothing changes for
-//!     anybody;
+//!     remembered, so that a tap does not wait for them. With the switch off,
+//!     or when the Kindle cannot be asked, the answer is `Online`: then nothing
+//!     changes for anybody;
 //!   * [`listen`]: one `lipc-wait-event` child that prints a line when Wi-Fi
-//!     changes. Its thread only ends the wait of the sync loop, which then
-//!     asks [`state`] itself;
+//!     changes. Its thread asks the Kindle then, and ends the wait of the sync
+//!     loop. It also asks now and then without a line, so that an answer is at
+//!     hand for the next tap;
 //!   * [`watch_alert`]: in airplane mode a browser that is started asks the
 //!     system for a connection, and the system lays the question "Do you want
 //!     to turn Airplane Mode off?" over our page. The browser waits for the
@@ -16,6 +17,21 @@
 //!     windows on the screen are looked at, and the question is answered. It
 //!     asks again at every page load, so home.rs starts a watch for one too;
 //!     swap.rs sees to it that there are few.
+//!
+//! **How long an answer can be wrong.** Without a listening child 3 s. With one:
+//!   * after a line, for the moment it takes to ask. Where a property gets its
+//!     new value later than the line comes, until the next look, 1 s or 4 s
+//!     after the line;
+//!   * when no line came although something changed, until somebody asks: the
+//!     sync loop every `FAST_POLL` seconds, the listener twice a minute, a tap
+//!     when neither did for 65 s. Time asleep counts, so after a night the
+//!     first tap asks.
+//!
+//! A wrong `Online` costs a page load with the Kindle's question over it. That
+//! load is remembered, and once airplane mode is noticed the question is looked
+//! for and answered. A wrong `Airplane` or `Disconnected` hides the network from
+//! the pages: Folio's catalog and a site show what is kept, and what is sent
+//! waits. Nothing is lost by either.
 //!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
@@ -44,8 +60,19 @@ use crate::config::Config;
 use crate::home_watch::{FdSource, Poll, Source};
 use crate::{guard, lipc, screen, signals};
 
-/// How long an answer of the Kindle's is good for.
+/// How long an answer of the Kindle's is good for while nobody listens to its
+/// changes, and for the sync loop in any case.
 const FRESH: Duration = Duration::from_secs(3);
+/// How long it is good for while the child listens. The listener asks again
+/// after `RENEW` when nobody else has, so a tap finds an answer.
+const HELD: Duration = Duration::from_secs(65);
+const RENEW: Duration = Duration::from_secs(30);
+/// The looks after a line, one after the other: the line can come before the
+/// properties have their new values.
+const SETTLE: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// A page loaded this long before an answer without airplane mode was loaded
+/// without it. Longer than the looks after a line go on.
+const LOADED_WELL: Duration = Duration::from_secs(10);
 /// How long after `Turn on Wi-Fi` a page goes on looking for the network. At
 /// home it is there within about 8 s.
 const CONNECT_WITHIN: Duration = Duration::from_secs(90);
@@ -56,8 +83,6 @@ const LISTEN_AGAIN_MAX: Duration = Duration::from_secs(5 * 60);
 /// The longest one child runs (`lipc-wait-event -s`). It ends with the daemon
 /// anyway; this only bounds one that somehow does not.
 const CHILD_CAP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// The longest wait for a line; a stop is noticed in between.
-const IDLE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Network {
@@ -69,8 +94,28 @@ pub enum Network {
     Airplane,
 }
 
-type Known = Mutex<Option<(Instant, Network)>>;
-static KNOWN: Known = Mutex::new(None);
+#[derive(Default)]
+struct Known {
+    /// The answer, and when it was asked for ([`since_boot`]).
+    answer: Option<(Duration, Network)>,
+    /// A child listens, so a change would have been told.
+    heard: bool,
+    /// Counts what makes an answer worthless. One that was asked for before is
+    /// not kept.
+    turn: u64,
+    /// When the browser last loaded a page as if this was not airplane mode.
+    loaded: Option<Duration>,
+}
+
+/// What the threads of the daemon know together.
+struct Memory {
+    known: Mutex<Known>,
+    /// Held while the Kindle is asked: a second thread waits for the same
+    /// answer. Whoever finds a known one does not wait.
+    asking: Mutex<()>,
+}
+
+static MEMORY: Memory = Memory::new();
 /// When `Turn on Wi-Fi` was last tapped; `None` once a sync has ended since.
 static PRESSED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -97,39 +142,181 @@ pub fn enabled(config: &Config) -> bool {
     config.offline && config.home && config.lipc
 }
 
-/// What the Kindle says about its network. `Online` when the feature is off,
-/// on a paused device (nothing is spawned there) and when it does not say.
+/// Time since the Kindle was started, with the time it slept: an answer from
+/// before the night is old in the morning.
+fn since_boot() -> Duration {
+    // Safety: a timespec is plain numbers, and the call only writes to it.
+    let time = unsafe {
+        let mut time: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time);
+        time
+    };
+    Duration::new(
+        u64::try_from(time.tv_sec).unwrap_or(0),
+        u32::try_from(time.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// What the Kindle says about its network, as far as it is known; it is asked
+/// only when nothing is. `Online` when the feature is off, on a paused device
+/// (nothing is spawned there) and when it does not say.
 pub fn state(config: &Config) -> Network {
+    no_older_than(config, HELD)
+}
+
+/// The same for the sync loop, which nobody waits for: a few seconds old at
+/// most.
+pub fn look(config: &Config) -> Network {
+    no_older_than(config, FRESH)
+}
+
+fn no_older_than(config: &Config, age: Duration) -> Network {
     if !enabled(config) || guard::locally_paused(config) {
         return Network::Online;
     }
     #[cfg(test)]
     {
+        let _ = age;
         PRETENDED.with(|pretended| pretended.get()).unwrap_or_default()
     }
     #[cfg(not(test))]
     {
-        cached(&KNOWN, Instant::now(), &|| ask(config))
+        let state = MEMORY.answer(age, &since_boot, &|| Some(ask(config)));
+        catch_up(config, state);
+        state
     }
 }
 
 /// The next `state` asks the Kindle again.
 pub fn forget() {
-    *hold(&KNOWN) = None;
+    MEMORY.forget();
 }
 
-/// The answer in `known` while it is fresh, else a new one. The lock is held
-/// while the Kindle is asked: a second thread waits for the same answer.
-fn cached(known: &Known, now: Instant, ask: &dyn Fn() -> Network) -> Network {
-    let mut known = hold(known);
-    if let Some((at, state)) = *known {
-        if now.saturating_duration_since(at) < FRESH {
-            return state;
+/// What the listening thread tells [`Memory::hear`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    /// A child listens, and has had a moment to begin with it.
+    Began,
+    /// A line: something has changed.
+    Line,
+    /// A moment after a line.
+    Later,
+    /// No line for a while.
+    Nothing,
+    /// The child has ended.
+    Ended,
+}
+
+impl Memory {
+    const fn new() -> Memory {
+        Memory {
+            known: Mutex::new(Known {
+                answer: None,
+                heard: false,
+                turn: 0,
+                loaded: None,
+            }),
+            asking: Mutex::new(()),
         }
     }
-    let state = ask();
-    *known = Some((now, state));
-    state
+
+    /// The answer, if it is younger than `age` and still good.
+    fn recent(&self, age: Duration, now: Duration) -> Option<Network> {
+        let known = hold(&self.known);
+        let (at, state) = known.answer?;
+        let good = if known.heard { HELD } else { FRESH };
+        (now.saturating_sub(at) < age.min(good)).then_some(state)
+    }
+
+    /// The known answer, or a new one when it is not younger than `age`.
+    /// `ask` says `None` when the Kindle must not be asked.
+    fn answer(
+        &self,
+        age: Duration,
+        clock: &dyn Fn() -> Duration,
+        ask: &dyn Fn() -> Option<Network>,
+    ) -> Network {
+        if let Some(state) = self.recent(age, clock()) {
+            return state;
+        }
+        let _one = hold(&self.asking);
+        // Another thread may have asked meanwhile.
+        if let Some(state) = self.recent(age, clock()) {
+            return state;
+        }
+        let turn = hold(&self.known).turn;
+        let at = clock();
+        let Some(state) = ask() else {
+            return Network::Online;
+        };
+        let mut known = hold(&self.known);
+        if known.turn == turn {
+            known.answer = Some((at, state));
+        }
+        state
+    }
+
+    fn forget(&self) {
+        let mut known = hold(&self.known);
+        known.answer = None;
+        known.turn = known.turn.wrapping_add(1);
+    }
+
+    /// Asks as often as what the listener says makes it necessary. `None`: it
+    /// was not necessary.
+    fn hear(
+        &self,
+        heard: Heard,
+        clock: &dyn Fn() -> Duration,
+        ask: &dyn Fn() -> Option<Network>,
+    ) -> Option<Network> {
+        let age = match heard {
+            Heard::Ended => {
+                hold(&self.known).heard = false;
+                return None;
+            }
+            // What was known before may have changed before anybody listened.
+            Heard::Began => {
+                self.forget();
+                hold(&self.known).heard = true;
+                Duration::ZERO
+            }
+            // A tap that asked since the line has the answer already.
+            Heard::Line => {
+                self.forget();
+                RENEW
+            }
+            Heard::Later => Duration::ZERO,
+            Heard::Nothing => RENEW,
+        };
+        Some(self.answer(age, clock, ask))
+    }
+
+    /// The browser loads a page, and nobody knows of airplane mode.
+    fn page_loaded(&self, now: Duration) {
+        hold(&self.known).loaded = Some(now);
+    }
+
+    /// Was that wrong, now that `state` is known? Says so once.
+    fn missed(&self, state: Network, now: Duration) -> bool {
+        let mut known = hold(&self.known);
+        let Some(at) = known.loaded else {
+            return false;
+        };
+        let age = now.saturating_sub(at);
+        let missed = state == Network::Airplane && age < HELD;
+        if missed || age >= LOADED_WELL {
+            known.loaded = None;
+        }
+        missed
+    }
+}
+
+/// A page was loaded under a question that nobody looked for: look now.
+fn catch_up(config: &Config, state: Network) {
+    if MEMORY.missed(state, since_boot()) {
+        start_watch(config);
+    }
 }
 
 /// `wirelessEnable` is `0` in airplane mode. `cmState` is `CONNECTED`, or
@@ -178,7 +365,7 @@ pub fn synced() {
 // ---- the changes --------------------------------------------------------------------
 
 /// Starts listening, for the life of the daemon. Without the thread a change
-/// is noticed at the next look of the sync loop.
+/// is noticed at the next look of the sync loop or the next tap.
 pub fn listen(config: &Config) {
     if !enabled(config) {
         return;
@@ -189,42 +376,75 @@ pub fn listen(config: &Config) {
         .stack_size(256 * 1024)
         .spawn(move || {
             let spawn = || lipc::wait_network_events(&config, CHILD_CAP.as_secs());
-            let changed = || {
-                forget();
-                signals::nudge();
+            // Nothing is spawned on a paused device.
+            let asked = || (!guard::locally_paused(&config)).then(|| ask(&config));
+            let hear = |heard| {
+                if let Some(state) = MEMORY.hear(heard, &since_boot, &asked) {
+                    catch_up(&config, state);
+                    // The loop looks for itself what that means for it.
+                    signals::nudge();
+                }
             };
-            run(&spawn, &changed, &signals::stopping, LISTEN_AGAIN);
+            run(&spawn, &hear, &signals::stopping, &Waits::REAL);
         });
     if let Err(error) = started {
         logln!("network: cannot listen to Wi-Fi's changes ({error}); a sync starts a little later");
     }
 }
 
+/// The listening thread's waits, injectable for tests.
+struct Waits {
+    again: Duration,
+    settle: [Duration; 2],
+    renew: Duration,
+}
+
+impl Waits {
+    const REAL: Waits = Waits {
+        again: LISTEN_AGAIN,
+        settle: SETTLE,
+        renew: RENEW,
+    };
+}
+
 /// The listening thread: one child after the other, until `over`.
 fn run(
     spawn: &dyn Fn() -> Option<Child>,
-    changed: &dyn Fn(),
+    hear: &dyn Fn(Heard),
     over: &dyn Fn() -> bool,
-    again: Duration,
+    waits: &Waits,
 ) {
+    let again = waits.again;
     let mut said = false;
     let mut wait = again;
     while !over() {
         if let Some(mut child) = spawn() {
             if let Some(events) = child.stdout.take() {
                 let mut source = FdSource::new(events.as_raw_fd());
+                let mut looks = waits.settle.iter();
+                let mut began = false;
                 loop {
-                    match source.poll(IDLE) {
+                    let next = looks.next();
+                    match source.poll(next.copied().unwrap_or(waits.renew)) {
                         // Which line it is does not matter: the Kindle is asked.
                         Poll::Data(_) => {
                             (said, wait) = (false, again);
-                            changed();
+                            looks = waits.settle.iter();
+                            hear(Heard::Line);
                         }
                         Poll::Timeout if over() => break,
-                        Poll::Timeout => {}
+                        // A child that ends at once does not get this far, so
+                        // nobody relies on it.
+                        Poll::Timeout if !began => {
+                            began = true;
+                            hear(Heard::Began);
+                        }
+                        Poll::Timeout if next.is_some() => hear(Heard::Later),
+                        Poll::Timeout => hear(Heard::Nothing),
                         Poll::Closed => break,
                     }
                 }
+                hear(Heard::Ended);
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -291,8 +511,7 @@ impl World for Device<'_> {
         screen::alert_up(self.config).unwrap_or(false)
     }
     fn airplane(&self) -> bool {
-        forget();
-        state(self.config) == Network::Airplane
+        no_older_than(self.config, Duration::ZERO) == Network::Airplane
     }
     fn answer(&self, gone: &dyn Fn() -> bool) -> bool {
         lipc::answer_airplane_alert(self.config, gone)
@@ -342,11 +561,20 @@ static TURN: AtomicU64 = AtomicU64::new(0);
 static WATCH: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// The browser has just been started, or loads a page: in airplane mode its
-/// question is looked for, on a thread of its own.
+/// question is looked for, on a thread of its own. When that is not known to be
+/// airplane mode the load is remembered, for `catch_up`.
 pub fn watch_alert(config: &Config) {
-    if state(config) != Network::Airplane {
+    if !enabled(config) {
         return;
     }
+    if state(config) == Network::Airplane {
+        start_watch(config);
+    } else {
+        MEMORY.page_loaded(since_boot());
+    }
+}
+
+fn start_watch(config: &Config) {
     #[cfg(test)]
     {
         WATCHES.with(|watches| watches.set(watches.get() + 1));
@@ -436,25 +664,224 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_good_for_three_seconds_and_for_no_longer() {
-        let known: Known = Mutex::new(None);
-        let asked = Cell::new(0);
-        let answer = Cell::new(Network::Airplane);
-        let ask = || {
-            asked.set(asked.get() + 1);
-            answer.get()
+    fn the_clock_runs_and_starts_with_the_kindle() {
+        let before = since_boot();
+        assert!(before > Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(since_boot() > before);
+    }
+
+    /// A Kindle with a clock of its own that counts how often it is asked.
+    struct Asked {
+        memory: Memory,
+        now: Cell<u64>,
+        says: Cell<Network>,
+        times: Cell<usize>,
+    }
+
+    impl Asked {
+        fn new(says: Network) -> Asked {
+            Asked {
+                memory: Memory::new(),
+                now: Cell::new(1_000),
+                says: Cell::new(says),
+                times: Cell::new(0),
+            }
+        }
+
+        fn no_older_than(&self, age: Duration) -> Network {
+            self.memory.answer(age, &|| Duration::from_secs(self.now.get()), &|| {
+                self.times.set(self.times.get() + 1);
+                Some(self.says.get())
+            })
+        }
+
+        fn tap(&self) -> Network {
+            self.no_older_than(HELD)
+        }
+
+        fn hear(&self, heard: Heard) {
+            self.memory.hear(heard, &|| Duration::from_secs(self.now.get()), &|| {
+                self.times.set(self.times.get() + 1);
+                Some(self.says.get())
+            });
+        }
+
+        fn later(&self, secs: u64) {
+            self.now.set(self.now.get() + secs);
+        }
+    }
+
+    #[test]
+    fn while_nobody_listens_an_answer_is_good_for_three_seconds() {
+        let kindle = Asked::new(Network::Airplane);
+        assert_eq!(kindle.tap(), Network::Airplane);
+        kindle.says.set(Network::Online);
+        kindle.later(2);
+        assert_eq!(kindle.tap(), Network::Airplane);
+        assert_eq!(kindle.times.get(), 1);
+        kindle.later(1);
+        assert_eq!(kindle.tap(), Network::Online);
+        assert_eq!(kindle.times.get(), 2);
+        // Also when the child has ended.
+        kindle.hear(Heard::Began);
+        kindle.hear(Heard::Ended);
+        kindle.later(3);
+        kindle.says.set(Network::Disconnected);
+        assert_eq!(kindle.tap(), Network::Disconnected);
+    }
+
+    #[test]
+    fn while_the_child_listens_no_tap_asks_the_kindle() {
+        let kindle = Asked::new(Network::Online);
+        kindle.hear(Heard::Began);
+        for minute in 0..5 {
+            for _ in 0..6 {
+                let before = kindle.times.get();
+                for _ in 0..5 {
+                    kindle.later(1);
+                    assert_eq!(kindle.tap(), Network::Online);
+                }
+                kindle.later(5);
+                assert_eq!(kindle.times.get(), before, "{minute}");
+            }
+            // The listener's own look, twice a minute.
+            kindle.later(30);
+            kindle.hear(Heard::Nothing);
+        }
+        assert_eq!(kindle.times.get(), 6);
+        // Not when the sync loop has just asked.
+        kindle.later(29);
+        kindle.no_older_than(FRESH);
+        kindle.later(1);
+        kindle.hear(Heard::Nothing);
+        assert_eq!(kindle.times.get(), 7);
+        // The Kindle slept, and the listener with it: the first tap asks, once.
+        kindle.later(8 * 60 * 60);
+        kindle.says.set(Network::Airplane);
+        assert_eq!(kindle.tap(), Network::Airplane);
+        assert_eq!(kindle.tap(), Network::Airplane);
+        assert_eq!(kindle.times.get(), 8);
+    }
+
+    #[test]
+    fn a_line_is_followed_at_once_and_again_when_the_property_is_late() {
+        let kindle = Asked::new(Network::Online);
+        kindle.hear(Heard::Began);
+        kindle.later(20);
+        kindle.says.set(Network::Airplane);
+        kindle.hear(Heard::Line);
+        assert_eq!(kindle.times.get(), 2);
+        assert_eq!(kindle.tap(), Network::Airplane);
+
+        // The line comes first and the new value a moment later.
+        kindle.hear(Heard::Line);
+        kindle.says.set(Network::Online);
+        kindle.later(1);
+        assert_eq!(kindle.tap(), Network::Airplane);
+        kindle.hear(Heard::Later);
+        assert_eq!(kindle.tap(), Network::Online);
+        assert_eq!(kindle.times.get(), 4);
+    }
+
+    #[test]
+    fn an_answer_that_was_asked_for_before_the_line_is_not_kept() {
+        let kindle = Asked::new(Network::Airplane);
+        kindle.hear(Heard::Began);
+        kindle.memory.forget();
+        let clock = || Duration::from_secs(kindle.now.get());
+        // `Turn on Wi-Fi` is tapped while the Kindle still answers.
+        let old = kindle.memory.answer(HELD, &clock, &|| {
+            kindle.memory.forget();
+            Some(Network::Online)
+        });
+        assert_eq!(old, Network::Online);
+        assert_eq!(kindle.tap(), Network::Airplane);
+    }
+
+    #[test]
+    fn a_kindle_that_must_not_be_asked_leaves_nothing_behind() {
+        let kindle = Asked::new(Network::Airplane);
+        let clock = || Duration::from_secs(kindle.now.get());
+        assert_eq!(kindle.memory.hear(Heard::Began, &clock, &|| None), Some(Network::Online));
+        assert_eq!(kindle.tap(), Network::Airplane);
+    }
+
+    #[test]
+    fn a_tap_does_not_wait_while_the_listener_asks() {
+        let memory = Memory::new();
+        let second = || Duration::from_secs(1_000);
+        memory.hear(Heard::Began, &second, &|| Some(Network::Online));
+        std::thread::scope(|scope| {
+            memory.hear(Heard::Later, &second, &|| {
+                // In the middle of the question, from another thread.
+                let tap = scope.spawn(|| memory.answer(HELD, &second, &|| panic!("a tap asked")));
+                assert_eq!(tap.join().unwrap(), Network::Online);
+                Some(Network::Airplane)
+            });
+        });
+        assert_eq!(memory.answer(HELD, &second, &|| panic!("a tap asked")), Network::Airplane);
+    }
+
+    #[test]
+    fn a_page_loaded_before_airplane_mode_was_noticed_is_caught_up_with_once() {
+        let at = |secs: u64| Duration::from_secs(1_000 + secs);
+        let memory = Memory::new();
+        assert!(!memory.missed(Network::Airplane, at(0)), "nothing was loaded");
+        // The property is late: the first look still says Online.
+        memory.page_loaded(at(0));
+        assert!(!memory.missed(Network::Online, at(1)));
+        assert!(memory.missed(Network::Airplane, at(4)));
+        assert!(!memory.missed(Network::Airplane, at(5)));
+        // No line came at all.
+        memory.page_loaded(at(100));
+        assert!(memory.missed(Network::Airplane, at(160)));
+        // There was a network after the load, so it was loaded with one.
+        memory.page_loaded(at(200));
+        assert!(!memory.missed(Network::Online, at(215)));
+        assert!(!memory.missed(Network::Airplane, at(220)));
+        // Too long ago: he has seen the question himself.
+        memory.page_loaded(at(300));
+        assert!(!memory.missed(Network::Airplane, at(400)));
+    }
+
+    const SHORT: Waits = Waits {
+        again: Duration::from_millis(1),
+        settle: [Duration::from_millis(20), Duration::from_millis(20)],
+        renew: Duration::from_millis(20),
+    };
+
+    #[test]
+    fn the_listener_looks_after_a_line_and_goes_on_looking_when_none_comes() {
+        let heard = RefCell::new(Vec::new());
+        let child = RefCell::new(None);
+        // It listens for a while, says one line and then nothing more.
+        let spawn = || {
+            let mut cat = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            *child.borrow_mut() = cat.stdin.take();
+            Some(cat)
         };
-        let start = Instant::now();
-        assert_eq!(cached(&known, start, &ask), Network::Airplane);
-        answer.set(Network::Online);
-        assert_eq!(cached(&known, start + Duration::from_secs(2), &ask), Network::Airplane);
-        assert_eq!(asked.get(), 1);
-        assert_eq!(cached(&known, start + Duration::from_secs(3), &ask), Network::Online);
-        assert_eq!(asked.get(), 2);
-        // A change that was reported is seen at once.
-        answer.set(Network::Disconnected);
-        *hold(&known) = None;
-        assert_eq!(cached(&known, start + Duration::from_secs(3), &ask), Network::Disconnected);
+        let hear = |what| {
+            heard.borrow_mut().push(what);
+            if heard.borrow().len() == 3 {
+                use std::io::Write;
+                let mut pipe = child.borrow_mut();
+                writeln!(pipe.as_mut().unwrap(), "cmConnected").unwrap();
+            }
+        };
+        use Heard::{Began, Ended, Later, Line, Nothing};
+        let line = || heard.borrow().iter().position(|what| *what == Line);
+        run(&spawn, &hear, &|| line().is_some_and(|at| heard.borrow().len() > at + 3), &SHORT);
+        // On a busy machine the line may take a while to come.
+        let line = line().unwrap();
+        let heard = heard.borrow();
+        assert_eq!(heard[..3], [Began, Later, Nothing]);
+        assert!(heard[3..line].iter().all(|what| *what == Nothing));
+        assert_eq!(heard[line..], [Line, Later, Later, Nothing, Ended]);
     }
 
     #[test]
@@ -471,9 +898,9 @@ mod tests {
         };
         run(
             &spawn,
-            &|| told.set(told.get() + 1),
+            &|heard| told.set(told.get() + usize::from(heard == Heard::Line)),
             &|| told.get() >= 2,
-            Duration::from_millis(1),
+            &Waits { again: Duration::from_millis(1), ..Waits::REAL },
         );
         assert_eq!((started.get(), told.get()), (2, 2));
         // One that cannot be started is tried again too, without a line for each.
@@ -483,9 +910,9 @@ mod tests {
                 tries.set(tries.get() + 1);
                 None
             },
-            &|| panic!("nothing has changed"),
+            &|heard| panic!("nothing has changed: {heard:?}"),
             &|| tries.get() >= 3,
-            Duration::from_millis(1),
+            &SHORT,
         );
         assert_eq!(tries.get(), 3);
     }
