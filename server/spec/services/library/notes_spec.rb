@@ -205,6 +205,33 @@ RSpec.describe Library::Notes do
     end
   end
 
+  describe "a book that was deleted and is sent again under its key" do
+    def withheld(of) = described_class.new(Book.find(of.id), serena).withheld
+
+    it "withholds the notes of before, until each has its book again or is really gone" do
+      hers = row(content: "hers")
+      lost = web_row(content: "of the website")
+      row(content: "his", user: elmer)
+      key = book.import_key
+      book.destroy!
+
+      again = create(:book, title: "The Lighthouse Diary", import_key: key)
+      quiet = create(:book, import_key: SecureRandom.uuid)
+      expect(withheld(again)).to eq([ hers.id.to_s, lost.id.to_s ])
+      revs = [ [ again, quiet ].map { |one| summary(of: one).rev } ]
+
+      hers.reload.update!(book: again)
+      expect(described_class.new(again, serena).list.pluck(:id)).to eq([ hers.id.to_s ])
+      expect(withheld(again)).to eq([ lost.id.to_s ])
+      revs << [ again, quiet ].map { |one| summary(of: one).rev }
+
+      lost.reload.destroy!
+      expect(withheld(again)).to eq([])
+      revs << [ again, quiet ].map { |one| summary(of: one).rev }
+      expect(revs.transpose.map { |seen| seen.uniq.size }).to eq([ 3, 3 ])
+    end
+  end
+
   describe "a lone note whose Kindle text goes" do
     let!(:file) { kindle_text_file(book) }
     let!(:note) { sidecar_note(100, content: "Again?") }
@@ -266,6 +293,30 @@ RSpec.describe Library::Notes do
     end
   end
 
+  describe "the notes of a reader whose account is deleted" do
+    let!(:hers) { row(content: "hers") }
+
+    before { create(:delivery, book: book, device: device, owner: serena) }
+
+    def expect_withheld(his)
+      elmer.reload.destroy!
+
+      expect(his.reload.user_id).to be_nil
+      expect(notes.pluck(:id)).to eq([ hers.id.to_s ])
+      expect(described_class.new(Book.find(book.id), serena).withheld).to eq([ his.id.to_s ])
+    end
+
+    it "do not become somebody else's when they are of the website" do
+      create(:reader_position, book: book, user: elmer)
+      expect_withheld(web_row(content: "his", user: elmer))
+    end
+
+    it "do not become somebody else's when they are of a Kindle that has the book for another reader" do
+      create(:reading_state, book: book, device: device, user: elmer)
+      expect_withheld(row(content: "his", user: elmer))
+    end
+  end
+
   describe ".library" do
     it "has every book that was sent, and no other" do
       quiet = create(:book, import_key: SecureRandom.uuid)
@@ -309,7 +360,7 @@ RSpec.describe Library::Notes do
       again = ActiveSupport::Notifications.subscribed(counter, "sql.active_record") { described_class.library(serena) }
 
       expect(again).to eq(first)
-      expect(queries).to be <= 4
+      expect(queries).to be <= 5
     end
 
     it "lists every book when the notes of one cannot be read, that one as it was before" do

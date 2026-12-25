@@ -136,7 +136,9 @@ test("a page that is gone opens about where it was, says so, and leaves the save
   await openBook(page, seed.shortenedId)
 
   await expect(page.locator(".reader-sync-toast")).toContainText("the page you were on is gone")
-  expect(await wordsOnScreen(page)).toMatch(/(Alpha (9|1\d)|Gamma [0-2]) begins/)
+  // Where the chapter was: around the end of Alpha and the start of Gamma. A page
+  // can hold only the end of a paragraph ("So ended Alpha 11.").
+  expect(await wordsOnScreen(page)).toMatch(/(Alpha (9|1\d)|Gamma [0-2])\b/)
   await page.setViewportSize({ width: 700, height: 1000 }) // laid out again, not turned
   await page.waitForTimeout(3000)
   expect(await savedPlace(page, seed.shortenedId)).toEqual(before)
@@ -176,4 +178,33 @@ test("highlights of a replaced book are found again, the web's and the Kindle's,
   await page.getByRole("button", { name: "Highlights and notes" }).click()
   await expect(page.locator(".reader-annotation-item")).toHaveCount(3)
   await expect(page.locator(".reader-annotation-item.is-unresolved")).toHaveText(/Words that nobody finds/)
+})
+
+test("a tap counts by where on the screen it is, on the first page of a chapter as on the last", async ({ page }) => {
+  await signIn(page)
+  await openBook(page, seed.movedId)
+  const root = page.locator("#reader-root")
+  const inView = (go) => page.evaluate((go) => {
+    const view = window.Stimulus.getControllerForElementAndIdentifier(document.querySelector("#reader-root"), "reader").view
+    return go === "first" ? view.goTo(2).then(() => null) : go === "last" ? view.renderer.goTo({ index: 2, anchor: 1 }) : null
+  }, go)
+  const tap = (x) => page.mouse.click(x, 600)
+
+  for (const [ where, turn, back ] of [ [ "first", 700, 100 ], [ "last", 100, 700 ] ]) {
+    await inView(where)
+    const words = await wordsOnScreen(page)
+
+    await tap(400)
+    await expect(root).toHaveClass(/reader-chrome-visible/)
+    await tap(400)
+    await expect(root).not.toHaveClass(/reader-chrome-visible/)
+    expect(await wordsOnScreen(page)).toBe(words)
+
+    await tap(turn)
+    await expect.poll(() => wordsOnScreen(page)).not.toBe(words)
+    await page.waitForTimeout(300) // foliate-js goes nowhere for 100 ms after a turn
+    await tap(back)
+    await expect.poll(() => wordsOnScreen(page)).toBe(words)
+    await page.waitForTimeout(300)
+  }
 })

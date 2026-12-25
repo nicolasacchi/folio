@@ -11,9 +11,7 @@ module SidecarCapture
   # A reading state of +user+ (nil: nobody's) with a bundle on disk whose
   # `.azw3r` member is +azw3r+.
   def synced_state(book:, device:, azw3r:, user: nil)
-    tar = StringIO.new("".b)
-    Gem::Package::TarWriter.new(tar) { |writer| writer.add_file_simple("book.sdr/book.azw3r", 0o644, azw3r.bytesize) { |io| io.write(azw3r) } }
-    bytes = ActiveSupport::Gzip.compress(tar.string)
+    bytes = bundle(azw3r)
 
     path = Library.reading_state_path(book, device, user)
     FileUtils.mkdir_p(path.dirname)
@@ -21,6 +19,13 @@ module SidecarCapture
     create(:reading_state, book: book, device: device, user: user,
       path: path.relative_path_from(Library.reading_states_root).to_s,
       size: bytes.bytesize, sha256: Digest::SHA256.hexdigest(bytes))
+  end
+
+  # The bundle a Kindle sends of a sidecar with this `.azw3r` member.
+  def bundle(azw3r)
+    tar = StringIO.new("".b)
+    Gem::Package::TarWriter.new(tar) { |writer| writer.add_file_simple("book.sdr/book.azw3r", 0o644, azw3r.bytesize) { |io| io.write(azw3r) } }
+    ActiveSupport::Gzip.compress(tar.string)
   end
 
   # One entry of My Clippings.txt as the Paperwhite 12 writes it. +added_on+

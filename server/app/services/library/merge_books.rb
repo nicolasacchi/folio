@@ -64,7 +64,10 @@ class Library::MergeBooks
 
   # The key a program sends the book under (Library::Import) names its EPUB, so
   # it goes where the EPUB went: the next version replaces it there instead of
-  # making a new book. The column is unique, hence the source lets go first.
+  # making a new book. The column is unique, hence the source lets go first. The
+  # highlights and notes go along, also when the source keeps a file and stays:
+  # that program looks for them under the key (Library::Notes), and takes the
+  # ones it does not find for deleted.
   def self.move_import_key(source, target)
     return if source.import_key.nil? || target.import_key
 
@@ -72,6 +75,7 @@ class Library::MergeBooks
     Book.transaction do
       source.update!(import_key: nil)
       target.update!(import_key: key)
+      source.annotations.update_all(book_id: target.id, updated_at: Time.current)
     end
   end
   private_class_method :move_import_key

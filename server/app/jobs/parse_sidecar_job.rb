@@ -1,6 +1,8 @@
 # Extracts best-effort progress signals from a freshly synced .sdr bundle
 # (see Library::SidecarProgress). Cheap (tar.gz inspection, no Calibre),
-# so it lives on the default queue.
+# so it lives on the default queue. The annotations of a bundle that a Kindle
+# sent are rows already when this runs; they are read once more because a
+# clipping or the text of the book can have come since.
 class ParseSidecarJob < ApplicationJob
   queue_as :default
 

@@ -1,6 +1,8 @@
 require 'rails_helper'
 
 RSpec.describe "API v1 reading states", type: :request do
+  include SidecarCapture
+
   let!(:device) { create(:device, name: "kindle-a") }
   let!(:other_device) { create(:device, name: "kindle-b") }
   let!(:book) { create(:book) }
@@ -80,6 +82,67 @@ RSpec.describe "API v1 reading states", type: :request do
         params: "x", headers: headers.merge("X-Sdr-Mtime" => "1")
 
       expect(response).to have_http_status(:not_found)
+    end
+  end
+
+  # A Kindle takes a 200 as "Folio has my highlights", and takes one whose words
+  # are gone out of its file.
+  describe "the highlights and notes of an upload" do
+    def push(body, mtime: 1_752_150_000)
+      put "/api/v1/books/#{book.public_id}/reading_state", params: body, headers: headers.merge("X-Sdr-Mtime" => mtime.to_s)
+    end
+
+    def positions = Annotation.where(book_id: book.id).order(:position_start).pluck(:kind, :position_start)
+
+    let(:three) { [ [ "highlight", 1165 ], [ "highlight", 2061 ], [ "note", 2398 ] ] }
+
+    it "are there with the answer, and stay when the next upload comes before the job has run" do
+      push(bundle(capture("camus_reader1")))
+      expect(response).to have_http_status(:ok)
+      expect(positions).to eq(three)
+
+      push(bundle(File.binread(Rails.root.join("spec/fixtures/sidecars/krds.mbs"))), mtime: 1_752_150_001)
+      expect(positions).to eq(three)
+    end
+
+    it "are the same rows after the job, and after the same upload again" do
+      push(bundle(capture("camus_reader1")))
+      before = Annotation.order(:id).map(&:attributes)
+
+      perform_enqueued_jobs(only: ParseSidecarJob)
+      push(bundle(capture("camus_reader1")))
+
+      expect(Annotation.order(:id).map(&:attributes)).to eq(before)
+      expect(book.reading_states.sole.annotation_count).to eq(3)
+    end
+
+    it "keeps a bundle nobody can read, and leaves it to the job" do
+      whole = bundle(capture("camus_reader1"))
+      broken_tar = ActiveSupport::Gzip.compress("not a tar archive " * 60)
+      [ "sdr-bundle-bytes", whole.byteslice(0, whole.bytesize / 2), broken_tar ].each do |body|
+        expect { push(body) }.to have_enqueued_job(ParseSidecarJob)
+
+        expect(response).to have_http_status(:ok)
+        expect(File.binread(book.reading_states.sole.absolute_path)).to eq(body)
+      end
+      expect(positions).to eq([])
+    end
+
+    it "makes the Kindle try again when they could not be written" do
+      calls = 0
+      allow(Annotation).to receive(:create!).and_wrap_original do |original, **facts|
+        raise ActiveRecord::StatementTimeout, "database is locked" if (calls += 1) == 2
+
+        original.call(**facts)
+      end
+
+      push(bundle(capture("camus_reader1")))
+      expect(response).to have_http_status(:service_unavailable)
+      expect(response.headers["Retry-After"]).to be_present
+
+      push(bundle(capture("camus_reader1")))
+      expect(response).to have_http_status(:ok)
+      expect(positions).to eq(three)
     end
   end
 

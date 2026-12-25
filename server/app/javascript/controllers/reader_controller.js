@@ -503,15 +503,29 @@ export default class extends Controller {
       // exactly this, so ask it directly instead of relying on ordering.
       if (isDocument && this.tappedAnnotation(target, event)) return
 
-      const width = isDocument ? target.defaultView?.innerWidth : target.clientWidth
-      if (!width) return
-      const x = isDocument ? event.clientX : event.clientX - target.getBoundingClientRect().left
-      this.onZoneTap(x / width)
+      const ratio = this.tapRatio(target, event)
+      if (ratio !== null) this.onZoneTap(ratio)
     }
 
     target.addEventListener("pointerdown", onDown, { passive: true })
     target.addEventListener("pointermove", onMove, { passive: true })
     target.addEventListener("click", onClick)
+  }
+
+  // Where on the screen a tap was: 0 at the left edge of the reader, 1 at the
+  // right. A section's own document is no measure of that: its frame is as wide
+  // as all the pages of the chapter side by side, and most of it is off screen
+  // (a page of a fixed-layout book is scaled instead).
+  tapRatio(target, event) {
+    const reader = this.viewportTarget.getBoundingClientRect()
+    if (!reader.width) return null
+    const frame = target.nodeType === Node.DOCUMENT_NODE ? target.defaultView?.frameElement : null
+    let x = event.clientX
+    if (frame) {
+      const rect = frame.getBoundingClientRect()
+      x = rect.left + x * rect.width / target.defaultView.innerWidth
+    }
+    return (x - reader.left) / reader.width
   }
 
   bindDocTapZone(doc) {

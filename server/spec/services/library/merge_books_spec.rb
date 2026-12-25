@@ -56,6 +56,23 @@ RSpec.describe Library::MergeBooks do
       expect(note.reload.book).to eq(source)
     end
 
+    it "go with the key a program looks for them under, although the source keeps a file" do
+      key = SecureRandom.uuid
+      source.update!(import_key: key)
+      create(:book_file, :on_disk, book: source, format: "epub")
+      [ source, target ].each do |book|
+        create(:book_file, :on_disk, book: book, format: "mobi", path: "#{SecureRandom.hex(4)}/dune.mobi")
+      end
+      note = create(:annotation, book: source, user: serena, content: "a passage")
+
+      described_class.call(source, target)
+
+      expect(Book.exists?(source.id)).to be(true)
+      sent = Book.find_by!(import_key: key)
+      expect(sent).to eq(target)
+      expect(Library::Notes.new(sent, serena).list.pluck(:id)).to eq([ note.id.to_s ])
+    end
+
     it "keep the words of a highlight whose file is dropped" do
       create(:book_file, :on_disk, book: target, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3")
       file = kindle_text_file(source)

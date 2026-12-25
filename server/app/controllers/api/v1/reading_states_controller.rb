@@ -59,6 +59,10 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
     )
     state.store!(body, content_mtime: Time.zone.at(mtime), kindle_sha256: book_sha256)
     ParseSidecarJob.perform_later(state.id)
+    # ok means that the highlights and notes are in Folio: the Kindle may take one
+    # out of its file next, and its next upload writes over this bundle, both
+    # before the job has read it. A bundle nobody can read is kept all the same.
+    Library::SidecarAnnotations.import_bundle(state)
 
     render json: { ok: true, mtime: state.content_mtime.to_i, sha256: state.sha256 }
   end

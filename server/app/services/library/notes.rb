@@ -32,7 +32,7 @@ class Library::Notes
       known = Rails.cache.read_multi(*revs.keys.map { |id| cache_key(reader, id) })
       sent.select(:id, :public_id, :import_key, :title).sort_by(&:id).map do |book|
         rev = revs[book.id]
-        next Summary.new(book: book, count: 0, rev: digest([])) unless rev
+        next Summary.new(book: book, count: 0, rev: rev) unless revs.key?(book.id)
 
         Summary.new(book: book, **counted(book, reader, rev, known[cache_key(reader, book.id)]))
       end
@@ -41,14 +41,15 @@ class Library::Notes
     # The reader's own rows, and nobody's in a book that is or was theirs on a
     # Kindle, or that they opened on the website, as in ReaderProfiles.highlights.
     # But what is read here leaves Folio, so nobody's are left out as soon as
-    # somebody else has the book too, or a Kindle has it for everybody: they
-    # could be another reader's.
+    # somebody else has the book too, or a Kindle has it, or its bookmark, for
+    # everybody: they could be another reader's. Those of the website always are:
+    # who made them signed in, and their account is gone.
     def rows(reader)
       rows = Annotation.where(kind: KINDS)
       theirs = [ Delivery, ReaderPosition ].map { |model| model.where(user_id: reader.id).select(:book_id) }
       others = [ Delivery, ReaderPosition, ReadingState ].map { |model| model.where.not(user_id: reader.id).select(:book_id) }
-      others << Delivery.shared.select(:book_id)
-      nobodys = rows.where(user_id: nil)
+      others.push(Delivery.shared.select(:book_id), ReadingState.where(user_id: nil).select(:book_id))
+      nobodys = rows.where(user_id: nil).where.not(source: "web")
       nobodys = nobodys.where(book_id: theirs.first).or(nobodys.where(book_id: theirs.last))
       others.each { |books| nobodys = nobodys.where.not(book_id: books) }
       rows.where(user_id: reader.id).or(nobodys)
@@ -72,19 +73,28 @@ class Library::Notes
       known || { count: 0, rev: "" }
     end
 
-    # { book id => rev } of the books with rows. The Kindle files count: they are
-    # where the words around a passage are read, and its share of the book.
+    # The rows without a book: it was deleted, or nobody knows yet which one a
+    # clipping is from. They come back to a book when it is sent again.
+    def without_book(reader)
+      Annotation.where(kind: KINDS, book_id: nil, user_id: [ reader.id, nil ]).order(:id).pluck(:id)
+    end
+
+    # { book id => rev } of the books with rows; any other book has the default.
+    # The Kindle files count: they are where the words around a passage are read,
+    # and its share of the book.
     def revs(reader, sent)
+      without_book = digest(without_book(reader))
       nobodys = Annotation.where(kind: KINDS, user_id: nil, book_id: sent.select(:id)).order(:id).pluck(:book_id, :id)
         .group_by(&:first)
       marks = rows(reader).where(book_id: sent.select(:id)).order(:id)
         .pluck(:book_id, :id, :updated_at, :position_start, :position_end, :kindle_sha256).group_by(&:first)
       files = BookFile.where(book_id: marks.keys | nobodys.keys, format: Book::KINDLE_FORMATS).order(:id)
         .pluck(:book_id, :sha256, :prepared_sha256).group_by(&:first)
-      (marks.keys | nobodys.keys).to_h do |book_id|
+      revs = Hash.new(digest([ [], [], nil, without_book ]))
+      (marks.keys | nobodys.keys).each_with_object(revs) do |book_id, revs|
         list = marks.fetch(book_id, []).map { |_book, id, updated_at, *place| [ id, updated_at.iso8601(6), *place ] }
         withheld = nobodys.fetch(book_id, []).map(&:last) - list.map(&:first)
-        [ book_id, digest([ list, withheld, files[book_id] ]) ]
+        revs[book_id] = digest([ list, withheld, files[book_id], without_book ])
       end
     end
 
@@ -105,10 +115,12 @@ class Library::Notes
   end
 
   # The ids of what is there and is not given now: nobody's rows in a book that
-  # somebody else has too, and rows whose words are not known, not yet or not any
-  # more. An id that is neither here nor in the list is of a note that is gone.
+  # somebody else has too, rows whose words are not known, not yet or not any
+  # more, and rows without a book, which can be of this one before it was deleted
+  # and sent again. An id that is neither here nor in the list is of a note that
+  # is gone.
   def withheld
-    ids = Annotation.where(book_id: @book.id, kind: KINDS, user_id: [ @reader.id, nil ]).order(:id).pluck(:id)
+    ids = Annotation.where(book_id: [ @book.id, nil ], kind: KINDS, user_id: [ @reader.id, nil ]).order(:id).pluck(:id)
     (ids - passages.flat_map(&:ids)).map(&:to_s)
   end
 

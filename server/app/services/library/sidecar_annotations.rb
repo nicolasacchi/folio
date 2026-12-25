@@ -57,20 +57,28 @@ module Library::SidecarAnnotations
   # state's reader (nobody's for a state with no reader); returns the number
   # of annotations created or enriched. Web-device states are skipped (those
   # bundles are rewrites of a Kindle's own sidecar). Never raises on
-  # malformed input - best effort, like Library::SidecarProgress.
+  # malformed input - best effort, like Library::SidecarProgress - but does when
+  # a row cannot be written: whoever asks must know.
   def import_bundle(state)
     return 0 if state.device.kind == "web" || !File.exist?(state.absolute_path)
 
-    entries = Library::SidecarProgress.read_bundle(state.absolute_path).values
-      .select { |bytes| Library::Krds.krds?(bytes) }
-      .flat_map { |bytes| extract(bytes) }
+    entries = read_entries(state)
     if entries.size > MAX_ENTRIES
       Rails.logger.warn("[sidecar-annotations] book #{state.book_id}: #{entries.size} annotations, importing the first #{MAX_ENTRIES}")
     end
     upsert(book: state.book, device: state.device, user: state.user, entries: entries.first(MAX_ENTRIES),
            version: state.kindle_sha256)
-  rescue Zlib::Error, Gem::Package::Error, Errno::ENOENT
-    0
+  end
+
+  # Every annotation in the bundle; [] for one that cannot be read. The tar
+  # reader says ArgumentError or EOFError of an archive that is broken or cut.
+  def read_entries(state)
+    Library::SidecarProgress.read_bundle(state.absolute_path).values
+      .select { |bytes| Library::Krds.krds?(bytes) }
+      .flat_map { |bytes| extract(bytes) }
+  rescue Zlib::Error, Gem::Package::Error, ArgumentError, EOFError, Errno::ENOENT => error
+    Rails.logger.warn("[sidecar-annotations] book #{state.book_id}: the bundle of state #{state.id} cannot be read: #{error.message}")
+    []
   end
 
   # → array of Entry from one KRDS blob ([] when it does not parse).
