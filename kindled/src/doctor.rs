@@ -381,6 +381,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
         ("CATALOG", config.catalog),
         ("POSITIONS", config.positions),
         ("RESUME", config.resume),
+        ("KEEP_PLACES", config.keep_places),
         ("FULLSCREEN", config.fullscreen),
         ("OFFLINE", config.offline),
     ] {
@@ -508,6 +509,9 @@ fn home_checks(config: &Config, env: &Env) -> Vec<Check> {
     // never be compared.
     let (resume_warn, resume) = crate::home::resume_text(config);
     out.push(Check::new("resume", if resume_warn { Level::Warn } else { Level::Ok }, resume));
+    // A new version of a book: a warning with the switch it does not go with.
+    let (places_warn, places) = crate::sync::places::text(config);
+    out.push(Check::new("places", if places_warn { Level::Warn } else { Level::Ok }, places));
     // Whatever the switch says: a slot file that is there decides what may
     // be done with its book, and one this build cannot read stops all of it.
     for (id, path) in crate::positions::unreadable_slots(config) {

@@ -33,6 +33,10 @@
 //!   * [`edit_live`] is the way in for the one change that is made INSIDE a
 //!     sidecar: with `RESUME=1` the page in the holder's position file
 //!     (resume.rs), right before Folio Home opens the book for them.
+//!   * `KEEP_PLACES=1` changes the pages, underlines and notes in every
+//!     sidecar of a book whose file is replaced (places.rs), and keeps the
+//!     files from before and its plan in the book's directory here, also for
+//!     a book without a slot.
 //!   * [`restore_aside`] puts a reader's sidecar aside that came from the
 //!     server, with `RESUME=1` and a book that is delivered again.
 //!
@@ -44,7 +48,8 @@
 //! The rules of every write here: under the sidecar lock (`lock.rs`); the
 //! local pause and the userstore are checked again right before; sidecars
 //! are only ever renamed, never deleted, and what is in them stays as it is
-//! but for the page [`edit_live`] is for; nothing is created outside
+//! but for the page [`edit_live`] is for and the places of a replaced book;
+//! nothing is created outside
 //! `<base>/positions` but that one file, and the base directory itself is
 //! never created. Only a removal of the book deletes its directory here
 //! ([`remove_book`]), after every sidecar in it reached the server.
@@ -442,7 +447,7 @@ pub(crate) fn real_dir_or_create(path: &Path) -> io::Result<()> {
 /// `<base>/positions/<book id>`, created when missing. The base directory is
 /// `kindled init`'s: when it is gone (the userstore is not mounted) nothing
 /// is built in its place.
-fn ensure_book_dir(config: &Config, book_id: &str) -> io::Result<PathBuf> {
+pub(crate) fn ensure_book_dir(config: &Config, book_id: &str) -> io::Result<PathBuf> {
     if !config.base_dir.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -809,6 +814,9 @@ fn swap(book: &Book, slot: Slot, from: &str, to: &str) -> io::Result<()> {
 /// What a swap needs from the device, injectable for tests.
 pub struct SwapOptions {
     pub lock_paths: Vec<PathBuf>,
+    /// The candidates of the pass lock, for a tap on a book whose replacement
+    /// was cut short (places.rs).
+    pub pass_lock_paths: Vec<PathBuf>,
     /// Tests only: stands in for appmgrd's `activeApp`.
     pub foreground: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// How long to wait for the live sidecar to come to rest.
@@ -824,6 +832,7 @@ impl SwapOptions {
     pub fn real() -> SwapOptions {
         SwapOptions {
             lock_paths: lock::sdr_paths(),
+            pass_lock_paths: lock::default_paths(),
             foreground: None,
             rest_wait: REST_WAIT,
             lock_wait: LOCK_WAIT,
@@ -839,7 +848,7 @@ impl SwapOptions {
         }
     }
 
-    fn foreground(&self, config: &Config, bound: Duration) -> Option<String> {
+    pub(crate) fn foreground(&self, config: &Config, bound: Duration) -> Option<String> {
         match &self.foreground {
             Some(stand_in) => stand_in(),
             None => lipc::active_app_within(config, bound),
@@ -1284,6 +1293,9 @@ pub fn name_owner(
 /// nothing. A swap of a book that may be open in the reader, or while
 /// appmgrd does not yet say which app is in front (`foreground`), is left
 /// unfinished: the next swap or pass step on that book settles it.
+///
+/// Then the same for the places of a book whose replacement was cut short
+/// (places.rs).
 pub fn recover_all(
     config: &Config,
     lock_paths: &[PathBuf],
@@ -1327,6 +1339,7 @@ pub fn recover_all(
             _ => {}
         }
     }
+    crate::sync::places::recover_now(config, &lock::default_paths(), lock_paths, halted, foreground);
 }
 
 /// A book's live sidecar follows the book to its new file name:

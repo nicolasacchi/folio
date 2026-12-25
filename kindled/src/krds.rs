@@ -23,6 +23,20 @@
 //! (`Library::Krds.update_positions`). It is stricter than Folio's: a file
 //! with anything in it that is not understood is not changed at all.
 //!
+//! The underlines, notes and bookmarks are in `<stem>.azw3r`, the same container
+//! with one object that nests ([`annotations`], [`with_annotations`]):
+//!
+//! ```text
+//! annotation.cache.object { i32 how many trees,
+//!   i32 kind, saved.avl.interval.tree { i32 how many,
+//!     annotation.personal.<kind> { start, end, i64 made, i64 changed,
+//!                                  text "0\uFFFC0", for a note its words } } }
+//! ```
+//!
+//! `start` and `end` are strings of digits that count as a page does, and a
+//! tree is in the order of `start`. A bookmark is kind 0, an underline 1, a
+//! note 2. A file with anything else in that object is not changed at all.
+//!
 //! See the panic-freedom note in home_http.rs: the profile aborts on panic,
 //! and these bytes come from another program.
 #![cfg_attr(
@@ -67,6 +81,11 @@ const LAST_READ: &[u8] = b"lpr";
 const FURTHEST: &[u8] = b"fpr";
 /// Every object that holds a page.
 const POSITIONS: [&[u8]; 4] = [LAST_READ, FURTHEST, b"updated_lpr", b"sync_lpr"];
+
+/// The object with every annotation of `<stem>.azw3r`.
+const ANNOTATIONS: &[u8] = b"annotation.cache.object";
+/// The annotations of one kind in it.
+const TREE: &[u8] = b"saved.avl.interval.tree";
 
 /// One value directly inside an object, as far as a page needs it.
 enum Value {
@@ -195,10 +214,8 @@ fn page_in(bytes: &[u8], text: &Range<usize>) -> Option<(u64, Option<usize>)> {
     Some((page, Some(text.end.checked_sub(tail.len())?)))
 }
 
-/// Every page in the file, in its order. `None` unless all of the file is
-/// understood, every object that holds a page has it in a known form, and
-/// exactly one says where the book opens.
-fn spots(bytes: &[u8]) -> Option<Vec<Spot>> {
+/// A cursor behind the head of the file, and how many objects follow.
+fn opened(bytes: &[u8]) -> Option<(Cursor<'_>, u32)> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -211,8 +228,16 @@ fn spots(bytes: &[u8]) -> Option<Vec<Spot>> {
         return None;
     }
     let count = i32::from_be_bytes(cursor.take(4)?.try_into().ok()?);
+    Some((cursor, u32::try_from(count).ok()?))
+}
+
+/// Every page in the file, in its order. `None` unless all of the file is
+/// understood, every object that holds a page has it in a known form, and
+/// exactly one says where the book opens.
+fn spots(bytes: &[u8]) -> Option<Vec<Spot>> {
+    let (mut cursor, count) = opened(bytes)?;
     let mut found: Vec<Spot> = Vec::new();
-    for _ in 0..u32::try_from(count).ok()? {
+    for _ in 0..count {
         let (name, values) = cursor.object()?;
         let name = bytes.get(name)?;
         if !POSITIONS.contains(&name) {
@@ -269,7 +294,16 @@ pub fn with_position(bytes: &[u8], page: u64, at: i64) -> Option<Vec<u8>> {
 /// [`with_position`] with a furthest page of its own; without one it is the
 /// last page.
 pub fn with_pages(bytes: &[u8], pages: Pages, at: i64) -> Option<Vec<u8>> {
-    let millis = at.checked_mul(1000)?.to_be_bytes();
+    repaged(bytes, pages, Some(at.checked_mul(1000)?.to_be_bytes()))
+}
+
+/// The same pages in another text: the numbers change and the times stay,
+/// since nobody read in between.
+pub fn with_moved_pages(bytes: &[u8], pages: Pages) -> Option<Vec<u8>> {
+    repaged(bytes, pages, None)
+}
+
+fn repaged(bytes: &[u8], pages: Pages, millis: Option<[u8; 8]>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len().saturating_add(64));
     let mut done: usize = 0;
     for spot in spots(bytes)? {
@@ -287,13 +321,214 @@ pub fn with_pages(bytes: &[u8], pages: Pages, at: i64) -> Option<Vec<u8>> {
         out.extend_from_slice(&u16::try_from(text.len()).ok()?.to_be_bytes());
         out.extend_from_slice(&text);
         done = spot.text.end;
-        if let Some(time) = spot.time {
+        if let (Some(time), Some(millis)) = (spot.time, millis) {
             out.extend_from_slice(bytes.get(done..time)?);
             out.extend_from_slice(&millis);
             done = time.checked_add(millis.len())?;
         }
     }
     out.extend_from_slice(bytes.get(done..)?);
+    Some(out)
+}
+
+/// What an annotation is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Bookmark,
+    Underline,
+    Note,
+}
+
+/// One annotation: the bytes of the book's text it is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Annotation {
+    pub kind: Kind,
+    pub start: u64,
+    pub end: u64,
+    /// When it was made (unix milliseconds); 0 when the file does not say.
+    pub made: i64,
+}
+
+/// An annotation and where it lies in the file.
+struct Entry {
+    what: Annotation,
+    whole: Range<usize>,
+    start: Range<usize>,
+    end: Range<usize>,
+}
+
+/// The annotations of one kind. `counted`: from the tag of the kind to where
+/// the number of entries begins.
+struct Tree {
+    counted: Range<usize>,
+    entries: Vec<Entry>,
+}
+
+/// [`ANNOTATIONS`]: where the number of trees begins, the trees, and where the
+/// last one ends.
+struct Forest {
+    count: usize,
+    trees: Vec<Tree>,
+    end: usize,
+}
+
+impl Cursor<'_> {
+    fn int(&mut self) -> Option<i32> {
+        (self.byte()? == INT32).then_some(())?;
+        Some(i32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn named(&mut self) -> Option<&[u8]> {
+        (self.byte()? == OBJECT).then_some(())?;
+        let name = self.text()?;
+        self.bytes.get(name)
+    }
+
+    /// A string of digits, written as this module writes one.
+    fn offset(&mut self) -> Option<(u64, Range<usize>)> {
+        (self.byte()? == STRING).then_some(())?;
+        let text = self.text()?;
+        let digits = std::str::from_utf8(self.bytes.get(text.clone())?).ok()?;
+        let offset: u64 = digits.parse().ok()?;
+        (offset.to_string() == digits).then_some((offset, text))
+    }
+
+    fn entry(&mut self, kind: Kind) -> Option<Entry> {
+        let begin = self.at;
+        let name: &[u8] = match kind {
+            Kind::Bookmark => b"annotation.personal.bookmark",
+            Kind::Underline => b"annotation.personal.highlight",
+            Kind::Note => b"annotation.personal.note",
+        };
+        (self.named()? == name).then_some(())?;
+        let (start, start_at) = self.offset()?;
+        let (end, end_at) = self.offset()?;
+        let mut made = None;
+        loop {
+            let value = match self.byte()? {
+                END => break,
+                tag => self.scalar(tag)?,
+            };
+            if let (None, Value::Long(at)) = (made, value) {
+                let time = self.bytes.get(at..at.checked_add(8)?)?;
+                made = Some(i64::from_be_bytes(time.try_into().ok()?));
+            }
+        }
+        (start <= end).then_some(Entry {
+            what: Annotation { kind, start, end, made: made.unwrap_or(0) },
+            whole: begin..self.at,
+            start: start_at,
+            end: end_at,
+        })
+    }
+
+    fn forest(&mut self) -> Option<Forest> {
+        let count = self.at;
+        let mut trees = Vec::new();
+        for _ in 0..u32::try_from(self.int()?).ok()? {
+            let begin = self.at;
+            let kind = match self.int()? {
+                0 => Kind::Bookmark,
+                1 => Kind::Underline,
+                2 => Kind::Note,
+                _ => return None,
+            };
+            (self.named()? == TREE).then_some(())?;
+            let counted = begin..self.at;
+            let mut entries = Vec::new();
+            for _ in 0..u32::try_from(self.int()?).ok()? {
+                entries.push(self.entry(kind)?);
+            }
+            (self.byte()? == END).then_some(())?;
+            trees.push(Tree { counted, entries });
+        }
+        let end = self.at;
+        (self.byte()? == END).then_some(Forest { count, trees, end })
+    }
+}
+
+/// The annotations of a file, `Some(None)` for one that has no object for
+/// them, and `None` unless all of the file is understood.
+fn forest(bytes: &[u8]) -> Option<Option<Forest>> {
+    let (mut cursor, count) = opened(bytes)?;
+    let mut found = None;
+    for _ in 0..count {
+        let begin = cursor.at;
+        let (name, _) = cursor.object()?;
+        if bytes.get(name)? != ANNOTATIONS {
+            continue;
+        }
+        let mut inside = Cursor { bytes, at: begin };
+        inside.named()?;
+        let forest = inside.forest()?;
+        if inside.at != cursor.at || found.replace(forest).is_some() {
+            return None;
+        }
+    }
+    (cursor.at == bytes.len()).then_some(found)
+}
+
+/// Every annotation of a `<stem>.azw3r`, in the order of the file. `None` for
+/// a file that [`with_annotations`] would not change.
+pub fn annotations(bytes: &[u8]) -> Option<Vec<Annotation>> {
+    let trees = forest(bytes)?.map(|forest| forest.trees).unwrap_or_default();
+    Some(trees.iter().flat_map(|tree| &tree.entries).map(|entry| entry.what).collect())
+}
+
+/// The same file with each annotation at another place, `places` being one
+/// for each of [`annotations`]; one without a place goes. The order by start
+/// is kept where the file had it, and a kind that has none left goes too, as
+/// the Kindle has no empty tree. Every other byte is copied.
+pub fn with_annotations(bytes: &[u8], places: &[Option<(u64, u64)>]) -> Option<Vec<u8>> {
+    let Some(forest) = forest(bytes)? else {
+        return places.is_empty().then(|| bytes.to_vec());
+    };
+    let mut places = places.iter();
+    let number = |out: &mut Vec<u8>, count: usize| -> Option<()> {
+        out.push(INT32);
+        out.extend_from_slice(&i32::try_from(count).ok()?.to_be_bytes());
+        Some(())
+    };
+    let mut trees = Vec::new();
+    for tree in &forest.trees {
+        let sorted = tree.entries.is_sorted_by_key(|entry| entry.what.start);
+        let mut kept = Vec::new();
+        for entry in &tree.entries {
+            if let Some((start, end)) = places.next()? {
+                kept.push((*start, *end, entry));
+            }
+        }
+        if sorted {
+            kept.sort_by_key(|(start, _, _)| *start);
+        }
+        if !kept.is_empty() || tree.entries.is_empty() {
+            trees.push((tree, kept));
+        }
+    }
+    if places.next().is_some() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(64));
+    out.extend_from_slice(bytes.get(..forest.count)?);
+    number(&mut out, trees.len())?;
+    for (tree, kept) in trees {
+        out.extend_from_slice(bytes.get(tree.counted.clone())?);
+        number(&mut out, kept.len())?;
+        for (start, end, entry) in kept {
+            let mut done = entry.whole.start;
+            for (value, text) in [(start, &entry.start), (end, &entry.end)] {
+                let value = value.to_string();
+                // The two bytes in front of the text are its length.
+                out.extend_from_slice(bytes.get(done..text.start.checked_sub(2)?)?);
+                out.extend_from_slice(&u16::try_from(value.len()).ok()?.to_be_bytes());
+                out.extend_from_slice(value.as_bytes());
+                done = text.end;
+            }
+            out.extend_from_slice(bytes.get(done..entry.whole.end)?);
+        }
+        out.push(END);
+    }
+    out.extend_from_slice(bytes.get(forest.end..)?);
     Some(out)
 }
 
@@ -385,6 +620,34 @@ pub(crate) mod samples {
             object("page.history.store", &[int(0)]),
             object("whisperstore.migration.status", &[vec![BOOL, 0], vec![BOOL, 0]]),
             object("lpr", &[vec![BYTE, 2], text(last), long(millis)]),
+        ])
+    }
+
+    /// An annotation: its start, its end, when it was made and, for a note,
+    /// its words.
+    pub type Mark<'a> = (u64, u64, i64, &'a str);
+
+    /// An annotation file: every tree as its kind and its entries.
+    pub fn annotated(trees: &[(i32, &[Mark])]) -> Vec<u8> {
+        let int = |value: i32| [&[INT32][..], &value.to_be_bytes()].concat();
+        let mut values = vec![int(trees.len() as i32)];
+        for (kind, entries) in trees {
+            let name = ["bookmark", "highlight", "note"][*kind as usize];
+            let mut tree = vec![int(entries.len() as i32)];
+            for (start, end, made, words) in *entries {
+                let mut entry = vec![text(&start.to_string()), text(&end.to_string())];
+                entry.extend([long(*made), long(*made), text("0\u{fffc}0")]);
+                if *kind == 2 {
+                    entry.push(text(words));
+                }
+                tree.push(object(&format!("annotation.personal.{name}"), &entry));
+            }
+            values.extend([int(*kind), object("saved.avl.interval.tree", &tree)]);
+        }
+        blob(&[
+            object("next.in.series.info.data", &[vec![STRING, 1]]),
+            object("annotation.cache.object", &values),
+            object("ReaderMetrics", &[int(1), text("booklaunchedbefore"), text("true")]),
         ])
     }
 
@@ -530,5 +793,132 @@ mod tests {
         assert_eq!(pages(&new), Some(Pages { last: 1874, furthest: None }));
         // It is a file like any other from then on.
         assert_eq!(with_position(&new, 36_750, AT), Some(first(36_750, AT)));
+    }
+    /// Files a Paperwhite 12 wrote, with the annotations a hex dump shows.
+    const PAPERWHITE: [(&[u8], [Annotation; 3]); 3] = {
+        const fn all(numbers: [u64; 6], made: [i64; 3]) -> [Annotation; 3] {
+            let [a, b, c, d, e, f] = numbers;
+            let [first, second, note] = made;
+            [
+                Annotation { kind: Kind::Underline, start: a, end: b, made: first },
+                Annotation { kind: Kind::Underline, start: c, end: d, made: second },
+                Annotation { kind: Kind::Note, start: e, end: f, made: note },
+            ]
+        }
+        [
+            (
+                include_bytes!("../fixtures/sidecars/pw12_camus_reader1.azw3r"),
+                all(
+                    [1165, 1819, 2061, 2409, 2398, 2409],
+                    [0x01a2_9ddc_6d17, 0x01a2_9ddc_7bf0, 0x01a2_9ddc_8d47],
+                ),
+            ),
+            (
+                include_bytes!("../fixtures/sidecars/pw12_camus_reader2.azw3r"),
+                all(
+                    [6363, 6944, 7139, 7635, 7622, 7635],
+                    [0x01a2_9ddb_b192, 0x01a2_9ddb_be77, 0x01a2_9ddb_d4c7],
+                ),
+            ),
+            (
+                include_bytes!("../fixtures/sidecars/pw12_pirandello.azw3r"),
+                all(
+                    [8251, 8551, 8990, 9168, 9167, 9168],
+                    [0x01a2_9397_701f, 0x01a2_9397_8a59, 0x01a2_9397_bfdb],
+                ),
+            ),
+        ]
+    };
+
+    fn stay(found: &[Annotation]) -> Vec<Option<(u64, u64)>> {
+        found.iter().map(|one| Some((one.start, one.end))).collect()
+    }
+
+    #[test]
+    fn annotations_that_stay_where_they_are_give_the_very_file_the_kindle_wrote() {
+        for (file, expected) in PAPERWHITE {
+            assert_eq!(annotations(file).unwrap(), expected);
+            assert_eq!(hex(&with_annotations(file, &stay(&expected)).unwrap()), hex(file));
+        }
+        // One that is not in the order of start is not put in order either.
+        let odd = annotated(&[(1, &[(900, 950, 1, ""), (100, 150, 2, "")])]);
+        assert_eq!(with_annotations(&odd, &[Some((900, 950)), Some((100, 150))]).unwrap(), odd);
+        // The rest of the file is there, and nothing to move.
+        let none = with_texts("5", "5", 0);
+        assert_eq!(annotations(&none), Some(Vec::new()));
+        assert_eq!(with_annotations(&none, &[]).unwrap(), none);
+    }
+
+    #[test]
+    fn moved_annotations_keep_their_words_and_dates_and_the_order_of_the_file() {
+        let file = annotated(&[
+            (0, &[(5, 5, 11, "")]),
+            (1, &[(100, 150, 21, ""), (400, 460, 22, ""), (900, 950, 23, "")]),
+            (2, &[(455, 460, 31, "Why?"), (940, 950, 32, "Egon said so")]),
+        ]);
+        // The chapter of the first underline is behind the others now, the
+        // second underline is gone, and one number has more digits.
+        let places = [
+            Some((7, 7)),
+            Some((12_000, 12_050)),
+            None,
+            Some((90, 140)),
+            Some((300, 301)),
+            Some((130, 140)),
+        ];
+        let expected = annotated(&[
+            (0, &[(7, 7, 11, "")]),
+            (1, &[(90, 140, 23, ""), (12_000, 12_050, 21, "")]),
+            (2, &[(130, 140, 32, "Egon said so"), (300, 301, 31, "Why?")]),
+        ]);
+        assert_eq!(hex(&with_annotations(&file, &places).unwrap()), hex(&expected));
+        // No underline left: no tree of underlines.
+        let places = [Some((5, 5)), None, None, None, Some((455, 460)), Some((940, 950))];
+        let expected = annotated(&[
+            (0, &[(5, 5, 11, "")]),
+            (2, &[(455, 460, 31, "Why?"), (940, 950, 32, "Egon said so")]),
+        ]);
+        assert_eq!(hex(&with_annotations(&file, &places).unwrap()), hex(&expected));
+        assert_eq!(with_annotations(&file, &places[1..]), None, "one place for each");
+    }
+
+    #[test]
+    fn an_annotation_file_that_is_damaged_or_holds_a_kind_nobody_knows_is_left_alone() {
+        let (file, found) = PAPERWHITE[0];
+        for cut in 0..file.len() {
+            assert_eq!(annotations(&file[..cut]), None, "cut at {cut}");
+        }
+        for at in 0..file.len() {
+            for bits in [0x55, 0x01, 0x80] {
+                let mut bent = file.to_vec();
+                bent[at] ^= bits;
+                let _ = with_annotations(&bent, &stay(&found));
+            }
+        }
+        let good = annotated(&[(1, &[(100, 150, 21, "")])]);
+        for (old, new) in [
+            // Another kind, another name, a number in another form, an end
+            // before its start.
+            (&[INT32, 0, 0, 0, 1, OBJECT][..], &[INT32, 0, 0, 0, 10, OBJECT][..]),
+            (b"personal.highlight", b"personal.hi-lights"),
+            (b"\0\x03100", b"\0\x030x9"),
+            (b"\0\x03100", b"\0\x03010"),
+            (b"\0\x03150", b"\0\x03015"),
+            (b"\0\x03150", b"\0\x03020"),
+            (b"\0\x03150", b"\0\x03 99"),
+            (b"\0\x03150", b"\0\x0299"),
+        ] {
+            let mut bent = good.clone();
+            let at = bent.windows(old.len()).position(|window| window == old).unwrap();
+            drop(bent.splice(at..at + old.len(), new.iter().copied()));
+            assert_eq!(annotations(&bent), None, "{new:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_in_another_version_of_the_book_keeps_the_time_it_was_read() {
+        let before = with_texts("31740", "12036", 1_797_700_000_000);
+        let moved = with_moved_pages(&before, Pages { last: 108_250, furthest: Some(131_740) });
+        assert_eq!(hex(&moved.unwrap()), hex(&with_texts("131740", "108250", 1_797_700_000_000)));
     }
 }
