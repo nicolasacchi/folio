@@ -44,6 +44,9 @@ fn features_line(config: &Config) -> String {
     if config.resume {
         line.push_str(" resume=1");
     }
+    if config.keep_places {
+        line.push_str(" keep_places=1");
+    }
     line
 }
 
@@ -208,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_is_named_among_the_features_only_when_it_is_on() {
+    fn some_features_are_named_only_when_they_are_on() {
         let root = dir("render-resume");
         let mut config = config(&root);
         let text = |config: &Config| render(config, &Ok(SyncReport::default()), None, "now", "9.9");
@@ -216,6 +219,8 @@ mod tests {
         assert!(!off.contains("resume"), "{off}");
         config.resume = true;
         assert_eq!(text(&config), off.replace("positions=0\n", "positions=0 resume=1\n"));
+        config.keep_places = true;
+        assert_eq!(text(&config), off.replace("positions=0\n", "positions=0 resume=1 keep_places=1\n"));
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -197,20 +197,17 @@ class Reader::KindleText
   # The words from one offset up to another, whole ones, or nil when there are
   # none.
   def between(from, to)
-    first = character_from(from)
-    last = character_before([ to, from + 1 ].max)
-    return nil unless first && last && first <= last
-
-    first -= 1 while first.positive? && one_word?(first - 1)
-    last += 1 while last < characters - 1 && one_word?(last)
-    text(first, last).squish.presence
+    first, last = whole_words(from, to)
+    text(first, last).squish.presence if first
   end
 
   # The sentence up to a place, as [ what comes before the place, the words of
   # the place itself ]; nil when there are none.
   def sentence(from, to)
     words = between(from, to) or return
-    before = around(from)[:before]
+    # A place inside a word: +words+ has all of it.
+    twice = character_from(from) - whole_words(from, to).first
+    before = around(from)[:before].then { |text| text[0, text.length - twice].to_s }
     last_end = before.rindex(SENTENCE_END)
     [ last_end ? before[last_end..].sub(SENTENCE_END, "") : before, words ]
   end
@@ -292,6 +289,18 @@ class Reader::KindleText
   def last_before(packed, offset)
     before = (first_from(packed, offset) || packed.bytesize / 4) - 1
     before unless before.negative?
+  end
+
+  # The first and the last character of the words from one offset up to another,
+  # or nil when there are none.
+  def whole_words(from, to)
+    first = character_from(from)
+    last = character_before([ to, from + 1 ].max)
+    return nil unless first && last && first <= last
+
+    first -= 1 while first.positive? && one_word?(first - 1)
+    last += 1 while last < characters - 1 && one_word?(last)
+    [ first, last ]
   end
 
   # Are the character and the next one letters of one word, with no tag
