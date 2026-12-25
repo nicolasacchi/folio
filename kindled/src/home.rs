@@ -15,10 +15,12 @@
 //!     failure is the same 404; the token and the URL are never logged;
 //!   * the HTTP thread never touches the pass lock, never contacts the
 //!     server and never blocks the sync loop: the two share atomics and a
-//!     wake pipe, nothing else. It writes under `/mnt/us` in exactly two
-//!     cases, both right before a book opens: the swap of reader positions
-//!     and the website's page, below; with `POSITIONS=0` (the default) it
-//!     writes nothing there at all;
+//!     wake pipe, nothing else. It writes under `/mnt/us` in few cases. Two are
+//!     right before a book opens: the swap of reader positions and the
+//!     website's page, below. The others are for the time without a network
+//!     (`OFFLINE=1`): a book to be sent later, the reader who was chosen, and
+//!     kb's copies. With `POSITIONS=0` and `OFFLINE=0` (the defaults) it writes
+//!     nothing there at all;
 //!   * a bind failure, a missing random source or an unwritable runtime file
 //!     means "no Folio Home", never "no daemon".
 //!
@@ -74,6 +76,19 @@
 //! everywhere. When that page may not have the whole screen, the same address
 //! leads to the site itself in the plain browser.
 //!
+//! Without a network (`OFFLINE=1`) that address leads to copies of the site's
+//! documents, which kept_page.rs serves below `/kept/<n>/`. What is done there
+//! is kept, and a tap after the network is back may wait up to three seconds
+//! while it is sent to the site. So this thread writes a few small files under
+//! `<base>/kept` too, and talks to a site: never while the device stands still.
+//!
+//! Every other page knows of the network too (network.rs): the bar says
+//! `Offline`, `POST /wifi` ends airplane mode, the catalog shows the screens it
+//! still has and keeps a book that is sent, and nothing wakes the sync loop for
+//! a pass that could only fail. And every page is changed by a script instead
+//! of a page load, because the browser asks for a connection at each of those
+//! (swap.rs, `answer`).
+//!
 //! See the panic-freedom note in home_http.rs: the profile aborts on panic,
 //! so this code is written not to.
 #![cfg_attr(
@@ -111,15 +126,18 @@ use crate::config::{Config, HomeLink, LAUNCHER_PATH, MAX_HOME_LINKS, USERSTORE_R
 use crate::home_bars::{BarKeeper, Target, Wish};
 use crate::home_http::{self, Form, Method, Reject, Request, Response};
 use crate::home_page::{
-    self, BookView, Frame, Gate, Leave, Notice, PageModel, PassOutcome, Pending, People, Place,
-    Question, Shelf, Sort, SyncStatus, Undone, View, WebPlace, Where,
+    self, BookView, Frame, Gate, Leave, Net, Notice, PageModel, PassOutcome, Pending, People, Place,
+    Question, Shelf, SiteView, Sort, SyncStatus, Undone, View, WebPlace, Where,
 };
+use crate::kept_page::{self, Visit};
+use crate::network::Network;
 use crate::positions::{self, Held, Refusal, SwapOptions};
 use crate::resume::{self, Folio, Own, Undo, Verdict};
 use crate::state::{BookState, State};
 use crate::sync::SyncReport;
 use crate::{
-    device, guard, home_cache, home_watch, lastsync, launcher, lipc, lock, screen, sdr, signals,
+    device, guard, home_cache, home_watch, kept, lastsync, launcher, lipc, lock, network, screen,
+    sdr, signals, swap,
 };
 
 /// Where the runtime file (URL + pid) goes, on tmpfs, first usable wins.
@@ -141,6 +159,8 @@ static PASS_BEGAN_UNIX: AtomicI64 = AtomicI64::new(0);
 /// Unix seconds the last pass began that ran to its end and refreshed the
 /// cache: how old what the cache says is. 0 = none yet.
 static GOOD_PASS_UNIX: AtomicI64 = AtomicI64::new(0);
+/// Unix seconds that pass ended: what `Offline · synced 10:55` says.
+static SYNCED_UNIX: AtomicI64 = AtomicI64::new(0);
 /// 0 open, 1 the server paused the device, 2 the pass was frozen.
 static GATE_CLOSED_BY_PASS: AtomicU8 = AtomicU8::new(0);
 /// The wake pipe exists, so "Sync now" can work.
@@ -159,10 +179,17 @@ pub fn pass_started() {
     PASS_RUNNING.store(true, Ordering::SeqCst);
 }
 
+/// Called instead of [`pass_finished`] when the network went away during the
+/// pass: that is no failure, so what the page says about the last one stands.
+pub fn pass_broken_off() {
+    PASS_RUNNING.store(false, Ordering::SeqCst);
+}
+
 /// Called right after `sync::run`: records how the pass ended for the page's
 /// footer and closes (or reopens) the gate that the pass's findings imply.
 pub fn pass_finished(outcome: &Result<SyncReport, ApiError>) {
     PASS_RUNNING.store(false, Ordering::SeqCst);
+    network::synced();
     let record = |result: PassOutcome, errors: usize| {
         LAST_PASS_OUTCOME.store(result.to_u8(), Ordering::SeqCst);
         LAST_PASS_ERRORS.store(u32::try_from(errors).unwrap_or(u32::MAX), Ordering::SeqCst);
@@ -188,6 +215,7 @@ pub fn pass_finished(outcome: &Result<SyncReport, ApiError>) {
             } else {
                 GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
                 GOOD_PASS_UNIX.store(PASS_BEGAN_UNIX.load(Ordering::SeqCst), Ordering::SeqCst);
+                SYNCED_UNIX.store(unix_now(), Ordering::SeqCst);
                 if report.errors.is_empty() {
                     record(PassOutcome::Ok, 0);
                 } else {
@@ -263,8 +291,8 @@ fn full_screen_wanted(config: &Config) -> bool {
 /// its bars. Then the guard that covers such an end of this one; without it
 /// the pages stay as they are with `FULLSCREEN=0` (screen.rs logs why).
 ///
-/// With `FULLSCREEN=0` nothing is asked of the X server, so bars left away by
-/// an earlier run stay away until the daemon has been started once with
+/// With `FULLSCREEN=0` nobody looks at the browser's window, so bars left away
+/// by an earlier run stay away until the daemon has been started once with
 /// `FULLSCREEN=1`, or the browser's process is a new one (after a restart of
 /// the Kindle). `kindled doctor` says so.
 pub fn prepare_screen(config: &Config) {
@@ -349,6 +377,14 @@ fn bar_response(ctx: &Ctx, form: &Form) -> Response {
     if !screen::enabled(&ctx.config) {
         return reject("route");
     }
+    let address = address_of(ctx, form);
+    let joint = if address.contains('?') { '&' } else { '?' };
+    Response::see_other(format!("{address}{joint}bar=1"))
+}
+
+/// The page a button was on, for a `Location` header: a catalog page when the
+/// form has `k`, else one of Folio Home's.
+fn address_of(ctx: &Ctx, form: &Form) -> String {
     if form.get("k").is_some() && ctx.catalog.is_some() {
         let page = Params {
             w: 0,
@@ -356,13 +392,11 @@ fn bar_response(ctx: &Ctx, form: &Form) -> Response {
             n: None,
             ..Params::from_form(form)
         };
-        let address = page.href(&ctx.token).replace("&amp;", "&");
-        let joint = if address.contains('?') { '&' } else { '?' };
-        return Response::see_other(format!("{address}{joint}bar=1"));
+        return page.href(&ctx.token).replace("&amp;", "&");
     }
     let view = view_of(&ctx.config, form);
-    Response::see_other(format!(
-        "/{}/home?v={}&p={}{}{}&bar=1",
+    format!(
+        "/{}/home?v={}&p={}{}{}",
         ctx.token,
         view.code(),
         page_number(form.get("p")),
@@ -372,7 +406,36 @@ fn bar_response(ctx: &Ctx, form: &Form) -> Response {
             "&"
         ),
         question_query(view, form)
-    ))
+    )
+}
+
+/// The network as a page may know it. A device that stands still is not
+/// asked: its pages say what holds it up instead.
+fn network_now(ctx: &Ctx, gate: Option<Gate>) -> Network {
+    match gate {
+        None => network::state(&ctx.config),
+        Some(_) => Network::Online,
+    }
+}
+
+/// `POST /wifi`: ends airplane mode. The answer is the page the button was on
+/// (`l`: the page around the site of that link), which refreshes itself until
+/// the network is there and the sync it starts has run. A Kindle that is not in
+/// airplane mode any more has nothing to do.
+fn wifi_response(ctx: &Ctx, form: &Form) -> Response {
+    let refused = match ctx.gate() {
+        Err(gate) => Some(notice_for(gate)),
+        Ok(()) if network::state(&ctx.config) != Network::Airplane => None,
+        Ok(()) if network::turn_on(&ctx.config) => None,
+        Ok(()) => Some(Notice::Failed),
+    };
+    if let Some(notice) = refused {
+        return to_view(ctx, View::Home, Some(notice));
+    }
+    match site_for(ctx, form.get("l")) {
+        Some(link) => Response::see_other(kept_page::site_address(&ctx.config, &ctx.token, link, form)),
+        None => Response::see_other(address_of(ctx, form)),
+    }
 }
 
 /// The link a request names by the n of its `HOME_LINK_n`: one digit, and
@@ -422,7 +485,12 @@ fn out_response(ctx: &Ctx, query: &str) -> Response {
 /// has no use for a second header: there the same address leads to the site
 /// itself, so the icon of a link works also with full screen off, on a paused
 /// device and when the X server does not answer.
-fn site_response(ctx: &Ctx, number: &str) -> Response {
+///
+/// Without a network it leads to the copies that kindled keeps of the site
+/// (`OFFLINE=1`), and nothing is framed: a new frame makes the browser ask for a
+/// network. With one, what was done in the copies is sent first, and `query`
+/// may say at which place of a kept document the site opens.
+fn site_response(ctx: &Ctx, number: &str, query: &str) -> Response {
     let Some(link) = site_link(&ctx.config, Some(number)) else {
         return reject("route");
     };
@@ -433,11 +501,57 @@ fn site_response(ctx: &Ctx, number: &str) -> Response {
         target: Target::Site(link.number),
         ..Wish::default()
     };
-    match (&link.frame, frame_for(ctx, ctx.gate().err(), wish)) {
-        (Some(origin), Frame::Full) => {
-            Response::framing(home_page::site_page(&ctx.token, link), origin)
+    let gate = ctx.gate().err();
+    let halted = gate.is_some();
+    let full = frame_for(ctx, gate, wish) == Frame::Full;
+    let origin = link.frame.as_deref().unwrap_or_default();
+    if kept::online(&ctx.config, link, halted) {
+        let refused = kept::refused(&ctx.config, link);
+        let link = &kept_page::link_at(&ctx.config, link, query);
+        if !full {
+            return leave_for(ctx, link);
         }
-        _ => leave_for(ctx, link),
+        let view = if refused {
+            kept_page::refused_view(link)
+        } else {
+            SiteView::of(link)
+        };
+        return Response::framing(home_page::site_page(&ctx.token, link, &view), origin);
+    }
+    match kept_page::copies_at(&ctx.config, &ctx.token, link, query) {
+        Some(copies) => Response::see_other(copies),
+        None => {
+            let view = kept_page::nothing_view(&ctx.config, &ctx.token, link);
+            Response::html(home_page::site_page(&ctx.token, link, &view))
+        }
+    }
+}
+
+/// `/kept/<n>/...`: the copies of the site of link `n`. For the links that have
+/// a page around them, and never for a child, as with the site itself. They
+/// are pages of ours, so the browser's bars are away as on every other.
+fn kept_response(ctx: &Ctx, request: &Request, number: &str, path: &[&str]) -> Response {
+    let Some(link) = site_for(ctx, Some(number)) else {
+        return reject("route");
+    };
+    let gate = ctx.gate().err();
+    let wish = Wish {
+        target: Target::Site(link.number),
+        ..Wish::default()
+    };
+    let visit = Visit {
+        config: &ctx.config,
+        token: &ctx.token,
+        link,
+        halted: gate.is_some(),
+        full: frame_for(ctx, gate, wish) == Frame::Full,
+    };
+    match request.method {
+        Method::Get => kept_page::page(&visit, path, &request.query),
+        Method::Post => match post_form(request, ctx.port) {
+            Ok(form) => kept_page::act(&visit, path, &form).unwrap_or_else(|| reject("route")),
+            Err(why) => reject(why),
+        },
     }
 }
 
@@ -462,7 +576,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// 32 bytes from `/dev/urandom`, as 64 lower-case hex characters. Never a
 /// weaker fallback.
-fn random_token() -> Result<String, String> {
+pub fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -618,6 +732,7 @@ pub fn read_runtime() -> Result<Runtime, String> {
 pub struct Home {
     config: Config,
     bars: Arc<BarKeeper>,
+    catalog: Option<Arc<Catalog>>,
     runtime: PathBuf,
     port: u16,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -643,6 +758,14 @@ impl Home {
         match write_runtime(std::slice::from_ref(&self.runtime), &url) {
             Ok(_) => logln!("home: the launcher's file was open to others or gone; written again"),
             Err(error) => logln!("home: cannot write the launcher's file again ({error})"),
+        }
+    }
+
+    /// Folio answers: the books that were sent without a network go out now.
+    /// The catalog's thread sends them; this only tells it to.
+    pub fn send_kept_books(&self) {
+        if let Some(catalog) = &self.catalog {
+            catalog.send_kept();
         }
     }
 
@@ -702,7 +825,7 @@ fn start_with(config: &Config, runtime: &[PathBuf]) -> Option<Home> {
         port,
         firmware: None,
         check_userstore: true,
-        catalog,
+        catalog: catalog.clone(),
         bars: Arc::clone(&bars),
         swap: SwapOptions::real(),
         code: Mutex::default(),
@@ -732,6 +855,7 @@ fn start_with(config: &Config, runtime: &[PathBuf]) -> Option<Home> {
     Some(Home {
         config: config.clone(),
         bars,
+        catalog,
         runtime: runtime_file,
         port,
         token,
@@ -824,15 +948,13 @@ fn handle(ctx: &Ctx, mut stream: TcpStream, first_byte: Duration, total: Duratio
         home_http::read_request(&mut read, first_byte, total)
     };
     let response = match request {
-        Ok(request) => respond(ctx, &request),
+        Ok(request) => answer(ctx, &request),
         Err(reject) => {
             match reject {
-                // An idle or vanished client (Chromium opens spare sockets) is not news.
-                Reject::Timeout | Reject::Closed => {}
+                // A vanished client, or a spare connection of the browser's, is not news.
+                Reject::Closed | Reject::Silent => return,
+                Reject::Timeout => {}
                 Reject::Limits | Reject::Malformed => log_rejection(reject.reason()),
-            }
-            if matches!(reject, Reject::Closed) {
-                return;
             }
             Response::not_found()
         }
@@ -901,6 +1023,68 @@ fn log_rejection(reason: &str) {
     }
 }
 
+/// [`respond`], in the form the browser needs without a network: a page load
+/// would make it ask the system for a connection, so the pages carry the script
+/// that changes them without one (swap.rs). With a network a page is the one
+/// `respond` made, byte for byte.
+///
+/// What is asked for by anybody but the script is a page load: the first tap
+/// after airplane mode was switched on, or the start of the browser. The
+/// browser asks its question then, whatever the answer is, also for a button
+/// that leaves the page as it is. So it is looked for in any case, and by the
+/// network there was before: the button may be `Turn on Wi-Fi`.
+fn answer(ctx: &Ctx, request: &Request) -> Response {
+    if !network::enabled(&ctx.config) {
+        return respond(ctx, request);
+    }
+    if loads_a_page(ctx, request) && network_now(ctx, ctx.gate().err()) == Network::Airplane {
+        network::watch_alert(&ctx.config);
+    }
+    let response = respond(ctx, request);
+    let by_script = swap::by_script(request);
+    if by_script && response.location.is_some() {
+        return swap::redirect(response);
+    }
+    // A 404 stays the uniform one. It says nothing about the network either,
+    // and the script shows it as it is.
+    if response.status != 200 || !response.content_type.starts_with("text/html") {
+        return response;
+    }
+    match network_now(ctx, ctx.gate().err()) {
+        Network::Online => response,
+        Network::Airplane | Network::Disconnected => swap::page(response),
+    }
+}
+
+/// Is the browser loading a page of ours, or sending a form for one? Not for a
+/// picture in a page, for what `kindled home open` says, nor for anybody
+/// without the token.
+fn loads_a_page(ctx: &Ctx, request: &Request) -> bool {
+    let mut path = request.path.split('/').skip(1);
+    let token = path.next().unwrap_or_default();
+    !swap::by_script(request)
+        && home_http::check_host(request.header("host"), ctx.port)
+        && home_http::ct_eq(token.as_bytes(), ctx.token.as_bytes())
+        && !matches!(path.next(), None | Some("cover" | "ccover" | "opening"))
+}
+
+/// Was the form sent from a kept copy of a page of a site? Such a page has our
+/// own origin, so its forms pass where a foreign one does not, and they need no
+/// token: an address that goes up from the page's own has it. kb lets no form
+/// of a document's author through, but the site itself is not ours.
+///
+/// The browser says it in the `Referer`: every page of ours is sent with
+/// `Referrer-Policy: same-origin`, a page that the script writes into the
+/// window keeps that policy and has the address the script gave it, and a kept
+/// page has no tag that could change it (`kept_page::without_metas`). Tried
+/// with a Chromium, with the script and without it, also with a form that asks
+/// for no referrer. A browser that sends none is not told apart: there the token
+/// in the address is the only protection, as for a program on the Kindle.
+fn pressed_in_a_copy(ctx: &Ctx, request: &Request) -> bool {
+    let copies = format!("http://kindle:{}/{}/kept/", ctx.port, ctx.token);
+    request.header("referer").is_some_and(|page| page.starts_with(&copies))
+}
+
 /// The whole routing decision, in the order of the spec: Host, token, route,
 /// then for POST the content type and the origin. Every failure is the same
 /// 404; the log line names only the reason.
@@ -934,10 +1118,21 @@ pub fn respond(ctx: &Ctx, request: &Request) -> Response {
 
 /// `rest`: the path behind the token.
 fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
+    // What a kept page has: its own forms, and the buttons of the header that
+    // Folio put into it.
+    if request.method == Method::Post
+        && !matches!(rest.first(), Some(&("kept" | "wifi" | "bar" | "close")))
+        && pressed_in_a_copy(ctx, request)
+    {
+        return reject("origin");
+    }
     match (request.method, rest) {
         (Method::Get, ["home"]) => page_response(ctx, &request.query),
         (Method::Get, ["cover", name]) => cover_response(ctx, name),
-        (Method::Get, ["site", number]) => site_response(ctx, number),
+        (Method::Get, ["site", number]) => site_response(ctx, number, &request.query),
+        (_, ["kept", number, path @ ..]) if network::enabled(&ctx.config) => {
+            kept_response(ctx, request, number, path)
+        }
         (Method::Post, ["open"]) | (Method::Post, ["sync"]) => {
             let form_type = request
                 .header("content-type")
@@ -988,16 +1183,22 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
         }
         (Method::Post, ["who"]) => match post_form(request, ctx.port) {
             Ok(form) => who_post(ctx, &form),
-            Err(response) => response,
+            Err(why) => reject(why),
         },
         (Method::Post, ["code"]) => match post_form(request, ctx.port) {
             Ok(form) => code_post(ctx, &form),
-            Err(response) => response,
+            Err(why) => reject(why),
         },
+        (Method::Post, ["wifi"]) if network::enabled(&ctx.config) => {
+            match post_form(request, ctx.port) {
+                Ok(form) => wifi_response(ctx, &form),
+                Err(why) => reject(why),
+            }
+        }
         (Method::Post, ["close"]) if screen::enabled(&ctx.config) => {
             match post_form(request, ctx.port) {
                 Ok(_) => close_response(ctx),
-                Err(response) => response,
+                Err(why) => reject(why),
             }
         }
         // `kindled home open`, right before it starts the browser; with `l`
@@ -1023,7 +1224,7 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
                         None => reject("route"),
                     }
                 }
-                Err(response) => response,
+                Err(why) => reject(why),
             }
         }
         // Also when the guard has gone: the page around a site is still on
@@ -1031,7 +1232,7 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
         (Method::Post, ["bar"]) if full_screen_wanted(&ctx.config) => {
             match post_form(request, ctx.port) {
                 Ok(form) => bar_response(ctx, &form),
-                Err(response) => response,
+                Err(why) => reject(why),
             }
         }
         (Method::Get, ["out"]) if screen::enabled(&ctx.config) => {
@@ -1044,7 +1245,7 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
         {
             let form = match post_form(request, ctx.port) {
                 Ok(form) => form,
-                Err(response) => return response,
+                Err(why) => return reject(why),
             };
             let kind = match *verb {
                 "send" => MutKind::Send,
@@ -1059,17 +1260,17 @@ fn route(ctx: &Ctx, request: &Request, rest: &[&str]) -> Response {
 }
 
 /// A POST of the catalog, the People screen or the full-screen header: form
-/// content type, then the origin check.
-fn post_form(request: &Request, port: u16) -> Result<Form, Response> {
+/// content type, then the origin check. Else why it is refused.
+fn post_form(request: &Request, port: u16) -> Result<Form, &'static str> {
     let form_type = request
         .header("content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
     if !form_type.starts_with("application/x-www-form-urlencoded") {
-        return Err(reject("type"));
+        return Err("type");
     }
     if !home_http::check_origin(request.header("origin"), request.header("referer"), port) {
-        return Err(reject("origin"));
+        return Err("origin");
     }
     Ok(Form::from_body(&request.body).unwrap_or_default())
 }
@@ -1222,11 +1423,18 @@ fn to_view(ctx: &Ctx, view: View, notice: Option<Notice>) -> Response {
 /// next page may show, so then a new choice wakes the sync loop and a pass
 /// stores it at once. Until a pass has run to its end (the Kindle is offline,
 /// or paused) the choice lives in memory only, and a daemon that restarts
-/// meanwhile comes back with the reader stored before.
+/// meanwhile comes back with the reader stored before. With `OFFLINE=1` no pass
+/// runs without a network, so then the choice is stored from here.
 fn switch_to(ctx: &Ctx, people: &People, reader: &Reader) -> Response {
     let new = home_cache::chosen_reader().as_deref() != Some(reader.id.as_str());
     home_cache::choose_reader(&reader.id);
     *code_entry(ctx) = CodeEntry::default();
+    if network_now(ctx, ctx.gate().err()) != Network::Online
+        && !PASS_RUNNING.load(Ordering::SeqCst)
+        && !halted(ctx)
+    {
+        home_cache::store_choice(&ctx.config, &reader.id);
+    }
     if new
         && (positions::in_force(&ctx.config, people.readers.len())
             || people.readers.iter().any(|reader| reader.child))
@@ -1317,11 +1525,32 @@ fn cat_response(ctx: &Ctx, query: &str) -> Response {
     let req = catalog::Req::new(&params.k, params.p, &params.q)
         .for_reader(active_id(people.as_ref()))
         .tall(frame != Frame::Stock);
+    // A book they had sent without a network, and Folio refused since.
+    let refused = params
+        .k
+        .strip_prefix("book:")
+        .and_then(|id| catalog.tell(id, active_id(people.as_ref())));
+    if let Some(why) = refused {
+        params.n = params.n.or_else(|| CatNotice::from_code(&why));
+    }
+    let network = network_now(ctx, gate);
+    if network != Network::Online {
+        let mut model = build_model(ctx, &library, people, Ask::home(), gate, frame);
+        model.net.network = network;
+        return Response::html(match catalog.seen_screen(&req) {
+            Some((screen, at)) => {
+                model.net.seen = Some(at);
+                let facts = cat_facts(ctx, catalog, &screen, true);
+                cpage::render_screen(&model, &facts, &params, &screen)
+            }
+            None => cpage::render_offline(&model, &params),
+        });
+    }
     let fetched = catalog.screen(&req, CAT_PAGE_WAIT);
     let model = build_model(ctx, &library, people, Ask::home(), gate, frame);
     let html = match fetched {
         Fetched::Ready(screen) => {
-            let facts = cat_facts(ctx, catalog, &screen);
+            let facts = cat_facts(ctx, catalog, &screen, false);
             cpage::render_screen(&model, &facts, &params, &screen)
         }
         Fetched::Failed(problem) => {
@@ -1338,8 +1567,9 @@ fn cat_response(ctx: &Ctx, query: &str) -> Response {
     Response::html(html)
 }
 
-/// What only this Kindle knows about the screen's book.
-fn cat_facts(ctx: &Ctx, catalog: &Catalog, screen: &capi::Screen) -> Facts {
+/// What only this Kindle knows about the screen's book. `offline`: there is no
+/// network, so a book that was sent before cannot come either.
+fn cat_facts(ctx: &Ctx, catalog: &Catalog, screen: &capi::Screen, offline: bool) -> Facts {
     let config = &ctx.config;
     let mut facts = Facts {
         removals: config.removals,
@@ -1347,8 +1577,10 @@ fn cat_facts(ctx: &Ctx, catalog: &Catalog, screen: &capi::Screen) -> Facts {
         downloading: crate::sync::DL_ID_HASH.load(Ordering::SeqCst),
         book_in_use: false,
         cover_ready: false,
+        kept: false,
     };
     if let capi::Screen::Book(book) = screen {
+        facts.kept = catalog.is_kept(&book.id, offline);
         facts.cover_ready = book
             .cover
             .as_ref()
@@ -1411,6 +1643,17 @@ fn cat_mutation(
 ) -> Option<CatNotice> {
     let config = &ctx.config;
     let on_kindle = || read_state(config).is_some_and(|state| state.books.contains_key(id));
+    let offline = || network_now(ctx, ctx.gate().err()) != Network::Online;
+    // Of the four only a send can wait for the network.
+    let keep = || {
+        if halted(ctx) {
+            return Some(CatNotice::Offline);
+        }
+        catalog.keep(id, reader).err()
+    };
+    if kind != MutKind::Send && offline() {
+        return Some(CatNotice::Offline);
+    }
     match kind {
         MutKind::Send => {
             if !catalog.is_seen(id) {
@@ -1420,6 +1663,9 @@ fn cat_mutation(
                 .and_then(|dir| device::free_bytes(&dir));
             if !cpage::room_for(catalog.size_of(id), free, config.min_free_bytes()) {
                 return Some(CatNotice::NoSpace);
+            }
+            if offline() {
+                return keep();
             }
         }
         MutKind::Remove => {
@@ -1441,6 +1687,15 @@ fn cat_mutation(
     }
     match catalog.mutate(kind, id, reader, CAT_POST_WAIT) {
         Mutated::Answer(Outcome::Done) => (kind == MutKind::Send).then_some(CatNotice::Sent),
+        // The network went between the page and the button.
+        Mutated::Answer(Outcome::Notice(CatNotice::Offline | CatNotice::Unsure))
+            if kind == MutKind::Send && {
+                network::forget();
+                offline()
+            } =>
+        {
+            keep()
+        }
         Mutated::Answer(Outcome::Notice(notice)) => Some(notice),
         Mutated::Answer(Outcome::Silent) => None,
         Mutated::Waiting => Some(CatNotice::Wait),
@@ -1563,6 +1818,8 @@ fn page_response(ctx: &Ctx, query: &str) -> Response {
         bar: form.get("bar") == Some("1"),
         // "Use the X of the browser" needs the browser's bars.
         stock: ask.notice == Some(Notice::NoClose),
+        // The page that waits for the network after `Turn on Wi-Fi`.
+        refresh: form.get("r") == Some("1") && network::enabled(&ctx.config),
         ..Wish::default()
     };
     let frame = frame_for(ctx, gate, wish);
@@ -1920,6 +2177,8 @@ fn save_return(ctx: &Ctx) -> bool {
 
 /// `POST /sync`: wakes the daemon loop. Never queued behind a running pass,
 /// and the pass it causes is the ordinary one (guards, lock, pause all apply).
+/// Without a network there is nothing to wake it for: the page that comes says
+/// `Offline`, and the pass runs by itself when the network is back.
 fn request_sync(ctx: &Ctx) -> Notice {
     if guard::locally_paused(&ctx.config) {
         return Notice::Paused;
@@ -1930,7 +2189,9 @@ fn request_sync(ctx: &Ctx) -> Notice {
     if !WAKE_READY.load(Ordering::SeqCst) {
         return Notice::Failed;
     }
-    signals::request_wake();
+    if network_now(ctx, ctx.gate().err()) == Network::Online {
+        signals::request_wake();
+    }
     Notice::Sync
 }
 
@@ -1974,6 +2235,49 @@ fn last_sync_status(config: &Config) -> SyncStatus {
         outcome,
         errors,
         running,
+    }
+}
+
+/// What a page says about the network and what waits for it. The default, a
+/// Kindle with a network and nothing to send, with `OFFLINE=0` and on a device
+/// that stands still.
+fn net_of(
+    ctx: &Ctx,
+    gate: Option<Gate>,
+    people: Option<&People>,
+    arrived: &dyn Fn(&str) -> bool,
+) -> Net {
+    let config = &ctx.config;
+    if gate.is_some() || !network::enabled(config) {
+        return Net::default();
+    }
+    let child = child_of(people);
+    let books = ctx.catalog.as_ref().map_or(0, |catalog| {
+        catalog
+            .kept()
+            .iter()
+            .filter(|book| !arrived(&book.id) && child.is_none_or(|child| child.id == book.u))
+            .count()
+    });
+    // What was done in the site's copies is not the child's.
+    let actions = if child.is_some() { 0 } else { kept::waiting(config) };
+    let synced = match SYNCED_UNIX.load(Ordering::SeqCst) {
+        // Not in this daemon: the last pass before it, when that went well.
+        0 => Some(last_sync_status(config))
+            .filter(|last| matches!(last.outcome, PassOutcome::Ok | PassOutcome::Errors))
+            .and_then(|last| last.when),
+        when => Some(when),
+    };
+    Net {
+        network: network::state(config),
+        connecting: network::pressed(),
+        synced,
+        waiting: books.saturating_add(actions),
+        refused: ctx
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.refused(active_id(people))),
+        seen: None,
     }
 }
 
@@ -2271,8 +2575,22 @@ fn build_model(
                 });
             }
         }
+        // And those that wait for a network to be sent.
+        for book in catalog.kept() {
+            if !state.books.contains_key(&book.id)
+                && !library.books.contains_key(&book.id)
+                && child.is_none_or(|child| child.id == book.u)
+            {
+                pending.push(Pending {
+                    title: book.title,
+                    owner: None,
+                    children: vec![book.u],
+                });
+            }
+        }
     }
     let on_way = pending.len();
+    let net = net_of(ctx, gate, people.as_ref(), &|id| state.books.contains_key(id));
     let links = if child.is_some() {
         Vec::new()
     } else {
@@ -2312,6 +2630,7 @@ fn build_model(
         undone,
         shelf: ask.shelf,
         sort: ask.sort,
+        net,
     }
 }
 
@@ -2490,6 +2809,30 @@ pub fn full_screen_text(config: &Config) -> (bool, String) {
     }
 }
 
+/// The time without a network in one line, for doctor and `kindled home
+/// status`: `(is_warning, text)`. Nothing is asked of the Kindle.
+pub fn offline_text(config: &Config) -> (bool, String) {
+    if !config.offline {
+        return (false, "off (OFFLINE=0)".to_string());
+    }
+    // It needs the same two switches as the full screen.
+    if let Some(missing) = full_screen_needs(config) {
+        return (true, format!("on: needs {missing}"));
+    }
+    if screen::socket_present(config) {
+        (false, "on".to_string())
+    } else {
+        (
+            true,
+            format!(
+                "on, but there is no X socket at {}: the airplane mode question over the browser \
+                 stays until somebody answers it",
+                config.x_socket.display()
+            ),
+        )
+    }
+}
+
 /// The links with a page of ours around them, by number and label (never the
 /// address), and what they still need. For the log at start and `kindled home
 /// status`.
@@ -2613,6 +2956,7 @@ pub fn status_lines(config: &Config) -> Vec<String> {
             (true, Some(missing)) => format!("off (FULLSCREEN=1 needs {missing})"),
         }
     ));
+    out.push(format!("offline:       {}", offline_text(config).1));
     out.push(format!("full links:    {}", sites_text(config)));
     out.push(format!("link icons:    {}", site_icons_text()));
     out.push(format!(
@@ -2833,6 +3177,9 @@ pub fn open_home(config: &Config, link: Option<usize>) -> Result<String, String>
     if !lipc::open_browser(config, &page_address(&runtime.url, target)) {
         return Err("the Kindle did not accept the request".to_string());
     }
+    // In airplane mode the question over the page is answered from here, which
+    // takes some seconds: this process must not end before.
+    network::finish_watch();
     Ok(match site {
         None => "Folio Home opened".to_string(),
         Some(link) => format!("{} opened", link.label),
@@ -2921,8 +3268,11 @@ mod tests {
             GATE_CLOSED_BY_PASS.store(0, Ordering::SeqCst);
             PASS_BEGAN_UNIX.store(0, Ordering::SeqCst);
             GOOD_PASS_UNIX.store(0, Ordering::SeqCst);
+            SYNCED_UNIX.store(0, Ordering::SeqCst);
             PASS_RUNNING.store(false, Ordering::SeqCst);
             LAST_PASS_UNIX.store(0, Ordering::SeqCst);
+            network::pretend(None);
+            network::synced();
             home_cache::forget_chosen_reader();
             lipc::CALLS.with(|calls| calls.borrow_mut().clear());
             lipc::REFUSED.with(|refused| refused.set(None));
@@ -4093,7 +4443,7 @@ mod tests {
             }
         });
         // Connects, sends nothing, keeps the socket open.
-        let idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let started = std::time::Instant::now();
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream
@@ -4112,7 +4462,11 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        drop(idle);
+        // It was closed without a word: a browser would take any for the answer
+        // to what it asks next on this connection.
+        let mut said = Vec::new();
+        let _ = idle.read_to_end(&mut said);
+        assert!(said.is_empty(), "{}", String::from_utf8_lossy(&said));
 
         // A slow drip is cut off by the total budget.
         let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
@@ -5311,6 +5665,366 @@ mod tests {
             let response = respond(&fixture.ctx, &get(&format!("/{TOKEN}/ccover/{name}")));
             assert_eq!(response.to_bytes(), not_found_bytes());
         }
+    }
+
+    // ---- without a network ----
+
+    /// `OFFLINE=1` with the catalog, and Folio's calls.
+    fn offline_fixture(tag: &str) -> (Fixture, Calls) {
+        let mut fixture = Fixture::new(tag);
+        fixture.config().offline = true;
+        let calls = restart_catalog(&mut fixture);
+        (fixture, calls)
+    }
+
+    /// A catalog as a start of the daemon makes it.
+    fn restart_catalog(fixture: &mut Fixture) -> Calls {
+        let calls = Calls::default();
+        fixture.config().catalog = true;
+        let outbox = crate::outbox::path(&fixture.ctx.config);
+        fixture.ctx.catalog = Some(Arc::new(Catalog::with_outbox(
+            Box::new(Scripted(calls.clone())),
+            Box::new(|| {}),
+            Some(outbox),
+        )));
+        calls
+    }
+
+    #[test]
+    fn with_offline_0_no_page_and_no_route_knows_of_the_network() {
+        let mut fixture = Fixture::new("offline-off");
+        with_catalog(&mut fixture);
+        fixture.book("b1", "Book.azw3");
+        // Not More, which prints the free space.
+        let book_page = format!("/cat?k=book:{CAT_BOOK}");
+        let paths = ["/home", "/home?r=1", "/home?n=sync", "/cat", book_page.as_str()];
+        let pages = |fixture: &Fixture| -> Vec<String> {
+            paths.iter().map(|path| page(fixture, path)).collect()
+        };
+        let before = pages(&fixture);
+        let asked = spawns();
+        network::pretend(Some(Network::Airplane));
+        assert_eq!(pages(&fixture), before);
+        let wifi = respond(&fixture.ctx, &post(&format!("/{TOKEN}/wifi"), "v=home"));
+        assert_eq!(wifi.to_bytes(), not_found_bytes());
+        // A sync that is asked for wakes the loop, as always.
+        respond(&fixture.ctx, &post(&format!("/{TOKEN}/sync"), "v=home"));
+        assert!(signals::take_wake());
+        assert_eq!(spawns(), asked);
+        // The key on, but nothing wrong: the same pages, byte for byte.
+        fixture.config().offline = true;
+        network::pretend(Some(Network::Online));
+        assert_eq!(pages(&fixture), before);
+    }
+
+    #[test]
+    fn in_airplane_mode_the_bar_turns_wi_fi_on_and_the_page_waits_for_the_sync() {
+        let (fixture, _) = offline_fixture("offline-wifi");
+        fixture.book("b1", "Book.azw3");
+        network::pretend(Some(Network::Airplane));
+        let home = page(&fixture, "/home");
+        assert!(home.contains("<u>Offline</u><b>Turn on Wi-Fi</b>"), "{home}");
+        // A sync that worked, then one that failed: only the first is told.
+        pass_finished(&Ok(SyncReport::default()));
+        SYNCED_UNIX.store(unix_now().saturating_sub(3 * 86_400), Ordering::SeqCst);
+        pass_finished(&Err(ApiError::Http("no route".into())));
+        let home = page(&fixture, "/home");
+        assert!(home.contains("<u>Offline \u{b7} synced ") && !home.contains("failed"), "{home}");
+
+        // Nobody is woken for a sync that cannot be.
+        signals::take_wake();
+        let sync = respond(&fixture.ctx, &post(&format!("/{TOKEN}/sync"), "v=home&p=1"));
+        assert!(location(&sync).starts_with(&format!("/{TOKEN}/home")));
+        assert!(!signals::wake_pending());
+
+        // The button has the protections of every other one.
+        let wifi = format!("/{TOKEN}/wifi");
+        let foreign = replacing(post(&wifi, "v=more&p=1"), "origin", "http://evil.example.test");
+        assert_eq!(respond(&fixture.ctx, &foreign).to_bytes(), not_found_bytes());
+        assert_eq!(respond(&fixture.ctx, &get(&wifi)).to_bytes(), not_found_bytes());
+        assert!(lipc_calls().is_empty());
+
+        let on = respond(&fixture.ctx, &post(&wifi, "v=more&p=1"));
+        assert_eq!(location(&on), format!("/{TOKEN}/home?v=more&p=1"));
+        assert_eq!(lipc_calls(), ["com.lab126.cmd wirelessEnable 1"]);
+        network::pretend(Some(Network::Disconnected));
+        let waiting = page(&fixture, "/home?v=more");
+        assert!(waiting.contains("Connecting\u{2026}") && waiting.contains("http-equiv='refresh'"));
+        network::pretend(Some(Network::Online));
+        assert!(page(&fixture, "/home?v=more&r=1").contains("Syncing\u{2026}"));
+        pass_finished(&Ok(SyncReport::default()));
+        let done = page(&fixture, "/home?v=more&r=1");
+        assert!(done.contains("<u>Synced ") && !done.contains("http-equiv"), "{done}");
+
+        // From the catalog it leads back there; when Wi-Fi is on already the
+        // Kindle is not told again.
+        let back = respond(&fixture.ctx, &post(&wifi, "k=new&p=2"));
+        assert_eq!(location(&back), format!("/{TOKEN}/cat?k=new&p=2"));
+        assert_eq!(lipc_calls().len(), 1);
+        // A Kindle that refuses says so.
+        network::pretend(Some(Network::Airplane));
+        lipc::REFUSED.with(|refused| refused.set(Some("wirelessEnable")));
+        let refused = respond(&fixture.ctx, &post(&wifi, "k=new"));
+        assert_eq!(location(&refused), format!("/{TOKEN}/home?v=home&n=failed"));
+        assert!(!page(&fixture, "/home").contains("Connecting"));
+    }
+
+    /// A request of the script of swap.rs.
+    fn by_script(mut request: Request) -> Request {
+        request.headers.push(("x-folio-swap".into(), "1".into()));
+        request
+    }
+
+    /// What the browser gets, head and body.
+    fn sent(fixture: &Fixture, request: &Request) -> String {
+        String::from_utf8(answer(&fixture.ctx, request).to_bytes()).unwrap()
+    }
+
+    #[test]
+    fn with_a_network_a_page_is_sent_as_it_was_made_and_without_one_it_has_the_script() {
+        let (mut fixture, _) = offline_fixture("offline-script");
+        fixture.book("b1", "Book.azw3");
+        let paths = ["/home", "/home?v=lib", "/cat?k=new"];
+        network::pretend(Some(Network::Online));
+        for path in paths {
+            let request = get(&format!("/{TOKEN}{path}"));
+            let plain = String::from_utf8(respond(&fixture.ctx, &request).to_bytes()).unwrap();
+            assert_eq!(sent(&fixture, &request), plain, "{path}");
+            assert!(!plain.contains("<script") && !plain.contains("script-src"), "{path}");
+        }
+        for state in [Network::Airplane, Network::Disconnected] {
+            network::pretend(Some(state));
+            for path in paths {
+                let page = sent(&fixture, &get(&format!("/{TOKEN}{path}")));
+                assert!(page.contains("\r\nX-Folio-Offline: 1\r\n"), "{path}");
+                assert!(page.contains("; script-src 'sha256-"), "{path}");
+                assert_eq!(page.matches("<script>").count(), 1, "{path}");
+            }
+            // A stranger learns nothing about the network.
+            let strange = get(&format!("/{}/home", "0".repeat(64)));
+            for request in [strange.clone(), by_script(strange)] {
+                assert_eq!(answer(&fixture.ctx, &request).to_bytes(), not_found_bytes());
+            }
+        }
+        // With the switch off nothing is added.
+        fixture.config().offline = false;
+        assert!(!sent(&fixture, &get(&format!("/{TOKEN}/home"))).contains("<script"));
+        network::pretend(None);
+    }
+
+    #[test]
+    fn a_page_that_waits_for_wifi_is_looked_at_again_by_the_script() {
+        let (fixture, _) = offline_fixture("offline-again");
+        network::pretend(Some(Network::Airplane));
+        respond(&fixture.ctx, &post(&format!("/{TOKEN}/wifi"), "v=more&p=1"));
+        network::pretend(Some(Network::Disconnected));
+        let page = sent(&fixture, &get(&format!("/{TOKEN}/home?v=more")));
+        assert!(page.contains("Connecting\u{2026}") && !page.contains("http-equiv"), "{page}");
+        assert!(page.contains(&format!("<meta name='folio-again' content='10' data-to='/{TOKEN}/home?")));
+        network::pretend(None);
+    }
+
+    #[test]
+    fn the_script_is_told_where_a_redirect_leads_and_everybody_else_is_redirected() {
+        let (fixture, _) = offline_fixture("offline-redirect");
+        let press = post(&format!("/{TOKEN}/sync"), "v=home&p=1");
+        // Also once the network is back: the page he taps in is an old one.
+        for state in [Network::Airplane, Network::Online] {
+            network::pretend(Some(state));
+            let plain = answer(&fixture.ctx, &press);
+            assert_eq!((plain.status, plain.to.as_deref()), (303, None));
+            let told = answer(&fixture.ctx, &by_script(press.clone()));
+            assert_eq!((told.status, told.location.as_deref()), (204, None));
+            assert!(told.to.unwrap().starts_with(&format!("/{TOKEN}/home?")));
+        }
+        // The header opens nothing.
+        let foreign = replacing(press, "origin", "http://evil.example.test");
+        assert_eq!(answer(&fixture.ctx, &by_script(foreign)).to_bytes(), not_found_bytes());
+        network::pretend(None);
+    }
+
+    #[test]
+    fn the_kindles_question_is_looked_for_at_a_page_load_in_airplane_mode_only() {
+        let (fixture, _) = offline_fixture("offline-load");
+        let load = get(&format!("/{TOKEN}/home"));
+        let watches = |request: &Request| {
+            let before = network::WATCHES.with(|watches| watches.get());
+            answer(&fixture.ctx, request);
+            network::WATCHES.with(|watches| watches.get()) - before
+        };
+        network::pretend(Some(Network::Airplane));
+        assert_eq!(watches(&load), 1);
+        assert_eq!(watches(&by_script(load.clone())), 0);
+        // A button is a page load too, wherever it leads.
+        assert_eq!(watches(&post(&format!("/{TOKEN}/sync"), "v=home&p=1")), 1);
+        // What belongs to a page, or comes from nobody we know, is none.
+        for other in [format!("/{TOKEN}/cover/{TOKEN}.jpg"), "/favicon.ico".into(), "/x/home".into()] {
+            assert_eq!(watches(&get(&other)), 0, "{other}");
+        }
+        for state in [Network::Online, Network::Disconnected] {
+            network::pretend(Some(state));
+            assert_eq!(watches(&load), 0, "{state:?}");
+        }
+        network::pretend(None);
+    }
+
+    #[test]
+    fn a_pass_that_lost_its_network_changes_nothing_a_page_says() {
+        let (fixture, _) = offline_fixture("offline-lost");
+        fixture.book("b1", "Book.azw3");
+        pass_finished(&Ok(SyncReport::default()));
+        let before = page(&fixture, "/home");
+        pass_started();
+        assert!(page(&fixture, "/home").contains("Syncing\u{2026}"));
+        pass_broken_off();
+        assert_eq!(page(&fixture, "/home"), before);
+    }
+
+    #[test]
+    fn a_book_sent_without_a_network_is_kept_told_about_and_sent_when_folio_answers() {
+        let (mut fixture, calls) = offline_fixture("offline-send");
+        let book = format!("/cat?k=book:{CAT_BOOK}");
+        assert!(page(&fixture, &book).contains("Send to this Kindle"));
+        let asked = calls.gets.lock().unwrap().len();
+
+        network::pretend(Some(Network::Airplane));
+        // What was seen is there, what was not is one quiet page; Folio is not
+        // asked for either.
+        let seen = page(&fixture, &book);
+        assert!(seen.contains("as you saw it today") && seen.contains("Send to this Kindle"));
+        assert!(page(&fixture, "/cat").contains("The catalog needs a network."));
+        assert_eq!(calls.gets.lock().unwrap().len(), asked);
+
+        // Only a send can wait. A removal is refused before it is counted.
+        for verb in ["remove", "keep"] {
+            let no = respond(&fixture.ctx, &post(&format!("/{TOKEN}/{verb}"), &cat_form(CAT_BOOK)));
+            assert!(location(&no).ends_with("&n=offline"), "{verb}");
+        }
+        let send = format!("/{TOKEN}/send");
+        let kept = respond(&fixture.ctx, &post(&send, &cat_form(CAT_BOOK)));
+        assert_eq!(location(&kept), format!("/{TOKEN}/cat?k=book:{CAT_BOOK}"));
+        assert!(calls.posts.lock().unwrap().is_empty());
+        let seen = page(&fixture, &book);
+        assert!(seen.contains("It will come when the Kindle is online."), "{seen}");
+        assert!(!seen.contains("Send to this Kindle"));
+        fixture.book("b1", "Book.azw3");
+        fixture.book("b2", "Another.azw3");
+        let home = page(&fixture, "/home");
+        assert!(home.contains("Offline \u{b7} 1 to send"), "{home}");
+        assert!(home.contains("Cartographer"), "it is on its way: {home}");
+
+        // The Kindle is restarted, and the network comes back.
+        let calls = restart_catalog(&mut fixture);
+        assert!(page(&fixture, "/home").contains("Offline \u{b7} 1 to send"));
+        network::pretend(Some(Network::Online));
+        fixture.ctx.catalog.as_ref().unwrap().send_kept();
+        for _ in 0..500 {
+            if fixture.ctx.catalog.as_ref().unwrap().kept().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *calls.posts.lock().unwrap(),
+            [format!("/api/v1/catalog/books/{CAT_BOOK}/delivery")]
+        );
+        let home = page(&fixture, "/home");
+        assert!(!home.contains("to send") && home.contains("Cartographer"), "{home}");
+    }
+
+    #[test]
+    fn a_book_folio_refused_later_has_a_band_until_its_page_has_said_why() {
+        let (mut fixture, _) = offline_fixture("offline-refused");
+        fixture.book("b1", "Book.azw3");
+        let mut outbox = crate::outbox::Outbox::default();
+        outbox.add(crate::outbox::Wanted {
+            id: CAT_BOOK.into(),
+            title: "Il faro".into(),
+            u: String::new(),
+        });
+        outbox.answered(CAT_BOOK, Some("refused"));
+        outbox.save(&crate::outbox::path(&fixture.ctx.config)).unwrap();
+        restart_catalog(&mut fixture);
+        assert!(page(&fixture, "/home").contains("\u{201c}Il faro\u{201d} could not be sent."));
+        let why = page(&fixture, &format!("/cat?k=book:{CAT_BOOK}"));
+        assert!(why.contains("Folio refused that request."), "{why}");
+        assert!(!page(&fixture, "/home").contains("could not be sent"));
+        assert!(!page(&fixture, &format!("/cat?k=book:{CAT_BOOK}")).contains("refused that request"));
+    }
+
+    #[test]
+    fn a_child_is_told_only_of_what_they_sent_themselves() {
+        let (mut fixture, _) = offline_fixture("offline-child");
+        let child = |id: &str| Reader {
+            child: id == "5",
+            ..serde_json::from_value(serde_json::json!({ "id": id, "name": id })).unwrap()
+        };
+        let library = home_cache::Library {
+            readers: vec![child("1"), child("5")],
+            ..home_cache::Library::default()
+        };
+        fs::create_dir_all(home_cache::dir(&fixture.ctx.config)).unwrap();
+        fs::write(
+            home_cache::dir(&fixture.ctx.config).join("library.json"),
+            serde_json::to_vec(&library).unwrap(),
+        )
+        .unwrap();
+        let mut outbox = crate::outbox::Outbox::default();
+        for (n, u) in [(1, "1"), (2, "1"), (3, "5")] {
+            outbox.add(crate::outbox::Wanted {
+                id: format!("{n:020x}"),
+                title: format!("Libro {n}"),
+                u: u.into(),
+            });
+        }
+        outbox.save(&crate::outbox::path(&fixture.ctx.config)).unwrap();
+        restart_catalog(&mut fixture);
+        network::pretend(Some(Network::Disconnected));
+        home_cache::choose_reader("1");
+        assert!(page(&fixture, "/home").contains("3 to send"));
+        home_cache::choose_reader("5");
+        let home = page(&fixture, "/home?v=more");
+        assert!(home.contains("1 to send") && home.contains("Libro 3"), "{home}");
+        assert!(!home.contains("Libro 1"));
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_reader_chosen_without_a_network_is_still_the_one_after_a_restart() {
+        let mut fixture = Fixture::new("offline-reader");
+        cache_with(&fixture, &[("1", "Elmer"), ("2", "Serena")], &[]);
+        let choose = |fixture: &Fixture| {
+            let chosen = respond(&fixture.ctx, &post(&format!("/{TOKEN}/who"), "id=2"));
+            assert_eq!(location(&chosen), format!("/{TOKEN}/home"));
+            // The daemon starts again.
+            home_cache::forget_chosen_reader();
+            home_cache::load(&fixture.ctx.config).chosen_reader
+        };
+        // With a network the next pass stores it, as it always did.
+        network::pretend(Some(Network::Airplane));
+        assert_eq!(choose(&fixture), None);
+        fixture.config().offline = true;
+        network::pretend(Some(Network::Online));
+        assert_eq!(choose(&fixture), None);
+        network::pretend(Some(Network::Airplane));
+        assert_eq!(choose(&fixture).as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn the_status_says_whether_offline_is_on_and_what_it_lacks() {
+        let mut fixture = Fixture::new("offline-status");
+        assert_eq!(offline_text(&fixture.ctx.config), (false, "off (OFFLINE=0)".into()));
+        fixture.config().offline = true;
+        fixture.config().home = false;
+        assert_eq!(offline_text(&fixture.ctx.config), (true, "on: needs HOME=1".into()));
+        fixture.config().home = true;
+        fixture.config().x_socket = fixture.root.join("no-such-socket");
+        let (warns, text) = offline_text(&fixture.ctx.config);
+        assert!(warns && text.contains("no X socket"), "{text}");
+        let x = FakeX::with_browser();
+        fixture.config().x_socket = x.socket();
+        assert_eq!(offline_text(&fixture.ctx.config), (false, "on".into()));
+        assert!(status_lines(&fixture.ctx.config).contains(&"offline:       on".to_string()));
     }
 
     #[test]
@@ -7370,5 +8084,230 @@ mod tests {
         assert!(warn && text.contains("needs POSITIONS=1"), "{text}");
         website.fixture.config().resume = false;
         assert_eq!(resume_text(&website.fixture.ctx.config), (false, "off (RESUME=0)".into()));
+    }
+
+    // ---- the copies of a site ----
+
+    /// Serena's Kindle in airplane mode, with a copy of one document of the
+    /// site of link 2.
+    fn copies_fixture(tag: &str, x: &FakeX) -> Fixture {
+        let mut fixture = full_fixture(tag, x);
+        fixture.config().offline = true;
+        fixture.config().home_links = vec![
+            HomeLink::plain(1, "Maps", "https://maps.example/"),
+            site(2, "Notes", "https://notes.example/s/secret"),
+            site(3, "News", "https://news.example/s/secret"),
+        ];
+        let config = &fixture.ctx.config;
+        kept::tests::stock(config, &config.home_links[1], &[kept::tests::FARO]);
+        network::pretend(Some(Network::Airplane));
+        fixture
+    }
+
+    fn copy_of_faro() -> String {
+        format!("/{TOKEN}/kept/2/k/books/d/{}", kept::tests::FARO.id)
+    }
+
+    #[test]
+    fn without_a_network_a_site_is_its_copies_and_with_one_the_site_at_the_same_place() {
+        let x = FakeX::with_browser();
+        let mut fixture = copies_fixture("copies-frame", &x);
+        let at = |fixture: &Fixture, path: &str| respond(&fixture.ctx, &get(path));
+        let site = |fixture: &Fixture| at(fixture, &format!("/{TOKEN}/site/2"));
+        assert_eq!(location(&site(&fixture)), format!("/{TOKEN}/kept/2/"));
+        // A whole page under the header of the site, and nothing in a frame.
+        let page = text(&at(&fixture, &copy_of_faro()));
+        assert!(page.contains("<div class='fo-h'>") && page.contains("Page 3 of 21"), "{page}");
+        assert!(!page.contains("<iframe") && !page.contains("secret"), "{page}");
+        assert_eq!(x.shown(), Some(screen::Bars::None));
+        // `Turn on Wi-Fi` comes back to the page it was on.
+        let place = format!("at=k/books/d/{}&p=4", kept::tests::FARO.id);
+        let page = text(&at(&fixture, &format!("{}?p=4", copy_of_faro())));
+        assert!(page.contains(&format!(
+            "<form method='post' action='/{TOKEN}/wifi'><input type='hidden' name='l' value='2'>\
+             <input type='hidden' name='at' value='k/books/d/{}'><input type='hidden' name='p' value='4'>\
+             <button type='submit'>Turn on Wi-Fi</button>",
+            kept::tests::FARO.id
+        )), "{page}");
+        let on = respond(&fixture.ctx, &post(&format!("/{TOKEN}/wifi"), &format!("l=2&{place}")));
+        assert_eq!(location(&on), format!("/{TOKEN}/site/2?{place}"));
+        assert_eq!(location(&at(&fixture, &location(&on))), format!("{}?p=4", copy_of_faro()));
+
+        network::pretend(Some(Network::Disconnected));
+        assert!(!text(&at(&fixture, &copy_of_faro())).contains("Turn on Wi-Fi"));
+        // The browser's own bars are there: no second header.
+        fixture.config().fullscreen = false;
+        assert_eq!(location(&site(&fixture)), format!("/{TOKEN}/kept/2/"));
+        assert!(!text(&at(&fixture, &copy_of_faro())).contains("<div class='fo-h'>"));
+        fixture.config().fullscreen = true;
+
+        network::pretend(Some(Network::Online));
+        let there = text(&site(&fixture));
+        assert!(there.contains("<iframe src='https://notes.example/s/secret'"), "{there}");
+        let back = location(&at(&fixture, &format!("{}?p=4", copy_of_faro())));
+        assert_eq!(back, format!("/{TOKEN}/site/2?{place}"));
+        let opened = text(&at(&fixture, &back));
+        assert!(opened.contains(&format!(
+            "<iframe src='https://notes.example/s/secret/k/books/d/{}?p=4' sandbox=",
+            kept::tests::FARO.id
+        )), "{opened}");
+        // Any other place is the start of the site.
+        for strange in [
+            "at=k/books/d/nobody&p=4",
+            "at=../../admin",
+            "at=//evil.example/",
+            "at=https://evil.example/",
+            "at=k/books/d/%27%3E%3Cscript%3E",
+            "p=4",
+            "x=%zz",
+        ] {
+            let page = text(&at(&fixture, &format!("/{TOKEN}/site/2?{strange}")));
+            assert_eq!(page, there, "{strange}");
+        }
+        // The switch off: there are no copies, whatever the Kindle says.
+        network::pretend(Some(Network::Airplane));
+        fixture.config().offline = false;
+        assert_eq!(text(&site(&fixture)), there);
+        assert_eq!(respond(&fixture.ctx, &get(&copy_of_faro())).to_bytes(), not_found_bytes());
+    }
+
+    #[test]
+    fn a_site_of_which_nothing_is_kept_says_so_instead_of_the_browser() {
+        let x = FakeX::with_browser();
+        let mut fixture = copies_fixture("copies-none", &x);
+        let site = |fixture: &Fixture| text(&respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/3"))));
+        for full in [true, false] {
+            fixture.config().fullscreen = full;
+            let page = site(&fixture);
+            assert!(page.contains("This site needs a network."), "{page}");
+            assert!(page.contains("Turn on Wi-Fi") && !page.contains("<iframe"), "{page}");
+            assert!(page.contains(&format!("href='/{TOKEN}/home'")), "{page}");
+            assert!(!page.contains("news.example") && !page.contains('"'), "{page}");
+        }
+        network::pretend(Some(Network::Disconnected));
+        assert!(!site(&fixture).contains("Wi-Fi"));
+    }
+
+    #[test]
+    fn the_forms_of_a_copy_have_the_protections_of_every_other_one() {
+        let x = FakeX::with_browser();
+        let fixture = copies_fixture("copies-forms", &x);
+        let turn = format!("{}/turn", copy_of_faro());
+        let body = format!("from=3&v={}", kept::tests::VERSION);
+        let refused = |request: &Request| {
+            assert_eq!(respond(&fixture.ctx, request).to_bytes(), not_found_bytes(), "{request:?}");
+        };
+        for origin in ["null", "https://notes.example", "http://kindle:9999"] {
+            refused(&request(Method::Post, &turn, &[("origin", origin)], &body));
+        }
+        let mut json = post(&turn, &body);
+        json.headers[1].1 = "application/json".into();
+        refused(&json);
+        refused(&post(&turn.replace(TOKEN, &"f".repeat(64)), &body));
+        // Nothing else of ours is below that address, and no other link.
+        for path in ["home", "sync", "close", "wifi", "who", "k/books/d/nobody/turn"] {
+            refused(&post(&format!("/{TOKEN}/kept/2/{path}"), &body));
+        }
+        for number in ["1", "4", "02", "x"] {
+            refused(&get(&format!("/{TOKEN}/kept/{number}/")));
+        }
+        assert_eq!(kept::waiting(&fixture.ctx.config), 0);
+
+        let own = format!("http://kindle:{PORT}");
+        let turned = respond(&fixture.ctx, &request(Method::Post, &turn, &[("origin", &own)], &body));
+        assert_eq!(location(&turned), format!("{}?p=4", copy_of_faro()));
+        assert_eq!(kept::waiting(&fixture.ctx.config), 1);
+        // The page itself may load nothing.
+        let page = respond(&fixture.ctx, &get(&copy_of_faro()));
+        assert!(text(&page).contains("Page 4 of 21"));
+        let head = String::from_utf8(page.to_bytes()).unwrap();
+        assert!(head.contains(
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
+             form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n"
+        ), "{head}");
+    }
+
+    #[test]
+    fn a_button_that_leaves_the_page_as_it_is_brings_the_kindles_question_too() {
+        let x = FakeX::with_browser();
+        let fixture = copies_fixture("copies-load", &x);
+        let watches = || network::WATCHES.with(|watches| watches.get());
+        for (path, body) in [("bar", "l=2"), ("close", "")] {
+            let press = post(&format!("/{TOKEN}/{path}"), body);
+            let before = watches();
+            assert_eq!(answer(&fixture.ctx, &press).status, 204, "{path}");
+            assert_eq!(watches(), before + 1, "{path}");
+            answer(&fixture.ctx, &by_script(press));
+            assert_eq!(watches(), before + 1, "{path}");
+        }
+        // `Turn on Wi-Fi` is tapped in airplane mode, whatever comes of it.
+        let before = watches();
+        answer(&fixture.ctx, &post(&format!("/{TOKEN}/wifi"), "l=2"));
+        assert_eq!(watches(), before + 1);
+        // The program that starts the browser is no page.
+        answer(&fixture.ctx, &post(&format!("/{TOKEN}/opening"), "l=2"));
+        assert_eq!(watches(), before + 1);
+    }
+
+    #[test]
+    fn a_form_in_a_kept_page_reaches_nothing_of_folio_but_what_the_page_has() {
+        let x = FakeX::with_browser();
+        let mut fixture = copies_fixture("copies-press", &x);
+        with_catalog(&mut fixture);
+        family(&fixture, Some("1234"), serde_json::json!({}));
+        let from = |page: &str, path: &str, body: &str| {
+            let referer = format!("http://kindle:{PORT}{page}");
+            let origin = format!("http://kindle:{PORT}");
+            let headers = [("origin", origin.as_str()), ("referer", referer.as_str())];
+            respond(&fixture.ctx, &request(Method::Post, &format!("/{TOKEN}/{path}"), &headers, body))
+        };
+        let copy = copy_of_faro();
+        signals::take_wake();
+        for (path, body) in [
+            ("sync", "v=home&p=1".to_string()),
+            ("open", "id=b1".to_string()),
+            ("who", "id=5".to_string()),
+            ("code", "d=1".to_string()),
+            ("opening", String::new()),
+            ("send", cat_form(CAT_BOOK)),
+            ("remove", cat_form(CAT_BOOK)),
+            ("keep", cat_form(CAT_BOOK)),
+            ("claim", cat_form(CAT_BOOK)),
+        ] {
+            for page in [copy.clone(), format!("{copy}?p=4"), format!("/{TOKEN}/kept/2/")] {
+                assert_eq!(from(&page, path, &body).to_bytes(), not_found_bytes(), "{path}");
+            }
+            // From a page of Folio's own it is what it always was.
+            assert_ne!(from(&format!("/{TOKEN}/home?v=more"), path, &body).status, 404, "{path}");
+        }
+        home_cache::choose_reader("1");
+        let turn = format!("kept/2/k/books/d/{}/turn", kept::tests::FARO.id);
+        let body = format!("from=3&v={}", kept::tests::VERSION);
+        for (path, body) in [(turn.as_str(), body.as_str()), ("bar", "l=2"), ("close", ""), ("wifi", "l=2")] {
+            assert_ne!(from(&copy, path, body).status, 404, "{path}");
+        }
+        home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_child_gets_no_copy_and_no_word_about_one() {
+        let x = FakeX::with_browser();
+        let fixture = copies_fixture("copies-child", &x);
+        family(&fixture, None, serde_json::json!({}));
+        assert_eq!(respond(&fixture.ctx, &get(&copy_of_faro())).status, 200);
+        home_cache::choose_reader("5");
+        let turn = format!("{}/turn", copy_of_faro());
+        for request in [
+            get(&format!("/{TOKEN}/kept/2/")),
+            get(&copy_of_faro()),
+            get(&format!("/{TOKEN}/kept/3/")),
+            post(&turn, &format!("from=3&v={}", kept::tests::VERSION)),
+        ] {
+            assert_eq!(respond(&fixture.ctx, &request).to_bytes(), not_found_bytes());
+        }
+        assert_eq!(kept::waiting(&fixture.ctx.config), 0);
+        let site = respond(&fixture.ctx, &get(&format!("/{TOKEN}/site/2")));
+        assert_eq!(location(&site), format!("/{TOKEN}/home"));
+        home_cache::forget_chosen_reader();
     }
 }

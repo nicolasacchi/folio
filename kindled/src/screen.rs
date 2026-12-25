@@ -170,6 +170,46 @@ pub fn restore(config: &Config) -> Result<Outcome, Problem> {
     apply(&config.x_socket, Bars::Stock, Reach::Known)
 }
 
+/// Is an alert of the Kindle's on the screen? Its windows start their title
+/// with [`ALERT_TITLE`] and are mapped while it is up. Only looks. The caller
+/// asks with `OFFLINE=1` and in airplane mode only (network.rs), also when
+/// the full screen is off.
+pub fn alert_up(config: &Config) -> Result<bool, Problem> {
+    let _turn = turn();
+    let mut x = Client::connect(&config.x_socket)?;
+    let root = x.root;
+    let net_wm_name = x.intern(b"_NET_WM_NAME");
+    let tree = x.ask(QUERY_TREE, &[root], &[]);
+    let net_wm_name = x.atom(net_wm_name)?;
+    let asked: Vec<[u16; 3]> = x
+        .children(tree)?
+        .into_iter()
+        .map(|window| {
+            [
+                x.property(window, net_wm_name),
+                x.property(window, WM_NAME),
+                x.ask(GET_WINDOW_ATTRIBUTES, &[window], &[]),
+            ]
+        })
+        .collect();
+    // What the server refuses about one window says nothing about the others.
+    let mut refused = None;
+    let mut up = false;
+    for [title, name, attributes] in asked {
+        // All three answers are read before any is judged.
+        let title = pass_over(x.value(title), &mut refused)?.flatten();
+        let name = pass_over(x.value(name), &mut refused)?.flatten();
+        let attributes = pass_over(x.answer(attributes, &[]), &mut refused)?;
+        let alert = [title, name]
+            .iter()
+            .flatten()
+            .any(|title| title.starts_with(ALERT_TITLE));
+        let shown = attributes.is_some_and(|reply| reply.head.get(26) == Some(&VIEWABLE));
+        up |= alert && shown;
+    }
+    Ok(up)
+}
+
 /// Is there a socket where the X server should be?
 pub fn socket_present(config: &Config) -> bool {
     std::fs::metadata(&config.x_socket).is_ok_and(|meta| meta.file_type().is_socket())
@@ -412,6 +452,9 @@ const TITLE_ID: &[u8] = b"ID:com.lab126.browser";
 /// The browser may own a 1x1 helper window of the same class; the real one is
 /// wider than this.
 const HELPER_WIDTH: u16 = 100;
+/// How the title of the Kindle's alerts starts, the question about airplane
+/// mode among them.
+const ALERT_TITLE: &[u8] = b"L:D_N:pillowAlert";
 
 /// Which titles a call may replace.
 #[derive(Clone, Copy)]
@@ -554,6 +597,7 @@ fn pass_over<T>(
 
 const CHANGE_PROPERTY: u8 = 18;
 const DELETE_PROPERTY: u8 = 19;
+const GET_WINDOW_ATTRIBUTES: u8 = 3;
 const GET_GEOMETRY: u8 = 14;
 const GET_INPUT_FOCUS: u8 = 43;
 const GET_PROPERTY: u8 = 20;
@@ -564,6 +608,9 @@ const QUERY_TREE: u8 = 15;
 const STRING: u32 = 31;
 const WM_NAME: u32 = 39;
 const WM_CLASS: u32 = 67;
+
+/// The map state of a window that is on the screen.
+const VIEWABLE: u8 = 2;
 
 /// The property format of text: units of 8 bits.
 const BYTES: u32 = 8;
@@ -904,6 +951,7 @@ pub(crate) mod fake {
     struct Window {
         id: u32,
         width: u16,
+        mapped: bool,
         properties: Properties,
     }
 
@@ -999,11 +1047,25 @@ pub(crate) mod fake {
             state.windows.push(Window {
                 id,
                 width,
+                mapped: true,
                 properties: BTreeMap::from([
                     (WM_CLASS, (STRING, class.to_vec())),
                     (net, (utf8, title.as_bytes().to_vec())),
                 ]),
             });
+        }
+
+        /// An alert of the Kindle's, on the screen or not.
+        pub(crate) fn add_alert(&self, id: u32, mapped: bool) {
+            self.add_window(id, 1000, b"webreader\0webreader\0", "L:D_N:pillowAlert_ID:com.lab126.pillow");
+            self.map(id, mapped);
+        }
+
+        /// Shows a window, or hides it.
+        pub(crate) fn map(&self, id: u32, mapped: bool) {
+            if let Some(window) = find(&mut lock(&self.state), id) {
+                window.mapped = mapped;
+            }
         }
 
         pub(crate) fn socket(&self) -> PathBuf {
@@ -1219,6 +1281,11 @@ pub(crate) mod fake {
                 }
             }
             GET_INPUT_FOCUS => {}
+            GET_WINDOW_ATTRIBUTES => {
+                let window = find(state, word(0)).ok_or(BAD_WINDOW)?;
+                head[26] = if window.mapped { VIEWABLE } else { 0 };
+                rest.resize(12, 0);
+            }
             GET_GEOMETRY => {
                 let window = find(state, word(0)).ok_or(BAD_DRAWABLE)?;
                 head[16..18].copy_from_slice(&window.width.to_le_bytes());
@@ -1298,6 +1365,31 @@ mod tests {
             Err(Problem::X(why)) => why,
             other => panic!("{quirk:?}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_alert_is_up_only_while_its_window_is_on_the_screen() {
+        let x = FakeX::with_browser();
+        let mut config = config(&x);
+        // The full screen has nothing to do with it.
+        config.fullscreen = false;
+        assert_eq!(alert_up(&config), Ok(false));
+        x.add_alert(0x60_0001, false);
+        assert_eq!(alert_up(&config), Ok(false));
+        x.map(0x60_0001, true);
+        assert_eq!(alert_up(&config), Ok(true));
+        x.map(0x60_0001, false);
+        assert_eq!(alert_up(&config), Ok(false));
+        assert_eq!(x.writes(), 0, "it only looks");
+
+        // A window that is gone meanwhile, and a server that is in trouble.
+        x.map(0x60_0001, true);
+        x.behave(Quirk::LosesBrowser(GET_PROPERTY));
+        assert_eq!(alert_up(&config), Ok(true));
+        x.behave(Quirk::CutsOff(GET_WINDOW_ATTRIBUTES));
+        assert!(matches!(alert_up(&config), Err(Problem::X(_))));
+        config.x_socket = Path::new("/no/such/socket").to_path_buf();
+        assert_eq!(alert_up(&config), Err(Problem::NoSocket));
     }
 
     #[test]

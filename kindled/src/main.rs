@@ -38,11 +38,15 @@ mod home_cache;
 mod home_http;
 mod home_page;
 mod home_watch;
+mod kept;
+mod kept_page;
 mod krds;
 mod lastsync;
 mod launcher;
 mod lipc;
 mod lock;
+mod network;
+mod outbox;
 mod plan;
 mod positions;
 mod resume;
@@ -50,14 +54,16 @@ mod screen;
 mod sdr;
 mod signals;
 mod state;
+mod swap;
 mod sync;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::Client;
 use config::Config;
@@ -376,6 +382,7 @@ fn cmd_daemon() -> Result<(), String> {
     }
     home::prepare_screen(&config);
     let home = home::start(&config);
+    network::listen(&config);
 
     let mut last_version: Option<u64> = None;
     let mut memory = WakeMemory::default();
@@ -391,11 +398,31 @@ fn cmd_daemon() -> Result<(), String> {
         }
         // The pass about to run satisfies any "Sync now" made during the wait.
         signals::take_wake();
+        // Without a network nothing is tried, so nothing fails either. The
+        // pass runs as soon as the network is back.
+        if no_network(&config) {
+            if !memory.owed {
+                logln!("network: there is none; the next sync runs when it is back");
+            }
+            memory.left_out();
+            wait_for_work(&config, home.as_ref(), last_version, &mut memory, consecutive_failures, false);
+            continue;
+        }
         // True when the pass ended without contacting the server (lock
         // busy, userstore guard, local PAUSE): no probes either.
         let mut quiet = false;
         home::pass_started();
         let outcome = sync::run(&config);
+        if outcome.is_err() {
+            network::forget();
+            if no_network(&config) {
+                logln!("network: it went away during the sync; the next one runs when it is back");
+                home::pass_broken_off();
+                memory.left_out();
+                wait_for_work(&config, home.as_ref(), last_version, &mut memory, consecutive_failures, false);
+                continue;
+            }
+        }
         home::pass_finished(&outcome);
         match outcome {
             // Another kindled (a manual "Sync now") holds the pass lock: it
@@ -434,6 +461,9 @@ fn cmd_daemon() -> Result<(), String> {
                 // Snapshot after a successful pass: "unchanged" now means
                 // "a sync would do nothing".
                 last_version = Client::new(&config).queue_version().ok();
+                if !quiet && network::enabled(&config) {
+                    send_kept(&config, home.as_ref(), true);
+                }
             }
             // Wifi drops are normal Kindle life; keep polling.
             Err(error) => {
@@ -452,6 +482,29 @@ fn cmd_daemon() -> Result<(), String> {
     }
     logln!("daemon: stop requested; state is saved, exiting");
     Ok(())
+}
+
+/// No pass now, because the Kindle has no network. On a device that stands
+/// still (paused, or a firmware that is not accepted) the Kindle is not asked:
+/// the pass finds that out by itself.
+fn no_network(config: &Config) -> bool {
+    network::enabled(config)
+        && home::lipc_gate(config).is_ok()
+        && network::state(config) != network::Network::Online
+}
+
+/// What was done without a network and has not been sent yet: the books sent
+/// from the catalog (only when `folio` answers), then kb's pages. Not from a
+/// device that stands still, whoever may have stopped it: it sends its status
+/// report and nothing else.
+fn send_kept(config: &Config, home: Option<&home::Home>, folio: bool) {
+    if home::lipc_gate(config).is_err() {
+        return;
+    }
+    if let Some(home) = home.filter(|_| folio) {
+        home.send_kept_books();
+    }
+    kept::pass(config);
 }
 
 /// Did the pass leave work that a later regular pass could finish without
@@ -568,10 +621,20 @@ fn startup_notice(config: &Config) -> Vec<String> {
             Some(missing) => format!("fullscreen: FULLSCREEN=1 is inactive — it needs {missing}"),
         });
     }
+    if config.offline {
+        lines.push(match home::full_screen_needs(config) {
+            None => "offline: ENABLED (OFFLINE=1) — without a network nothing is tried, and what is done \
+                     meanwhile is kept and sent later; one lipc-wait-event runs as long as the daemon, \
+                     to see when Wi-Fi changes; in airplane mode the Kindle's question over the browser \
+                     is answered"
+                .to_string(),
+            Some(missing) => format!("offline: OFFLINE=1 is inactive — it needs {missing}"),
+        });
+    }
     lines.push(
         format!(
             "features: AUTO_DOWNLOAD={} SDR_PUSH={} SDR_APPLY={} REMOVALS={} THUMBNAILS={} \
-             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}{}{}",
+             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}{}{}{}",
             u8::from(config.auto_download),
             u8::from(config.sdr_push),
             u8::from(config.sdr_apply),
@@ -583,7 +646,8 @@ fn startup_notice(config: &Config) -> Vec<String> {
             u8::from(config.home_return),
             u8::from(config.positions),
             if config.resume { " RESUME=1" } else { "" },
-            if config.fullscreen { " FULLSCREEN=1" } else { "" }
+            if config.fullscreen { " FULLSCREEN=1" } else { "" },
+            if config.offline { " OFFLINE=1" } else { "" }
         ),
     );
     lines
@@ -599,6 +663,8 @@ enum WakeReason {
     ServerReachable,
     /// "Sync now" on Folio Home.
     HomeRequest,
+    /// The Kindle has a network again.
+    NetworkBack,
 }
 
 /// What has ALREADY caused an early sync. Without it, anything a pass
@@ -630,6 +696,10 @@ struct WakeMemory {
     /// counts as activity: whatever was queued while it slept is probed for
     /// on the first awake tick, not after the gap the evening left behind.
     was_awake: bool,
+    /// The Kindle had no network at the last look.
+    offline: bool,
+    /// A pass was due and left out, because there was no network.
+    owed: bool,
 }
 
 impl WakeMemory {
@@ -639,9 +709,18 @@ impl WakeMemory {
     fn pass_done(&mut self, worked: bool, left_work: bool) {
         self.since_probe = 0;
         self.unfinished = worked || left_work;
+        self.offline = false;
+        self.owed = false;
         if worked {
             self.probe_gap = 0;
         }
+    }
+
+    /// The pass that was due did not run, or did not get through, because the
+    /// Kindle has no network. That is no failure of anybody's.
+    fn left_out(&mut self) {
+        self.offline = true;
+        self.owed = true;
     }
 }
 
@@ -692,10 +771,15 @@ fn retry_floor(tick: u64, failures: u32, backoff: u64) -> u64 {
     tick.saturating_mul(factor).min(backoff)
 }
 
+/// A pass that has just run is not repeated because Wi-Fi went and came back
+/// within this many seconds: the server is only asked for news.
+const FLAP_SECS: u64 = 60;
+
 /// What the tick loop looks at; real in the daemon, scripted in tests.
 trait Ticker {
-    /// Sleeps `secs` (returns early when a stop is requested).
-    fn sleep(&mut self, secs: u64);
+    /// Sleeps `secs` (returns early when a stop is requested or the network
+    /// has come or gone) and says how long it was.
+    fn sleep(&mut self, secs: u64) -> u64;
     fn stopping(&self) -> bool;
     fn awake(&self) -> bool;
     /// The light queue-version probe; `None` when it fails.
@@ -706,6 +790,13 @@ trait Ticker {
     fn wake_requested(&self) -> bool {
         false
     }
+    /// Does the Kindle have a network? Always, with `OFFLINE=0`.
+    fn online(&self) -> bool {
+        true
+    }
+    /// An awake tick with a network: what was kept can go. `folio`: the last
+    /// pass reached the server.
+    fn send_kept(&self, _folio: bool) {}
     /// A book sent from the Folio catalog is on its way: keep probing at
     /// FAST_POLL instead of backing off.
     fn expecting(&self) -> bool {
@@ -751,6 +842,15 @@ enum WaitEnd {
 /// succeeds ends the wait (subject to `retry_floor`); while not awake a
 /// local sidecar change does the same. The backoff interval remains the
 /// upper bound.
+///
+/// Without a network (`OFFLINE=1`) nothing is due and nothing is asked, however
+/// long it lasts: only a stop, a request and the network's return end the
+/// wait. The return does it at once, awake or not and whatever the backoff,
+/// when a pass was left out or has failed meanwhile. After a pass that went well
+/// it does so once `FLAP_SECS` are over, so a Wi-Fi that comes and goes costs one
+/// small request each time and no pass; and while the Kindle is not awake once
+/// POLL_INTERVAL is over, so the short wakes of a night cost no more passes than
+/// they do without all this.
 fn tick_loop(
     schedule: Schedule,
     failures: u32,
@@ -771,10 +871,12 @@ fn tick_loop(
     // When (in `waited` seconds) a probe last answered. The snapshot the
     // daemon took at the end of the last pass counts as one, at time 0.
     let mut last_ok_probe = last_version.map(|_| 0u64);
+    // `waited` stands still without a network; `passed` does not.
     let mut waited = 0;
+    let mut passed = 0;
     while waited < total {
-        env.sleep(tick);
-        waited += tick;
+        let slept = env.sleep(tick);
+        passed += slept;
         if env.stopping() {
             return WaitEnd::Stopped;
         }
@@ -782,9 +884,21 @@ fn tick_loop(
         if env.wake_requested() {
             return WaitEnd::Wake(WakeReason::HomeRequest);
         }
+        if !env.online() {
+            memory.offline = true;
+            continue;
+        }
+        waited += slept;
+        let back = std::mem::take(&mut memory.offline);
         let awake = env.awake();
-        let woke = awake && !memory.was_awake;
+        if back && (failing || memory.owed || passed >= if awake { FLAP_SECS } else { interval }) {
+            return WaitEnd::Wake(WakeReason::NetworkBack);
+        }
+        let woke = awake && (back || !memory.was_awake);
         memory.was_awake = awake;
+        if awake {
+            env.send_kept(!failing);
+        }
         if failing {
             if waited < floor {
                 continue;
@@ -813,7 +927,7 @@ fn tick_loop(
                 memory.probe_gap = 0;
                 memory.since_probe = tick;
             }
-            memory.since_probe += tick;
+            memory.since_probe += slept;
             let gap = memory.probe_gap.clamp(tick, probe_max);
             // A local change probes now whatever the gap: its push must not
             // wait behind the back-off.
@@ -864,13 +978,29 @@ struct RealTicker<'a> {
     config: &'a Config,
     home: Option<&'a home::Home>,
     state: State,
+    /// The network as the loop last saw it.
+    online: Cell<bool>,
 }
 
 impl Ticker for RealTicker<'_> {
-    fn sleep(&mut self, secs: u64) {
-        signals::sleep_wakeable(Duration::from_secs(secs));
+    fn sleep(&mut self, secs: u64) -> u64 {
+        let slept = sleep_unless(secs, &mut || {
+            let before = self.online.get();
+            self.online() != before
+        });
         if let Some(home) = self.home {
             home.keep_runtime();
+        }
+        slept
+    }
+    fn online(&self) -> bool {
+        let online = network::state(self.config) == network::Network::Online;
+        self.online.set(online);
+        online
+    }
+    fn send_kept(&self, folio: bool) {
+        if network::enabled(self.config) {
+            send_kept(self.config, self.home, folio);
         }
     }
     fn wake_requested(&self) -> bool {
@@ -893,6 +1023,26 @@ impl Ticker for RealTicker<'_> {
     }
 }
 
+/// Sleeps `secs`, less when a stop or a sync is requested, or when Wi-Fi tells
+/// of a change and `changed` finds one. Says how long it was; a line of Wi-Fi's
+/// that changes nothing does not shorten the wait.
+fn sleep_unless(secs: u64, changed: &mut dyn FnMut() -> bool) -> u64 {
+    let wait = Duration::from_secs(secs);
+    let began = Instant::now();
+    loop {
+        signals::sleep_wakeable(wait.saturating_sub(began.elapsed()));
+        if !signals::take_nudge() || signals::stopping() || signals::wake_pending() {
+            return secs;
+        }
+        if changed() {
+            return began.elapsed().as_secs().min(secs);
+        }
+        if began.elapsed() >= wait {
+            return secs;
+        }
+    }
+}
+
 /// Sleep until the next full sync is due — but while the device is awake,
 /// every FAST_POLL seconds stat the tracked books' `.sdr` sidecars and, on an
 /// adaptive gap (FAST_POLL after activity, doubling while quiet up to
@@ -908,6 +1058,7 @@ impl Ticker for RealTicker<'_> {
 /// when the guard/PAUSE/lock made the pass `quiet`, there is no tick loop:
 /// one plain sleep, backed off after failed passes.
 const HOME_WAKE_LINE: &str = "home: sync requested from Folio Home — syncing now";
+const NETWORK_BACK_LINE: &str = "network: the Kindle is online again — syncing now";
 
 fn wait_for_work(
     config: &Config,
@@ -921,9 +1072,27 @@ fn wait_for_work(
     let (interval, tick) = (schedule.interval, schedule.tick);
     let plain = if quiet { interval } else { backoff_interval(interval, consecutive_failures) };
     if quiet || !config.lipc || guard::locally_paused(config) || tick == 0 || tick >= interval {
-        signals::sleep_wakeable(Duration::from_secs(plain));
+        // The network's return ends this wait too, by the rules of the tick
+        // loop, unless the device stands still.
+        let began = Instant::now();
+        let due = memory.owed || consecutive_failures > 0;
+        let mut was_offline = memory.offline;
+        let mut back = false;
+        let mut returned = || {
+            let online = network::state(config) == network::Network::Online;
+            back = online && was_offline && !quiet && (due || began.elapsed().as_secs() >= FLAP_SECS);
+            was_offline = !online;
+            back
+        };
+        // It may be back already since the pass was left out.
+        if !(memory.owed && returned()) {
+            sleep_unless(plain, &mut returned);
+        }
+        memory.offline = was_offline;
         if signals::wake_pending() {
             logln!("{HOME_WAKE_LINE}");
+        } else if back {
+            logln!("{NETWORK_BACK_LINE}");
         }
         return;
     }
@@ -933,7 +1102,12 @@ fn wait_for_work(
     // state.json while the daemon sleeps — the pass lock only keeps two
     // passes from overlapping. Worst case the stale watermarks cause one
     // early sync that finds nothing to do; `memory` stops it repeating.
-    let mut env = RealTicker { config, home, state: State::load(&config.state_file) };
+    let mut env = RealTicker {
+        config,
+        home,
+        state: State::load(&config.state_file),
+        online: Cell::new(!memory.offline),
+    };
     match tick_loop(schedule, consecutive_failures, last_version, memory, &mut env) {
         WaitEnd::Wake(WakeReason::ServerVersion) => {
             logln!("fast-poll: server version changed — syncing early")
@@ -945,6 +1119,7 @@ fn wait_for_work(
             logln!("fast-poll: server reachable again after a failed pass — retrying early")
         }
         WaitEnd::Wake(WakeReason::HomeRequest) => logln!("{HOME_WAKE_LINE}"),
+        WaitEnd::Wake(WakeReason::NetworkBack) => logln!("{NETWORK_BACK_LINE}"),
         WaitEnd::Elapsed | WaitEnd::Stopped => {}
     }
 }
@@ -1441,6 +1616,14 @@ mod tests {
         assert!(on.contains(screen::SOCKET), "{on}");
         assert!(on.contains("POSITIONS=0 FULLSCREEN=1"), "{on}");
 
+        // Without a network: the same.
+        assert!(!off.to_lowercase().contains("offline"), "{off}");
+        let alone = startup_notice(&load("OFFLINE=1\nLIPC=1")).join("\n");
+        assert!(alone.contains("OFFLINE=1 is inactive \u{2014} it needs HOME=1"), "{alone}");
+        let on = startup_notice(&load("OFFLINE=1\nHOME=1\nLIPC=1")).join("\n");
+        assert!(on.contains("offline: ENABLED (OFFLINE=1)"), "{on}");
+        assert!(on.contains("POSITIONS=0 OFFLINE=1"), "{on}");
+
         let read_only = startup_notice(&load("HOME=1")).join("\n");
         assert!(
             read_only.contains("home: ENABLED (HOME=1) read-only"),
@@ -1585,12 +1768,32 @@ mod tests {
         wake_after_ticks: Option<u32>,
         /// `expecting()`: a book sent from the catalog is on its way.
         expecting: bool,
+        /// The seconds, from the start of the wait, in which there is no
+        /// network, as (from, until).
+        offline: Vec<(u64, u64)>,
+        /// `send_kept()`: when, and whether Folio's part was in it.
+        kept: RefCell<Vec<(u64, bool)>>,
     }
 
     impl Ticker for Script {
-        fn sleep(&mut self, secs: u64) {
-            self.slept += secs;
+        fn sleep(&mut self, secs: u64) -> u64 {
+            // Like the real one, it ends early when the network comes or goes.
+            let slept = self
+                .offline
+                .iter()
+                .flat_map(|(from, until)| [*from, *until])
+                .filter(|at| *at > self.slept)
+                .map(|at| at - self.slept)
+                .fold(secs, u64::min);
+            self.slept += slept;
             self.ticks += 1;
+            slept
+        }
+        fn online(&self) -> bool {
+            !self.offline.iter().any(|(from, until)| (*from..*until).contains(&self.slept))
+        }
+        fn send_kept(&self, folio: bool) {
+            self.kept.borrow_mut().push((self.slept, folio));
         }
         fn stopping(&self) -> bool {
             self.stop_after_ticks.is_some_and(|n| self.ticks >= n)
@@ -1667,6 +1870,170 @@ mod tests {
             tick_loop(LEGACY, 0, None, &mut WakeMemory::default(), &mut env),
             WaitEnd::Stopped
         );
+    }
+
+    // ---- without a network ----
+
+    /// Hours, in seconds.
+    const HOURS: u64 = 3_600;
+
+    #[test]
+    fn hours_without_a_network_cost_no_pass_and_no_question_and_the_return_starts_one_at_once() {
+        // The last pass went well; Wi-Fi goes a minute later, for seven hours.
+        let mut env = script(&[]);
+        env.probes = RefCell::new(std::iter::repeat_n(Some(7), 100).collect());
+        env.offline = vec![(45, 7 * HOURS)];
+        let mut memory = WakeMemory::default();
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::NetworkBack));
+        assert_eq!(env.slept, 7 * HOURS, "the very second, not the next tick");
+        assert_eq!(*env.probes_made.borrow(), 1, "only the one before");
+        assert!(env.kept.borrow().iter().all(|(at, _)| *at < 45));
+    }
+
+    #[test]
+    fn a_pass_that_was_left_out_or_failed_runs_on_the_return_whatever_the_backoff() {
+        // Seven passes have failed in a row before the network went.
+        let mut env = script(&[]);
+        env.offline = vec![(0, 40)];
+        let end = tick_loop(DEFAULT, 7, None, &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::NetworkBack));
+        assert_eq!((env.slept, *env.probes_made.borrow()), (40, 0));
+
+        // The daemon started without one, and the first pass was left out.
+        let mut memory = WakeMemory::default();
+        memory.left_out();
+        let mut env = script(&[]);
+        env.offline = vec![(0, 10)];
+        let end = tick_loop(DEFAULT, 0, None, &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::NetworkBack));
+        assert_eq!(env.slept, 10);
+        // It came back between the look at it and the wait.
+        memory.left_out();
+        let mut env = script(&[]);
+        let end = tick_loop(DEFAULT, 0, None, &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::NetworkBack));
+        assert_eq!(env.ticks, 1);
+        // The pass that ran then owes nothing any more.
+        memory.pass_done(false, false);
+        assert!(!memory.owed && !memory.offline);
+    }
+
+    #[test]
+    fn a_wi_fi_that_comes_and_goes_right_after_a_pass_costs_a_question_not_a_pass() {
+        let mut env = timed(Some(7));
+        env.inner.offline = vec![(5, 10), (20, 25), (40, 45)];
+        let mut memory = WakeMemory::default();
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        // The safety net, not one of the returns.
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(env.inner.kept.borrow().first(), Some(&(10, true)));
+        assert_eq!(env.at.borrow()[..3], [10, 25, 45]);
+        // The next one, after a minute, starts a pass.
+        let mut env = timed(Some(7));
+        env.inner.offline = vec![(5, 10), (50, 61)];
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::NetworkBack));
+        assert_eq!(env.inner.slept, 61);
+    }
+
+    #[test]
+    fn a_return_while_the_kindle_is_not_awake_starts_what_is_owed_and_nothing_more() {
+        let asleep = |offline: Vec<(u64, u64)>| {
+            let mut env = script(&[]);
+            env.awake = vec![false];
+            env.offline = offline;
+            env
+        };
+        // A pass was left out.
+        let mut memory = WakeMemory::default();
+        memory.left_out();
+        let mut env = asleep(vec![(0, 500)]);
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut memory, &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::NetworkBack));
+        assert_eq!(env.slept, 500);
+        // The last one ran two minutes ago: the ordinary pass is early enough.
+        let mut env = asleep(vec![(60, 120)]);
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(env.slept, 360, "POLL_INTERVAL, without the minute that was offline");
+        assert_eq!(*env.probes_made.borrow(), 0);
+        assert!(env.kept.borrow().is_empty());
+        // A place that was read meanwhile is not forgotten.
+        let mut env = asleep(vec![(0, 120)]);
+        env.pending = dirty();
+        let end = tick_loop(DEFAULT, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::LocalSidecar));
+        assert_eq!(env.slept, 120);
+    }
+
+    #[test]
+    fn a_request_and_a_stop_still_end_a_wait_without_a_network() {
+        let mut env = script(&[]);
+        env.offline = vec![(0, HOURS)];
+        env.wake_after_ticks = Some(3);
+        let end = tick_loop(DEFAULT, 0, None, &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Wake(WakeReason::HomeRequest));
+        let mut env = script(&[]);
+        env.offline = vec![(0, HOURS)];
+        env.stop_after_ticks = Some(2);
+        let end = tick_loop(DEFAULT, 0, None, &mut WakeMemory::default(), &mut env);
+        assert_eq!(end, WaitEnd::Stopped);
+    }
+
+    #[test]
+    fn what_was_kept_is_sent_on_awake_ticks_and_folios_part_only_while_folio_answers() {
+        let mut env = script(&[]);
+        env.probes = RefCell::new(std::iter::repeat_n(Some(7), 100).collect());
+        tick_loop(LEGACY, 0, Some(7), &mut WakeMemory::default(), &mut env);
+        assert_eq!(env.kept.borrow().len(), 10);
+        assert!(env.kept.borrow().iter().all(|(_, folio)| *folio));
+        let mut env = script(&[]);
+        tick_loop(LEGACY, 1, None, &mut WakeMemory::default(), &mut env);
+        assert!(!env.kept.borrow().is_empty());
+        assert!(env.kept.borrow().iter().all(|(_, folio)| !*folio));
+    }
+
+    #[test]
+    fn with_offline_0_the_daemon_never_says_that_there_is_no_network() {
+        let dir = temp_dir("no-network");
+        let mut config = Config::defaults("http://h:1", &dir, &dir.join("docs"));
+        (config.home, config.lipc) = (true, true);
+        network::pretend(Some(network::Network::Airplane));
+        let before = lipc::SPAWNS.with(|n| n.get());
+        assert!(!no_network(&config));
+        let env = RealTicker { config: &config, home: None, state: State::default(), online: Cell::new(true) };
+        assert!(env.online());
+        env.send_kept(true);
+        assert_eq!(lipc::SPAWNS.with(|n| n.get()), before);
+        // With the key, on a device that is paused: the pass says so itself.
+        config.offline = true;
+        fs::write(guard::pause_file(&config), b"").unwrap();
+        assert!(!no_network(&config));
+        network::pretend(None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_of_wi_fis_that_changes_nothing_does_not_end_a_wait() {
+        let _guard = signals::WAKE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        signals::enable_wake().unwrap();
+        signals::take_wake();
+        signals::nudge();
+        let looks = Cell::new(0);
+        let began = Instant::now();
+        let mut nothing = || {
+            looks.set(looks.get() + 1);
+            false
+        };
+        assert_eq!(sleep_unless(1, &mut nothing), 1);
+        assert!(began.elapsed() >= Duration::from_millis(900));
+        assert_eq!(looks.get(), 1);
+        // One that does ends it at once.
+        signals::nudge();
+        let began = Instant::now();
+        assert_eq!(sleep_unless(30, &mut || true), 0);
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1795,8 +2162,14 @@ mod tests {
     }
 
     impl Ticker for Timed {
-        fn sleep(&mut self, secs: u64) {
+        fn sleep(&mut self, secs: u64) -> u64 {
             self.inner.sleep(secs)
+        }
+        fn online(&self) -> bool {
+            self.inner.online()
+        }
+        fn send_kept(&self, folio: bool) {
+            self.inner.send_kept(folio)
         }
         fn stopping(&self) -> bool {
             self.inner.stopping()
@@ -1842,7 +2215,7 @@ mod tests {
         // no probe is due.
         struct Counting(Timed, RefCell<u32>);
         impl Ticker for Counting {
-            fn sleep(&mut self, secs: u64) {
+            fn sleep(&mut self, secs: u64) -> u64 {
                 self.0.sleep(secs)
             }
             fn stopping(&self) -> bool {
@@ -1874,7 +2247,7 @@ mod tests {
         // The sidecar turns dirty from the 25th tick on.
         struct LateDirty(Timed);
         impl Ticker for LateDirty {
-            fn sleep(&mut self, secs: u64) {
+            fn sleep(&mut self, secs: u64) -> u64 {
                 self.0.sleep(secs)
             }
             fn stopping(&self) -> bool {
@@ -2096,12 +2469,12 @@ mod tests {
         "/var/run/kindled-home.url", // Home runtime file (URL with token), tmpfs 0600
         "/tmp/kindled-home.url",
         "/etc/hosts", // doctor: is `kindle` a loopback name? read-only
-        "/tmp/.X11-unix/X0", // the X server's socket: the browser's window title, FULLSCREEN=1 only
+        "/tmp/.X11-unix/X0", // the X server's socket: the browser's window title with FULLSCREEN=1, a look for the airplane mode question with OFFLINE=1
     ];
 
     /// Programs that may be spawned. `lipc-*` only from lipc.rs behind the
     /// LIPC switch; `lipc-wait-event` additionally only with HOME=1 and
-    /// HOME_RETURN=1 or FULLSCREEN=1; the rest only from hardening.rs
+    /// HOME_RETURN=1, FULLSCREEN=1 or OFFLINE=1; the rest only from hardening.rs
     /// (feature `hardening`).
     const ALLOWED_PROGRAMS: &[&str] =
         &["lipc-set-prop", "lipc-get-prop", "lipc-wait-event", "grep", "chattr", "lsattr", "iptables"];

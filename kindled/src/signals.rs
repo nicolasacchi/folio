@@ -71,6 +71,8 @@ pub fn sleep(duration: Duration) -> bool {
 // `sleep_wakeable` is exactly `sleep`.
 
 static WAKE: AtomicBool = AtomicBool::new(false);
+/// Wi-Fi has changed: the wait ends, but nobody has asked for a sync.
+static NUDGE: AtomicBool = AtomicBool::new(false);
 static WAKE_READ: AtomicI32 = AtomicI32::new(-1);
 static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
 
@@ -93,9 +95,33 @@ pub fn enable_wake() -> std::io::Result<()> {
 /// then writes one byte (EAGAIN: a wake is already queued, nothing to do).
 pub fn request_wake() {
     WAKE.store(true, Ordering::SeqCst);
+    end_wait(ASKED);
+}
+
+/// Any thread: end the daemon loop's current wait without asking for a sync.
+/// The loop looks for itself what has changed.
+pub fn nudge() {
+    NUDGE.store(true, Ordering::SeqCst);
+    end_wait(NUDGED);
+}
+
+/// Clears the nudge; says whether there was one. The pipe is emptied with it,
+/// which loses nothing: a sync that was asked for has its own flag.
+pub fn take_nudge() -> bool {
+    let was = NUDGE.swap(false, Ordering::SeqCst);
+    if was {
+        drain();
+    }
+    was
+}
+
+/// What a byte in the pipe stands for.
+const ASKED: u8 = 1;
+const NUDGED: u8 = 2;
+
+fn end_wait(byte: u8) {
     let fd = WAKE_WRITE.load(Ordering::SeqCst);
     if fd >= 0 {
-        let byte = 1u8;
         // The result is deliberately ignored: a full pipe already wakes.
         let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
     }
@@ -109,17 +135,30 @@ pub fn wake_pending() -> bool {
 /// Clears the flag and drains the pipe; says whether a wake was pending.
 pub fn take_wake() -> bool {
     let was = WAKE.swap(false, Ordering::SeqCst);
-    let fd = WAKE_READ.load(Ordering::SeqCst);
-    if fd >= 0 {
-        let mut sink = [0u8; 64];
-        // Non-blocking: stops at EAGAIN.
-        while unsafe { libc::read(fd, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
-    }
+    drain();
     was
 }
 
-/// Like `sleep`, but also returns early when a wake is requested (the wake
-/// stays pending for the caller to see). Slices of at most 5 s, each a
+/// Empties the pipe; says whether a sync was asked for in it.
+fn drain() -> bool {
+    let fd = WAKE_READ.load(Ordering::SeqCst);
+    let mut asked = false;
+    if fd >= 0 {
+        let mut sink = [0u8; 64];
+        // Non-blocking: stops at EAGAIN.
+        loop {
+            let read = unsafe { libc::read(fd, sink.as_mut_ptr().cast(), sink.len()) };
+            if read <= 0 {
+                break;
+            }
+            asked |= sink.iter().take(read as usize).any(|byte| *byte != NUDGED);
+        }
+    }
+    asked
+}
+
+/// Like `sleep`, but also returns early when a wake is requested or the wait is
+/// nudged (either stays pending for the caller to see). Slices of at most 5 s, each a
 /// `poll(2)` on the pipe, so a stop signal is noticed within a slice and the
 /// wait costs no periodic wakeup of its own.
 pub fn sleep_wakeable(duration: Duration) -> bool {
@@ -133,7 +172,7 @@ pub fn sleep_wakeable(duration: Duration) -> bool {
         if stopping() {
             return false;
         }
-        if wake_pending() {
+        if wake_pending() || NUDGE.load(Ordering::SeqCst) {
             return true;
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -150,11 +189,17 @@ pub fn sleep_wakeable(duration: Duration) -> bool {
         let ready = unsafe { libc::poll(&mut watched, 1, millis.max(1)) };
         if ready > 0 {
             if watched.revents & libc::POLLIN != 0 {
-                // A byte with the flag clear (a wake that raced `take_wake`):
-                // treat it as the wake it is, so the caller drains it. Never
-                // loop on a readable pipe.
-                WAKE.store(true, Ordering::SeqCst);
-                return true;
+                if wake_pending() || NUDGE.load(Ordering::SeqCst) {
+                    return true;
+                }
+                // A byte with the flag clear (one that raced `take_wake` or
+                // `take_nudge`). A sync that was asked for is still one; the
+                // other was seen already. Never loop on a readable pipe.
+                if drain() {
+                    WAKE.store(true, Ordering::SeqCst);
+                    return true;
+                }
+                continue;
             }
             if watched.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 // The pipe is unusable: wait the plain way.
@@ -241,5 +286,31 @@ mod tests {
         let started = Instant::now();
         assert!(sleep_wakeable(Duration::from_millis(120)));
         assert!(started.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_nudge_ends_the_wait_but_is_no_request_for_a_sync() {
+        let _guard = WAKE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enable_wake().unwrap();
+        take_wake();
+        take_nudge();
+        let started = Instant::now();
+        nudge();
+        assert!(sleep_wakeable(Duration::from_secs(30)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!wake_pending());
+        assert!(take_nudge());
+        assert!(!take_nudge());
+        // A sync asked for at the same moment is not lost with it.
+        nudge();
+        request_wake();
+        assert!(take_nudge());
+        assert!(wake_pending() && take_wake());
+        // The byte of a nudge that was seen already does not end a wait.
+        end_wait(NUDGED);
+        let started = Instant::now();
+        assert!(sleep_wakeable(Duration::from_millis(120)));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(!wake_pending());
     }
 }

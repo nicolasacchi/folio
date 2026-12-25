@@ -19,6 +19,12 @@
 //! (`rows=9`). The server pages by that number, so the two sizes of a screen
 //! are kept apart in the same way.
 //!
+//! With `OFFLINE=1` two things outlive a network that has gone: the screens in
+//! memory are kept past their time and can be shown again, with the time they
+//! were seen, and a book that is sent waits in the outbox (outbox.rs), the one
+//! file this module writes. The worker sends what waits when the sync loop says
+//! that Folio answers again.
+//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -36,6 +42,7 @@
 )]
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -46,6 +53,8 @@ use crate::api::{self, CatalogAnswer, CatalogTransport, Client};
 use crate::catalog_api::{self as capi, BookScreen, DeliveryState, MutKind, Problem, Screen};
 use crate::catalog_page::CatNotice;
 use crate::config::Config;
+use crate::network;
+use crate::outbox::{self, Outbox, Refused, Wanted};
 
 /// A call is given this long (a cover: half of it).
 const CALL_TIMEOUT_SECS: u64 = 8;
@@ -69,6 +78,9 @@ const SENT_AGE_SECS: i64 = 24 * 60 * 60;
 const EXPECT_SECS: i64 = 20 * 60;
 /// A book page that shows `ready` wakes the sync loop at most this often.
 const WAKE_GAP_MS: u64 = 30_000;
+/// A book Folio takes later (too many today, too many waiting) is offered
+/// again after this long.
+const OUTBOX_REST_MS: u64 = 30 * 60 * 1000;
 const REMOVALS_PER_HOUR: usize = 10;
 const HOUR_SECS: i64 = 3_600;
 
@@ -300,6 +312,15 @@ struct Entry {
     at: u64,
     ttl: u64,
     result: Result<Arc<Screen>, Problem>,
+    /// The last screen Folio sent for this request and when, unix seconds:
+    /// what is shown again without a network. `None` with `OFFLINE=0`.
+    kept: Option<(Arc<Screen>, i64)>,
+}
+
+impl Entry {
+    fn fresh(&self, now: u64) -> bool {
+        now < self.at.saturating_add(self.ttl)
+    }
 }
 
 struct CoverEntry {
@@ -347,21 +368,57 @@ struct Inner {
     sent: Vec<Sent>,
     last_wake: Option<u64>,
     removals: VecDeque<i64>,
+    outbox: Outbox,
+    /// The books of the outbox are to be sent now, and not before `rest_until`.
+    send_kept: bool,
+    rest_until: u64,
 }
 
 impl Inner {
     /// A fresh entry for `req`, moved to the most recent end.
     fn lookup(&mut self, req: &Req, now: u64) -> Option<Result<Arc<Screen>, Problem>> {
         self.cache
-            .retain(|entry| now < entry.at.saturating_add(entry.ttl));
-        let index = self.cache.iter().position(|entry| entry.req == *req)?;
+            .retain(|entry| entry.fresh(now) || entry.kept.is_some());
+        let index = self
+            .cache
+            .iter()
+            .position(|entry| entry.req == *req && entry.fresh(now))?;
         let entry = self.cache.remove(index);
         let result = entry.result.clone();
         self.cache.push(entry);
         Some(result)
     }
 
-    fn store(&mut self, entry: Entry) {
+    /// The screen that was last seen for `req`, however old, moved to the most
+    /// recent end like any other that is looked at.
+    fn lookup_kept(&mut self, req: &Req) -> Option<(Arc<Screen>, i64)> {
+        let index = self
+            .cache
+            .iter()
+            .position(|entry| entry.req == *req && entry.kept.is_some())?;
+        let entry = self.cache.remove(index);
+        let kept = entry.kept.clone();
+        self.cache.push(entry);
+        kept
+    }
+
+    /// Something may have changed in Folio: no screen counts as fresh any more.
+    fn outdate(&mut self) {
+        self.cache.retain(|entry| entry.kept.is_some());
+        for entry in &mut self.cache {
+            entry.ttl = 0;
+        }
+    }
+
+    fn store(&mut self, mut entry: Entry) {
+        // A failed read does not take away what was seen before.
+        if entry.kept.is_none() {
+            entry.kept = self
+                .cache
+                .iter_mut()
+                .find(|old| old.req == entry.req)
+                .and_then(|old| old.kept.take());
+        }
         self.cache.retain(|old| old.req != entry.req);
         self.cache.push(entry);
         while self.cache.len() > CACHE_ENTRIES {
@@ -372,23 +429,27 @@ impl Inner {
     /// The book ids a screen named become sendable.
     fn remember(&mut self, screen: &Screen) {
         for (id, title) in screen.book_ids() {
-            match self.seen.iter_mut().find(|seen| seen.id == id) {
-                Some(seen) => seen.title = title,
-                None => {
-                    self.seen.push_back(Seen {
-                        id,
-                        title,
-                        size: None,
-                    });
-                    while self.seen.len() > SEEN_MAX {
-                        self.seen.pop_front();
-                    }
-                }
-            }
+            self.note_seen(id, title);
         }
         if let Screen::Book(book) = screen {
             if let Some(seen) = self.seen.iter_mut().find(|seen| seen.id == book.id) {
                 seen.size = book.size_bytes;
+            }
+        }
+    }
+
+    fn note_seen(&mut self, id: String, title: String) {
+        match self.seen.iter_mut().find(|seen| seen.id == id) {
+            Some(seen) => seen.title = title,
+            None => {
+                self.seen.push_back(Seen {
+                    id,
+                    title,
+                    size: None,
+                });
+                while self.seen.len() > SEEN_MAX {
+                    self.seen.pop_front();
+                }
             }
         }
     }
@@ -462,6 +523,9 @@ struct Shared {
     done: Condvar,
     clock: Clock,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// The outbox's file; `None` with `OFFLINE=0`, and then no screen is kept
+    /// past its time either.
+    outbox: Option<PathBuf>,
 }
 
 impl Shared {
@@ -592,6 +656,10 @@ impl Shared {
             Ok(_) => TTL_BROWSE_MS,
         };
         let now = (self.clock.ms)();
+        let kept = match (&self.outbox, &result) {
+            (Some(_), Ok(screen)) => Some((Arc::clone(screen), (self.clock.unix)())),
+            _ => None,
+        };
         {
             let mut inner = self.lock();
             if inner.in_flight.as_ref() == Some(&req) {
@@ -602,32 +670,102 @@ impl Shared {
                 at: now,
                 ttl,
                 result,
+                kept,
             });
         }
         self.done.notify_all();
     }
 
     fn run_mutation(&self, fetcher: &mut dyn Fetcher, job: &MutJob) -> Outcome {
+        self.ask(fetcher, job).0
+    }
+
+    /// One mutation: how it ended, and whether Folio has said so itself (its
+    /// own answer, not that of a proxy or of a hotel's login page).
+    fn ask(&self, fetcher: &mut dyn Fetcher, job: &MutJob) -> (Outcome, bool) {
         if self.gate_call().is_some() {
-            return Outcome::Notice(CatNotice::Busy);
+            return (Outcome::Notice(CatNotice::Busy), false);
         }
         let path = capi::with_reader(capi::mutation_path(job.kind, &job.id), &job.u);
         let answer = match fetcher.post(&path, CALL_TIMEOUT_SECS) {
             Ok(answer) => answer,
-            Err(CatalogTransport::Offline) => return Outcome::Notice(CatNotice::Offline),
-            Err(CatalogTransport::NoAnswer) => return Outcome::Notice(CatNotice::Unsure),
+            Err(CatalogTransport::Offline) => {
+                return (Outcome::Notice(CatNotice::Offline), false)
+            }
+            Err(CatalogTransport::NoAnswer) => {
+                return (Outcome::Notice(CatNotice::Unsure), false)
+            }
         };
         let reply = capi::Reply::parse(&answer.body);
         self.note_answer(&answer, &reply);
-        // Folio answered, so something may have changed: nothing cached stays.
-        self.lock().cache.clear();
+        // Folio answered, so something may have changed: nothing cached stays
+        // fresh.
+        self.lock().outdate();
         let outcome = interpret_reply(answer.status, &reply);
         if outcome == Outcome::Done && job.kind == MutKind::Send {
             let unix = (self.clock.unix)();
             self.lock().push_sent(&job.id, &job.u, unix);
             (self.wake)();
         }
-        outcome
+        let folios = outcome == Outcome::Done || reply.error_code().is_some();
+        (outcome, folios)
+    }
+
+    /// Sends one book of the outbox. It leaves the outbox when Folio has taken
+    /// it, or has refused it for good; after any other answer it stays, and
+    /// nothing more is sent until the sync loop asks for it again.
+    fn send_one_kept(&self, fetcher: &mut dyn Fetcher, book: Wanted) {
+        // The list of the sent books takes the title from here.
+        self.lock().note_seen(book.id.clone(), book.title.clone());
+        let job = MutJob {
+            serial: 0,
+            kind: MutKind::Send,
+            id: book.id.clone(),
+            u: book.u.clone(),
+        };
+        let (outcome, folios) = self.ask(fetcher, &job);
+        let why = match outcome {
+            Outcome::Done => None,
+            Outcome::Silent => Some(""),
+            Outcome::Notice(notice) => Some(notice.code()),
+        };
+        let later = match outcome {
+            Outcome::Notice(CatNotice::Cap | CatNotice::Full) => Some(OUTBOX_REST_MS),
+            Outcome::Notice(CatNotice::Busy | CatNotice::Offline | CatNotice::Unsure) => Some(0),
+            _ if !folios => Some(OUTBOX_REST_MS),
+            _ => None,
+        };
+        let mut inner = self.lock();
+        if let Some(rest) = later {
+            inner.send_kept = false;
+            inner.rest_until = (self.clock.ms)().saturating_add(rest);
+            return;
+        }
+        inner.outbox.answered(&book.id, why);
+        self.save_outbox(&inner.outbox);
+        drop(inner);
+        match why {
+            None => logln!("catalog: a book sent without a network has been sent ({})", book.id),
+            Some(why) => logln!(
+                "catalog: Folio refused a book sent without a network ({}{}{why})",
+                book.id,
+                if why.is_empty() { "" } else { ": " }
+            ),
+        }
+    }
+
+    /// Writes the outbox's file. False: it still holds what it held.
+    fn save_outbox(&self, outbox: &Outbox) -> bool {
+        let Some(path) = &self.outbox else {
+            return false;
+        };
+        match outbox.save(path) {
+            Ok(()) => true,
+            Err(error) => {
+                logln!("catalog: the books to be sent could not be written down ({error})");
+                false
+            }
+        }
     }
 
     fn do_mutation(&self, fetcher: &mut dyn Fetcher, job: MutJob) {
@@ -644,6 +782,8 @@ impl Shared {
 enum Job {
     Read(Req),
     Mutate(MutJob),
+    /// The first book of the outbox. After everything a person waits for.
+    SendKept(Wanted),
 }
 
 fn run(shared: &Shared, mut fetcher: Box<dyn Fetcher>) {
@@ -662,6 +802,10 @@ fn run(shared: &Shared, mut fetcher: Box<dyn Fetcher>) {
                     inner.in_flight = Some(req.clone());
                     break Job::Read(req);
                 }
+                if let Some(book) = inner.outbox.books.first().filter(|_| inner.send_kept).cloned() {
+                    break Job::SendKept(book);
+                }
+                inner.send_kept = false;
                 inner = shared
                     .work
                     .wait(inner)
@@ -671,6 +815,7 @@ fn run(shared: &Shared, mut fetcher: Box<dyn Fetcher>) {
         match job {
             Job::Mutate(job) => shared.do_mutation(fetcher.as_mut(), job),
             Job::Read(req) => shared.do_read(fetcher.as_mut(), req),
+            Job::SendKept(book) => shared.send_one_kept(fetcher.as_mut(), book),
         }
     }
 }
@@ -704,7 +849,8 @@ impl Catalog {
         let fetcher = Box::new(HttpFetcher {
             config: config.clone(),
         });
-        match Catalog::spawn(fetcher, clock, wake) {
+        let outbox = network::enabled(config).then(|| outbox::path(config));
+        match Catalog::spawn(fetcher, clock, wake, outbox) {
             Ok(catalog) => {
                 logln!("catalog: the Folio catalog is on");
                 Some(Arc::new(catalog))
@@ -720,25 +866,40 @@ impl Catalog {
     /// routes in home.rs).
     #[cfg(test)]
     pub fn with_fetcher(fetcher: Box<dyn Fetcher>, wake: Box<dyn Fn() + Send + Sync>) -> Catalog {
+        Catalog::with_outbox(fetcher, wake, None)
+    }
+
+    /// The same with `OFFLINE=1`: the outbox is this file.
+    #[cfg(test)]
+    pub fn with_outbox(
+        fetcher: Box<dyn Fetcher>,
+        wake: Box<dyn Fn() + Send + Sync>,
+        outbox: Option<PathBuf>,
+    ) -> Catalog {
         let origin = Instant::now();
         let clock = Clock {
             ms: Box::new(move || u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)),
             unix: Box::new(unix_now),
         };
-        Catalog::spawn(fetcher, clock, wake).unwrap()
+        Catalog::spawn(fetcher, clock, wake, outbox).unwrap()
     }
 
     fn spawn(
         fetcher: Box<dyn Fetcher>,
         clock: Clock,
         wake: Box<dyn Fn() + Send + Sync>,
+        outbox: Option<PathBuf>,
     ) -> std::io::Result<Catalog> {
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                outbox: outbox.as_deref().map(Outbox::load).unwrap_or_default(),
+                ..Inner::default()
+            }),
             work: Condvar::new(),
             done: Condvar::new(),
             clock,
             wake,
+            outbox,
         });
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -819,6 +980,92 @@ impl Catalog {
                 .wait_timeout(inner, wait.saturating_sub(elapsed))
                 .unwrap_or_else(PoisonError::into_inner);
             inner = guard;
+        }
+    }
+
+    /// The screen that was last seen for this request, from memory alone, and
+    /// when that was (unix seconds). Only with `OFFLINE=1`.
+    pub fn seen_screen(&self, req: &Req) -> Option<(Arc<Screen>, i64)> {
+        self.shared.lock().lookup_kept(req)
+    }
+
+    /// Keeps a book that `reader` wants on this Kindle until Folio can be
+    /// asked for it. `Err`: what to say instead.
+    pub fn keep(&self, id: &str, reader: Option<&str>) -> Result<(), CatNotice> {
+        let mut inner = self.shared.lock();
+        let title = inner
+            .seen
+            .iter()
+            .find(|seen| seen.id == id)
+            .map(|seen| seen.title.clone())
+            .ok_or(CatNotice::Unknown)?;
+        let mut outbox = inner.outbox.clone();
+        let taken = outbox.add(Wanted {
+            id: id.to_string(),
+            title,
+            u: reader.unwrap_or_default().to_string(),
+        });
+        if !taken {
+            return Err(CatNotice::Full);
+        }
+        // A promise that a restart would forget is not made.
+        if !self.shared.save_outbox(&outbox) {
+            return Err(CatNotice::Offline);
+        }
+        inner.outbox = outbox;
+        Ok(())
+    }
+
+    /// The books that wait to be sent, in order.
+    pub fn kept(&self) -> Vec<Wanted> {
+        self.shared.lock().outbox.books.clone()
+    }
+
+    /// Does this book wait to be sent? Without a network also one that was sent
+    /// before it went (`sent`): neither can come now.
+    pub fn is_kept(&self, id: &str, sent: bool) -> bool {
+        let inner = self.shared.lock();
+        inner.outbox.holds(id) || (sent && inner.sent.iter().any(|sent| sent.id == id))
+    }
+
+    /// The last book of this reader's that Folio refused when it was sent
+    /// later; `None` for the reader without reader profiles.
+    pub fn refused(&self, reader: Option<&str>) -> Option<Refused> {
+        let reader = reader.unwrap_or_default();
+        let inner = self.shared.lock();
+        inner
+            .outbox
+            .refused
+            .iter()
+            .rfind(|refused| refused.book.u == reader)
+            .cloned()
+    }
+
+    /// The page of this book is shown to `reader`: why Folio refused it when
+    /// they had sent it without a network. Said once, then forgotten.
+    pub fn tell(&self, id: &str, reader: Option<&str>) -> Option<String> {
+        let reader = reader.unwrap_or_default();
+        let mut inner = self.shared.lock();
+        let why = inner
+            .outbox
+            .refused
+            .iter()
+            .find(|refused| refused.book.id == id && refused.book.u == reader)?
+            .why
+            .clone();
+        inner.outbox.told(id);
+        self.shared.save_outbox(&inner.outbox);
+        Some(why)
+    }
+
+    /// Folio answers: the worker sends the books that wait, one after the
+    /// other, whenever nobody waits for a page.
+    pub fn send_kept(&self) {
+        let now = (self.shared.clock.ms)();
+        let mut inner = self.shared.lock();
+        if !inner.outbox.books.is_empty() && now >= inner.rest_until {
+            inner.send_kept = true;
+            self.shared.work.notify_one();
         }
     }
 
@@ -954,6 +1201,14 @@ mod tests {
         }
     }
 
+    /// A place for the outbox of a test's own.
+    fn outbox_file(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kindled-cat-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("outbox.json")
+    }
+
     struct Rig {
         catalog: Catalog,
         replies: Replies,
@@ -965,18 +1220,39 @@ mod tests {
 
     impl Rig {
         fn new() -> Rig {
-            Rig::build(false).0
+            Rig::build(false, None).0
+        }
+
+        /// A rig with `OFFLINE=1` and this file, as a start of the daemon
+        /// finds it.
+        fn offline(outbox: &std::path::Path) -> Rig {
+            Rig::build(false, Some(outbox.to_path_buf())).0
+        }
+
+        /// Waits until the worker has made this many calls and done with them.
+        fn settle(&self, calls: usize) {
+            for _ in 0..500 {
+                let idle = !self.catalog.shared.lock().send_kept;
+                if self.paths().len() >= calls && idle {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the worker is not done: {:?}", self.paths());
         }
 
         /// A rig whose calls wait for the test: `(rig, entered, release)`.
         fn gated() -> (Rig, mpsc::Receiver<String>, mpsc::Sender<()>) {
-            let (rig, gate) = Rig::build(true);
+            let (rig, gate) = Rig::build(true, None);
             let (entered, release) = gate.unwrap();
             (rig, entered, release)
         }
 
         #[allow(clippy::type_complexity)]
-        fn build(gated: bool) -> (Rig, Option<(mpsc::Receiver<String>, mpsc::Sender<()>)>) {
+        fn build(
+            gated: bool,
+            outbox: Option<PathBuf>,
+        ) -> (Rig, Option<(mpsc::Receiver<String>, mpsc::Sender<()>)>) {
             let replies: Replies = Arc::new(Mutex::new(VecDeque::new()));
             let calls = Arc::new(Mutex::new(Vec::new()));
             let ms = Arc::new(AtomicU64::new(1_000));
@@ -1003,7 +1279,7 @@ mod tests {
             let wake: Box<dyn Fn() + Send + Sync> = Box::new(move || {
                 wake_count.fetch_add(1, Ordering::SeqCst);
             });
-            let catalog = Catalog::spawn(Box::new(script), clock, wake).unwrap();
+            let catalog = Catalog::spawn(Box::new(script), clock, wake, outbox).unwrap();
             (
                 Rig {
                     catalog,
@@ -1137,6 +1413,182 @@ mod tests {
         assert_eq!(rig.paths().len(), 25, "page 1 was kept");
         rig.get("new", 2);
         assert_eq!(rig.paths().len(), 26, "page 2 was dropped");
+    }
+
+    #[test]
+    fn with_offline_a_screen_can_be_shown_again_however_old_it_is_and_without_it_never() {
+        let _held = statics();
+        let path = outbox_file("seen");
+        let rig = Rig::offline(&path);
+        rig.queue(ok(fixture!("front.json")));
+        rig.queue(Err(CatalogTransport::Offline));
+        let front = Req::new("front", 1, "");
+        assert_eq!(rig.catalog.seen_screen(&front), None);
+        let Fetched::Ready(screen) = rig.get("front", 1) else {
+            panic!("ready");
+        };
+        let when = rig.unix.fetch_add(5 * HOUR_SECS, Ordering::SeqCst);
+        rig.advance(5 * 3_600_000);
+        // A read that failed meanwhile, as with a line that is down.
+        assert_eq!(rig.get("front", 1), Fetched::Failed(Problem::Offline));
+        assert_eq!(rig.catalog.seen_screen(&front), Some((Arc::clone(&screen), when)));
+        // Of this reader and this size only.
+        assert_eq!(rig.catalog.seen_screen(&front.clone().for_reader(Some("5"))), None);
+        assert_eq!(rig.catalog.seen_screen(&front.clone().tall(true)), None);
+        assert_eq!(rig.paths().len(), 2, "looking at it asks nobody");
+        // With a network it is asked for anew, also after a button.
+        rig.queue(ok(fixture!("action-keep-cancelled.json")));
+        rig.catalog.mutate(MutKind::Keep, ID, None, LONG);
+        assert!(rig.catalog.seen_screen(&front).is_some());
+        rig.queue(ok(fixture!("front.json")));
+        assert!(matches!(rig.get("front", 1), Fetched::Ready(_)));
+        assert_eq!(rig.paths().len(), 4);
+
+        let rig = Rig::new();
+        rig.queue(ok(fixture!("front.json")));
+        rig.get("front", 1);
+        assert_eq!(rig.catalog.seen_screen(&front), None);
+        assert_eq!(rig.catalog.keep(ID, None), Err(CatNotice::Unknown));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    // ---- the outbox ----
+
+    /// The ids of the first two books of a list, which have been seen.
+    fn two_seen(rig: &Rig) -> [String; 2] {
+        rig.queue(ok(fixture!("list-books.json")));
+        assert!(matches!(rig.get("new", 1), Fetched::Ready(_)));
+        let inner = rig.catalog.shared.lock();
+        [inner.seen[0].id.clone(), inner.seen[1].id.clone()]
+    }
+
+    fn sends(rig: &Rig) -> Vec<String> {
+        rig.paths().into_iter().filter(|path| path.contains("/delivery")).collect()
+    }
+
+    #[test]
+    fn a_kept_book_survives_a_restart_and_is_sent_once_in_order_as_its_reader() {
+        let _held = statics();
+        let path = outbox_file("order");
+        let rig = Rig::offline(&path);
+        let [first, second] = two_seen(&rig);
+        assert_eq!(rig.catalog.keep(&second, Some("5")), Ok(()));
+        assert_eq!(rig.catalog.keep(&first, None), Ok(()));
+        assert!(rig.catalog.is_kept(&first, false) && !rig.catalog.is_kept(ID, true));
+        // Nothing goes out before the sync loop says so.
+        assert!(sends(&rig).is_empty());
+        drop(rig);
+
+        // The Kindle was restarted; this run has seen no screen.
+        let rig = Rig::offline(&path);
+        let titles: Vec<String> = rig.catalog.kept().into_iter().map(|book| book.title).collect();
+        assert_eq!(titles.len(), 2);
+        rig.queue(ok(fixture!("action-send-queued.json")));
+        rig.queue(ok(fixture!("action-send-already.json")));
+        rig.catalog.send_kept();
+        rig.settle(2);
+        assert_eq!(
+            sends(&rig),
+            [
+                format!("/api/v1/catalog/books/{second}/delivery?u=5"),
+                format!("/api/v1/catalog/books/{first}/delivery"),
+            ]
+        );
+        assert!(rig.catalog.kept().is_empty() && !path.exists());
+        // They are on their way now, under their titles, and a sync was asked for.
+        let sent = rig.catalog.sent(&|_| false);
+        assert_eq!(sent.iter().map(|sent| sent.1.clone()).collect::<Vec<_>>(), titles);
+        assert!(rig.catalog.is_kept(&first, true));
+        assert!(rig.woken.load(Ordering::SeqCst) >= 1);
+        rig.catalog.send_kept();
+        assert_eq!(sends(&rig).len(), 2);
+        store_pending(Vec::new());
+        EXPECT_UNTIL.store(0, Ordering::SeqCst);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_book_that_is_gone_when_it_is_sent_later_leaves_the_list_and_is_told_about_once() {
+        let _held = statics();
+        let path = outbox_file("gone");
+        let rig = Rig::offline(&path);
+        let [first, second] = two_seen(&rig);
+        rig.catalog.keep(&first, Some("5")).unwrap();
+        rig.catalog.keep(&second, Some("5")).unwrap();
+        rig.queue(status(404, fixture!("error-not-found.json"), None));
+        rig.queue(status(422, fixture!("error-unsendable-drm.json"), None));
+        rig.catalog.send_kept();
+        rig.settle(3);
+        assert!(rig.catalog.kept().is_empty());
+        assert!(rig.catalog.sent(&|_| false).is_empty());
+        drop(rig);
+
+        // Also when the Kindle was restarted before anybody looked.
+        let rig = Rig::offline(&path);
+        assert_eq!(rig.catalog.refused(Some("6")), None, "it is its reader's news");
+        let last = rig.catalog.refused(Some("5")).unwrap();
+        assert_eq!((last.book.id.as_str(), last.why.as_str()), (second.as_str(), ""));
+        assert_eq!(rig.catalog.tell(&second, Some("6")), None);
+        assert_eq!(rig.catalog.tell(&second, Some("5")).as_deref(), Some(""));
+        let other = rig.catalog.refused(Some("5")).unwrap();
+        assert_eq!((other.book.id.as_str(), other.why.as_str()), (first.as_str(), "unknown"));
+        assert_eq!(rig.catalog.tell(&first, Some("5")).as_deref(), Some("unknown"));
+        assert_eq!(rig.catalog.refused(Some("5")), None);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_answer_that_can_change_keeps_the_book_and_stops_until_the_next_time() {
+        let _held = statics();
+        let path = outbox_file("later");
+        for (reply, rest) in [
+            (Err(CatalogTransport::Offline), 0),
+            (Err(CatalogTransport::NoAnswer), 0),
+            (status(503, fixture!("error-database-busy.json"), None), 0),
+            (status(429, fixture!("error-send-cap.json"), None), OUTBOX_REST_MS),
+            (status(429, fixture!("error-queue-full.json"), None), OUTBOX_REST_MS),
+            // A hotel's login page is not Folio's no.
+            (status(302, "", None), OUTBOX_REST_MS),
+            (status(403, "<html>Log in</html>", None), OUTBOX_REST_MS),
+            (ok("<html>Welcome</html>"), 0),
+        ] {
+            let _ = std::fs::remove_file(&path);
+            let rig = Rig::offline(&path);
+            let [first, second] = two_seen(&rig);
+            rig.catalog.keep(&first, None).unwrap();
+            rig.catalog.keep(&second, None).unwrap();
+            let why = format!("{reply:?}");
+            rig.queue(reply);
+            rig.catalog.send_kept();
+            rig.settle(2);
+            assert_eq!(sends(&rig).len(), 1, "{why}: the second one was not tried");
+            assert_eq!(rig.catalog.kept().len(), 2, "{why}");
+            assert_eq!(Outbox::load(&path).books.len(), 2, "{why}");
+            assert_eq!(rig.catalog.refused(None), None, "{why}");
+            // The next time it goes on with the same one.
+            if rest > 0 {
+                rig.catalog.send_kept();
+                assert!(!rig.catalog.shared.lock().send_kept, "{why}: too early");
+                rig.advance(rest);
+            }
+            rig.queue(Err(CatalogTransport::Offline));
+            rig.catalog.send_kept();
+            rig.settle(3);
+            assert_eq!(sends(&rig)[0], sends(&rig)[1], "{why}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_book_that_cannot_be_written_down_is_not_promised() {
+        let path = outbox_file("unwritable");
+        let rig = Rig::offline(&path);
+        let [first, _] = two_seen(&rig);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(rig.catalog.keep(&first, None), Err(CatNotice::Offline));
+        assert!(rig.catalog.kept().is_empty());
+        assert_eq!(rig.catalog.keep(ID, None), Err(CatNotice::Unknown), "never shown here");
     }
 
     #[test]

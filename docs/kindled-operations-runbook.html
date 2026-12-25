@@ -54,6 +54,7 @@ last and optional.</div>
   <li><a href="#stage-sites">Stage 15: a site in full screen (steps L0 to L10)</a></li>
   <li><a href="#stage-resume">Stage 16: the page from the website (steps R0 to R8)</a></li>
   <li><a href="#stage-children">Stage 17: a child's profile (steps K1 to K5)</a></li>
+  <li><a href="#stage-offline">Stage 18: without a network (steps N0 to N10)</a></li>
   <li><a href="#deploy-rollback">Deploy / upgrade with rollback</a></li>
   <li><a href="#kill-switches">Kill switches without a working GUI</a></li>
   <li><a href="#hardening">Hardening (off by default)</a></li>
@@ -654,7 +655,8 @@ Stop at the first failed check.</p>
   refusals read as written (a protected book is never offered for sending).</li>
   <li id="catalog-c7"><strong>C7 &mdash; offline.</strong> Turn Wi-Fi off and tap
   Catalog, then a book, then Send; turn it on again. <strong>Pass when:</strong> the
-  problem page each time, Home and Library unaffected, <em>Try again</em> recovers.</li>
+  problem page each time, Home and Library unaffected, <em>Try again</em> recovers. With
+  <code>OFFLINE=1</code> the pages are others: <a href="#offline-n6">step N6</a>.</li>
   <li id="catalog-c8"><strong>C8 &mdash; restart.</strong> Restart the daemon while a
   catalog page is open. <strong>Pass when:</strong> the page gives the 404 (the token
   changed) and the launcher brings Home back.</li>
@@ -1453,7 +1455,8 @@ grep 'links in full screen' kindled.log | tail -n 1</pre>
   tap the label; turn it on and tap the label again. Then follow a link inside the site
   that leads to another site. <strong>Pass when:</strong> each time the header is there
   and works, with the browser's error or an empty page below it; the label brings the
-  site back.</li>
+  site back. With <code>OFFLINE=1</code> and Wi-Fi off the frame shows kindled's copies
+  instead: <a href="#offline-n8">step N8</a>.</li>
   <li id="sites-l8"><strong>L8 &mdash; the second icon.</strong>
 <pre>./kindled home install-launcher 1
 grep -c 'https://' /mnt/us/documents/Folio-link-1.sh       # 0: no address in it
@@ -1675,7 +1678,7 @@ then the Kindle's own library, opens all of them.</p>
   <strong>Pass when:</strong> all of it works, and the same books are hidden. Then the known
   gap: still without Wi-Fi, switch to the child and restart the daemon; Home is that of the
   reader before. With Wi-Fi on and one pass after the switch, a restart keeps the
-  child.</li>
+  child. With <a href="#stage-offline"><code>OFFLINE=1</code></a> there is no such gap.</li>
   <li id="children-k5"><strong>K5 &mdash; take it back.</strong> Clear the code, untick
   <em>child</em>, sync (Sync now: this change can otherwise wait for the next full pass).
   <strong>Pass when:</strong> the pages are the ones from before the stage and the reader
@@ -1687,6 +1690,134 @@ then the Kindle's own library, opens all of them.</p>
 <p>0.9.0 knows nothing of children: the catalog stays narrowed, because Folio does that, but
 Home and the Library show a child every book on the Kindle, and one tap switches reader,
 code or not. The device page says so after its next sync.</p>
+
+<h3 id="stage-offline">Stage 18 &mdash; Without a network</h3>
+<p><strong>Without a network</strong> (kindled 0.11.0, <code>OFFLINE=1</code>, with
+<code>HOME=1</code> and <code>LIPC=1</code>) the pages say <em>Offline</em> instead of
+<em>Sync failed</em>, nothing is tried that can only fail, what is done meanwhile is kept
+and sent by itself later, and the question the Kindle lays over the browser in airplane
+mode is answered. <strong>With <code>OFFLINE=0</code> (the default) nothing is asked of
+the Kindle, no page differs and no file is written.</strong></p>
+<p><strong>Measured by hand on the Paperwhite 12</strong> (firmware 5.19) on 2026-12-25,
+before kindled did any of it:</p>
+<ul>
+  <li><code>wirelessEnable</code> is <code>0</code> in airplane mode. <code>cmState</code> is
+  <code>CONNECTED</code> with a network, and <code>NA</code>, <code>PENDING</code> or
+  <code>READY</code> without. Setting <code>wirelessEnable</code> to <code>1</code> ends
+  airplane mode, and <code>CONNECTED</code> follows within about 8&nbsp;s.</li>
+  <li>In airplane mode the question comes about 1&nbsp;s after the browser was started on an
+  address, and once more for an address from outside in a frame. Until it is answered no
+  link works, also after the network is back.</li>
+  <li><code>pillowAlert</code> with <code>dismiss</code> and then <code>wirelessOn
+  cancel</code> answer it; the first alone leaves the browser stuck. With Wi-Fi on and the
+  line down no question comes.</li>
+  <li>The browser asks at every page load while there is no network, not only at its start: a
+  link, a form, a refresh, a new frame. It does not ask when a script fetches a page and writes
+  it into the window, which is what the pages do without a network.</li>
+</ul>
+<p><strong>Not run:</strong> every step below. Two things are not known before N1 and N4:
+that <code>wifid</code> sends the events kindled listens for, and that the question's window
+is titled <code>L:D_N:pillowAlert&hellip;</code> and leaves the screen when it is dismissed.
+Take each step once, in order, and stop at the first failed check. <strong>Before
+anything:</strong> <a href="#stage-10">Folio Home</a> works on this Kindle, its
+<a href="#home-r10">launcher</a> is installed, and you have a root shell that does not need
+Wi-Fi: over USB, or write the results to a file and read them later.</p>
+<p><strong>Reading the state on the device:</strong></p>
+<pre>cd /mnt/us/privatecloud
+lipc-get-prop com.lab126.cmd wirelessEnable      # 0 in airplane mode
+lipc-get-prop com.lab126.wifid cmState           # CONNECTED with a network
+ps | grep '[l]ipc-wait-event'                    # one line names com.lab126.wifid
+grep 'network:' kindled.log | tail</pre>
+<p><strong>Going back, from any step:</strong> <code>OFFLINE=0</code> and a daemon restart
+(step N10).</p>
+<ol>
+  <li id="offline-n0"><strong>N0 &mdash; the binary, switch off.</strong> Install 0.11.0 by
+  <a href="#deploy-rollback">Deploy / upgrade</a> and do not touch the config.
+  <strong>Pass when:</strong> Home, the Library, More and a catalog book page look like the
+  screenshots from before; <code>./kindled home status</code> prints
+  <code>offline:       off (OFFLINE=0)</code>; no <code>lipc-wait-event</code> names
+  <code>wifid</code>; one pass is clean. <strong>Back:</strong> <a
+  href="#rollback">Rollback</a>.</li>
+  <li id="offline-n1"><strong>N1 &mdash; switch it on, with a network.</strong> First look at
+  the events: run the command, switch airplane mode on and off once, and stop it with
+  Ctrl-C.
+<pre>lipc-wait-event -m com.lab126.wifid cmStateChange,cmConnected,cmDisconnected,cmIntfNotAvailable
+xwininfo -root -tree -display :0 | grep -i pillow      # the titles of the Kindle's own windows</pre>
+  Then add <code>OFFLINE=1</code> and restart the daemon. <strong>Pass when:</strong> a line
+  came for both changes (write down which); <code>./kindled doctor</code> has
+  <code>offline</code> with <code>OK</code>; the log says <code>offline: ENABLED</code>; every
+  page is the one of N0. Without any line the feature still works, up to
+  <code>FAST_POLL</code> seconds later.</li>
+  <li id="offline-n2"><strong>N2 &mdash; airplane mode, with Folio open.</strong> Open Home, switch
+  airplane mode on in the Kindle's settings, and open Home, the Library, its last page and
+  More again. <strong>Pass when:</strong> the bar says <em>Offline &middot; synced</em> with the
+  time of the last sync, or <em>Offline</em> where it is narrow, nothing is cut, and the button
+  is <em>Turn on Wi-Fi</em>; More says <em>airplane mode is on</em>; a book opens and closes
+  onto Home as always. The Kindle's question may show for a moment at the first page after the
+  switch, and at no page after it: go through ten of them, with a search and a button of a form.
+  Leave it for ten minutes: the log has one line <code>network: there is
+  none</code> and no <code>sync failed</code>. Do the same with Wi-Fi on and out of reach of
+  your network: after the first page no <em>connecting</em> and no list of networks comes.</li>
+  <li id="offline-n3"><strong>N3 &mdash; the network's return.</strong> Read some pages in a book
+  and close it, then tap <em>Turn on Wi-Fi</em>. <strong>Pass when:</strong> the bar says
+  <em>Connecting</em>, then <em>Syncing</em>, then <em>Synced</em> with the present time, without
+  another tap and within about half a minute; the log has <code>network: the Kindle is online
+  again</code>; the place is in Folio. Do it once more with the Kindle's own switch instead of the
+  button, and once by leaving and entering the reach of your Wi-Fi: there the bar has no button.
+  Write down how long each took.</li>
+  <li id="offline-n4"><strong>N4 &mdash; the Kindle's question.</strong> In airplane mode go to the
+  Kindle's home screen and tap the Folio icon: with the browser running behind it, and with its
+  process stopped before. Do each five times.
+<pre>grep 'answered the Kindle' kindled.log | tail      # one line for each time the question came</pre>
+  <strong>Pass when:</strong> the question goes away by itself within some two seconds, or is not
+  seen at all; the page behind it is complete, in full screen if that is on, and its links work.
+  Then with Wi-Fi on: the log gets no such line, and nothing on the screen closes by itself. If the
+  question stays, answer it by hand, note its title from N1 and stop here.</li>
+  <li id="offline-n5"><strong>N5 &mdash; a night.</strong> Leave the Kindle asleep overnight, once in
+  airplane mode and once with Wi-Fi on. <strong>Pass when:</strong> in the morning the first page is
+  there at once, and with Wi-Fi the bar has a new time within a minute; the log shows no more passes
+  in the night than before this stage; the battery lost no more than in a night before.</li>
+  <li id="offline-n6"><strong>N6 &mdash; the catalog.</strong> With a network open the catalog's front, a
+  list and the page of a book that is not on the Kindle. Switch airplane mode on, open the three
+  again, then a page you had not opened. On the book's page tap <em>Send to this Kindle</em>. Restart
+  the Kindle, open Home, and switch Wi-Fi on.
+<pre>cat outbox.json</pre>
+  <strong>Pass when:</strong> the three open under <em>This page is as you saw it</em> with the right
+  time; the other says <em>The catalog needs a network.</em> and offers Wi-Fi; the book's page says
+  <em>It will come when the Kindle is online.</em>; no page offers to remove a book; Home says <em>1 to
+  send</em>, also after the restart; with the network the book arrives without a tap and
+  <code>outbox.json</code> is gone. Then send another one in airplane mode, delete it in Folio, and
+  switch Wi-Fi on: Home says that it could not be sent, and why behind the link, once.</li>
+  <li id="offline-n7"><strong>N7 &mdash; the reader.</strong> Needs <a href="#stage-people">reader
+  profiles</a>. In airplane mode switch to another reader and restart the Kindle.
+  <strong>Pass when:</strong> Home is theirs after it. With a child: what a child is shown is the same
+  as with a network, and the number to send counts only what they sent.</li>
+  <li id="offline-n8"><strong>N8 &mdash; kb.</strong> Needs a kb that offers copies and its link in
+  <code>FULLSCREEN_LINKS</code> (<a href="#stage-sites">stage 15</a>). With a network open two documents,
+  turn some pages, wait for a pass and look at the copies. Then switch airplane mode on and open the
+  site from its icon.
+<pre>du -sh kept; ls kept/*/      # below 20 MB, one folder for each document</pre>
+  <strong>Pass when:</strong> the start page says <em>Offline</em> and lists the documents with their
+  places; one opens at the page where it was left and looks as on the site; <em>Next</em>, <em>Contents</em>
+  and <em>Mark as read</em> work; a search says in one line that it needs a network; the Kindle's question
+  does not stay; the bar of Home counts what waits.</li>
+  <li id="offline-n9"><strong>N9 &mdash; kb, what you did.</strong> In airplane mode turn pages in one
+  document, mark the other as read, and write a comment. Restart the Kindle, switch Wi-Fi on, and tap
+  <em>Next</em> on the page that was open. <strong>Pass when:</strong> the comment stands under the page as
+  waiting until then; the tap leads to the next page on the site itself; the site has the place, the mark
+  and the comment once, dated when you did them; nothing waits any more. Then revoke the link in kb and
+  wait for a pass: the copies are gone and the link's page says why.</li>
+  <li id="offline-n10"><strong>N10 &mdash; switch it off.</strong> Set <code>OFFLINE=0</code> and restart the
+  daemon. <strong>Pass when:</strong> in airplane mode the bar says <em>Sync failed</em> after a while, as
+  before; no <code>lipc-wait-event</code> names <code>wifid</code>. Switch it on again if it is to stay,
+  and update the README &ldquo;Verified&rdquo; section and this stage with what was observed, and nothing
+  more.</li>
+</ol>
+<h4 id="offline-switches">Switching it off, and rolling back to 0.10.3</h4>
+<p><code>OFFLINE=0</code> and a restart. 0.10.3 ignores the key and the files
+<code>outbox.json</code> and <code>kept/</code>: what still waits in them is not sent, and is sent when a
+0.11.0 with the key runs again. To be sure that nothing waits, look at the bar with a network before you
+go back. The files can be deleted by hand while the daemon is stopped.</p>
 
 <h2 id="deploy-rollback">Deploy / upgrade with rollback</h2>
 <p>Never overwrite the running binary in one step. The new binary is tested
@@ -1771,6 +1902,8 @@ Wi-Fi, no SSH. What still works?</p>
   misbehaving return; <code>HOME=0</code> removes Home entirely.
   <code>CATALOG=0</code> (plus a restart) removes only the catalog; see
   <a href="#catalog-switches">Kill switches of the catalog</a>.
+  <code>OFFLINE=0</code> (plus a restart) removes only what
+  <a href="#stage-offline">stage 18</a> brought.
   <code>FULLSCREEN=0</code> (plus a restart) removes only full screen; while it is
   on, the browser has its bars back with the next page under <code>PAUSE</code> and at
   once after <code>kindled stop</code> (<a href="#stage-fullscreen">stage
@@ -1864,7 +1997,10 @@ script; read-only reads of <code>/etc/prettyversion.txt</code>,
 calls to <code>com.lab126.appmgrd</code> and a file on tmpfs with its address;
 <a href="#stage-fullscreen">full screen</a> adds the X server's socket,
 <code>/tmp/.X11-unix/X0</code>, over which it rewrites the title of the browser's
-window. The full table is in <code>kindled/README.md</code>.</p>
+window; <a href="#stage-offline"><code>OFFLINE=1</code></a> looks over the same socket for
+the Kindle's airplane mode question and adds calls to <code>com.lab126.cmd</code>,
+<code>com.lab126.wifid</code>, <code>com.lab126.pillow</code> and
+<code>com.lab126.browserConnectionUtils</code>. The full table is in <code>kindled/README.md</code>.</p>
 
 <h2 id="hardening">Hardening (off by default)</h2>
 <p>"Hardening" is the daemon's reader-pin and experiment-freeze logic
@@ -2287,6 +2423,14 @@ symptoms may have other causes.</p>
     bookmarks</strong> — a browser that was not running may open one of them over Folio;
     with full screen on the keeper puts that right within a few seconds. With
     <code>FULLSCREEN=0</code> it stays: tap the icon again.</li>
+  <li id="ts-airplane"><strong>The page does not react, and the Kindle asks whether to turn
+    Airplane Mode off, or has asked</strong> — the browser waits for the answer. <em>Turn
+    off</em> or <em>Cancel</em> on the question lets it go on. When the question is gone and
+    the page is still dead, in a root shell:
+<pre>lipc-set-prop com.lab126.browserConnectionUtils wirelessOn cancel</pre>
+    With <a href="#stage-offline"><code>OFFLINE=1</code></a> kindled answers it when a page of
+    Folio is loaded, but not for a site outside; <code>./kindled doctor</code> has an
+    <code>offline</code> line that says what is missing.</li>
   <li id="ts-cloud"><strong>&ldquo;Cloud Not Available&rdquo;</strong> — Amazon's own
     message, on a Kindle that is not registered, when its library comes to the front.
     <em>Cancel</em> closes it; kindled has no part in it.</li>

@@ -45,6 +45,12 @@
 //! website's page a band on Home leads back. Without such a page nothing
 //! differs by a byte (`resume.css` is only appended to the question's).
 //!
+//! With `OFFLINE=1` the model says what is known about the network ([`Net`]).
+//! Without one the sync cell says `Offline` and when the last sync was, never
+//! that it failed; in airplane mode its button is `Turn on Wi-Fi`, and after a
+//! tap on it the page refreshes itself until the sync has run. With a network,
+//! and nothing that waits to be sent, no page differs by a byte.
+//!
 //! A page can also fill the whole screen, 636x848 ([`Frame::Full`]). It then
 //! draws what the browser's bars were there for: a header with the reader's
 //! chip, a handle that lays the Kindle's own status bar over it, and a way
@@ -80,6 +86,8 @@ use std::cmp::Ordering;
 use crate::api::{valid_reader_id, Reader};
 use crate::catalog_api::valid_book_id;
 use crate::config::HomeLink;
+use crate::network::Network;
+use crate::outbox::Refused;
 
 pub const CSS: &str = include_str!("home.css");
 /// The few rules of the Catalog and device cells; appended to the page only
@@ -127,6 +135,11 @@ const MAX_LINKS: usize = 6;
 pub const LEAVE_DIGITS: usize = 4;
 /// Seconds after a sync request when the page refreshes itself once.
 const SYNC_REFRESH_SECS: u32 = 15;
+/// Seconds between two refreshes of a page that waits for the network after
+/// `Turn on Wi-Fi`. At home it is there within about 8 s.
+pub const CONNECT_REFRESH_SECS: u32 = 10;
+/// Longest title in the band about a book Folio refused, in characters.
+const BAND_TITLE: usize = 28;
 
 /// Why books cannot be opened from the page right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +559,31 @@ pub struct SyncStatus {
     pub running: bool,
 }
 
+/// What is known about the network, and what waits for it. The default is a
+/// Kindle with a network and nothing to send, which is what every page of
+/// `OFFLINE=0` is drawn for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Net {
+    pub network: Network,
+    /// `Turn on Wi-Fi` was tapped a moment ago and no sync has ended since.
+    pub connecting: bool,
+    /// Unix seconds the last sync ended that reached Folio, when known.
+    pub synced: Option<i64>,
+    /// How much of what was done here Folio, or a site, does not know yet.
+    pub waiting: usize,
+    /// A book sent without a network that Folio then refused, until its
+    /// reader has seen it.
+    pub refused: Option<Refused>,
+    /// A page of the catalog from memory: when Folio sent it, unix seconds.
+    pub seen: Option<i64>,
+}
+
+impl Net {
+    pub fn offline(&self) -> bool {
+        self.network != Network::Online
+    }
+}
+
 /// One reader's own place in a book (reader positions): how far they are and
 /// when they last read it.
 #[derive(Debug, Clone, PartialEq)]
@@ -737,6 +775,8 @@ pub struct PageModel {
     /// The Library tab and order asked for (resolved when rendering).
     pub shelf: Shelf,
     pub sort: Sort,
+    /// The network, and what waits for it.
+    pub net: Net,
 }
 
 // ---- ordering --------------------------------------------------------------
@@ -963,7 +1003,7 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-fn month_name(month: u32) -> &'static str {
+pub fn month_name(month: u32) -> &'static str {
     month
         .checked_sub(1)
         .and_then(|index| MONTHS.get(index as usize))
@@ -1047,9 +1087,27 @@ pub fn free_text(bytes: Option<u64>) -> Option<String> {
     })
 }
 
-/// `today 14:22 - ok` (with an em dash), the "Last sync" line on More.
+/// `today 14:22 - ok` (with an em dash), the "Last sync" line on More. Without
+/// a network the last sync that worked, and why there is none now.
 fn last_sync_text(model: &PageModel) -> String {
     let status = &model.sync;
+    let to_send = match model.net.waiting {
+        0 => String::new(),
+        count => format!(" \u{b7} {count} to send"),
+    };
+    if model.net.offline() {
+        let when = model
+            .net
+            .synced
+            .and_then(|ts| when_text(ts, model))
+            .unwrap_or_else(|| "never".to_string());
+        let why = if model.net.network == Network::Airplane {
+            "airplane mode is on"
+        } else {
+            "no network now"
+        };
+        return format!("{when} \u{2014} {why}{to_send}");
+    }
     let when = status.when.and_then(|ts| when_text(ts, model));
     let outcome = match status.outcome {
         PassOutcome::Never => None,
@@ -1069,6 +1127,7 @@ fn last_sync_text(model: &PageModel) -> String {
     if status.running {
         text.push_str(" \u{b7} syncing now\u{2026}");
     }
+    text.push_str(&to_send);
     text
 }
 
@@ -1178,6 +1237,11 @@ pub fn render(model: &PageModel) -> String {
     layout(model).document()
 }
 
+/// Has this Home a Library to go to?
+pub fn has_library(model: &PageModel) -> bool {
+    layout(model).has_library()
+}
+
 /// The bottom bar of a catalog screen (DESIGN.md 5.1, last column).
 pub fn catalog_bar(model: &PageModel) -> String {
     layout(model).catalog_bar()
@@ -1234,6 +1298,45 @@ fn header_html(token: &str, left: &str, hidden: &str, does: &str) -> String {
     )
 }
 
+/// What the page around a site has below its header.
+pub struct SiteView {
+    /// Markup of ours above the frame, or in its place.
+    pub note: String,
+    /// The address in the frame.
+    pub frame: Option<String>,
+    /// The page asks for itself again after so many seconds.
+    pub refresh: Option<u32>,
+}
+
+impl SiteView {
+    /// The site itself and nothing else.
+    pub fn of(link: &HomeLink) -> SiteView {
+        SiteView {
+            note: String::new(),
+            frame: Some(link.url.clone()),
+            refresh: None,
+        }
+    }
+}
+
+/// The header of the page around a site, and of the kept copies that stand in
+/// for it without a network (kept_page.rs).
+pub fn site_header(token: &str, link: &HomeLink) -> String {
+    let token = if valid_sha(token) { token } else { "" };
+    let number = link.number;
+    let left = format!(
+        "<a class='fb' href='/{token}/home'>\u{2039} Folio</a>\n\
+         <a class='fn' href='/{token}/site/{number}'>{}</a>\n",
+        escape_html(&link.label)
+    );
+    header_html(
+        token,
+        &left,
+        &format!("<input type='hidden' name='l' value='{number}'>"),
+        "Show or hide the bars of the browser",
+    )
+}
+
 /// A site of the owner in full screen: our header, and the site in a frame
 /// under it. The page itself is ours and stays, so the header is there even
 /// when the site is not. The frame takes what the header leaves of the
@@ -1246,28 +1349,25 @@ fn header_html(token: &str, left: &str, hidden: &str, does: &str) -> String {
 ///
 /// The sandbox lets the site post its forms and keep its cookies. It runs no
 /// script, cannot replace this page, and is not told where it is shown.
-pub fn site_page(token: &str, link: &HomeLink) -> String {
-    let token = if valid_sha(token) { token } else { "" };
-    let number = link.number;
+pub fn site_page(token: &str, link: &HomeLink, view: &SiteView) -> String {
+    let header = site_header(token, link);
     let label = escape_html(&link.label);
-    let left = format!(
-        "<a class='fb' href='/{token}/home'>\u{2039} Folio</a>\n\
-         <a class='fn' href='/{token}/site/{number}'>{label}</a>\n"
-    );
-    let header = header_html(
-        token,
-        &left,
-        &format!("<input type='hidden' name='l' value='{number}'>"),
-        "Show or hide the bars of the browser",
-    );
+    let frame = view.frame.as_deref().map_or_else(String::new, |address| {
+        format!(
+            "<iframe src='{}' sandbox='allow-forms allow-same-origin' referrerpolicy='no-referrer' title='{label}'></iframe>\n",
+            escape_html(address)
+        )
+    });
+    let refresh = view.refresh.map_or_else(String::new, |secs| {
+        format!("<meta http-equiv='refresh' content='{secs}'>\n")
+    });
     format!(
         "<!doctype html>\n<html lang='en'>\n<head>\n<meta charset='utf-8'>\n\
-         <meta name='viewport' content='width=device-width, initial-scale=1'>\n\
+         <meta name='viewport' content='width=device-width, initial-scale=1'>\n{refresh}\
          <title>Folio</title>\n<style>{CSS}{FULL_CSS}{SITE_CSS}</style>\n</head>\n\
-         <body class='site'>\n{header}\
-         <iframe src='{}' sandbox='allow-forms allow-same-origin' referrerpolicy='no-referrer' title='{label}'></iframe>\n\
+         <body class='site'>\n{header}{}{frame}\
          </body>\n</html>\n",
-        escape_html(&link.url)
+        view.note
     )
 }
 
@@ -1645,6 +1745,14 @@ impl Layout<'_> {
         self.href(self.view, self.page)
     }
 
+    /// The same for a page that refreshes itself more than once: `r` says that
+    /// nobody has touched it.
+    fn here_again(&self) -> String {
+        let here = self.here();
+        let joint = if here.contains('?') { "&amp;" } else { "?" };
+        format!("{here}{joint}r=1")
+    }
+
     /// Where a link of the owner leads, for an attribute. From a page that
     /// fills the screen it goes through the daemon: to the page that shows
     /// the site under a header of ours, or, for a link without one, to the
@@ -1713,7 +1821,12 @@ impl Layout<'_> {
         let mut out = String::with_capacity(16 * 1024);
         out.push_str("<!doctype html>\n<html lang='en'>\n<head>\n<meta charset='utf-8'>\n");
         out.push_str("<meta name='viewport' content='width=device-width, initial-scale=1'>\n");
-        if model.notice == Some(Notice::Sync) {
+        if model.net.connecting {
+            out.push_str(&format!(
+                "<meta http-equiv='refresh' content='{CONNECT_REFRESH_SECS};url={}'>\n",
+                self.here_again()
+            ));
+        } else if model.notice == Some(Notice::Sync) && !model.net.offline() {
             out.push_str(&format!(
                 "<meta http-equiv='refresh' content='{SYNC_REFRESH_SECS};url={}'>\n",
                 self.here()
@@ -1780,7 +1893,8 @@ impl Layout<'_> {
     }
 
     /// At most one band. The storage notice wins, then the answer to a
-    /// button, then the gate, then the way back from the website's page.
+    /// button, then the gate, then a book Folio refused when it was sent later,
+    /// then the way back from the website's page.
     fn band(&self) -> Option<Band> {
         let model = self.model;
         if !model.storage_ok {
@@ -1815,6 +1929,9 @@ impl Layout<'_> {
                 grey: true,
             });
         }
+        if let Some(band) = self.refused_band() {
+            return Some(band);
+        }
         let undone = model
             .undone
             .as_ref()
@@ -1827,6 +1944,35 @@ impl Layout<'_> {
             .into(),
             rest: "",
             action: Some(("Change", question_href(self.token, &undone.id, true))),
+            grey: false,
+        })
+    }
+
+    /// A book was sent without a network, and Folio refused it when it was
+    /// asked. The link leads to the book's page, which says why.
+    fn refused_band(&self) -> Option<Band> {
+        let refused = self
+            .model
+            .net
+            .refused
+            .as_ref()
+            .filter(|refused| self.view == View::Home && valid_book_id(&refused.book.id))?;
+        let title = display_title(&refused.book.title);
+        let title = if title.chars().count() > BAND_TITLE {
+            let mut cut: String = title.chars().take(BAND_TITLE).collect();
+            cut.push('\u{2026}');
+            cut
+        } else {
+            title
+        };
+        let mut href = format!("/{}/cat?k=book:{}", self.token, refused.book.id);
+        if !refused.why.is_empty() {
+            href.push_str(&format!("&amp;n={}", escape_html(&refused.why)));
+        }
+        Some(Band {
+            lead: format!("\u{201c}{title}\u{201d} could not be sent.").into(),
+            rest: "",
+            action: Some(("Why", href)),
             grey: false,
         })
     }
@@ -2076,25 +2222,41 @@ impl Layout<'_> {
         }
         let model = self.model;
         let pending = self.pending.len();
+        let offline = model.net.offline();
         let (headline, text) = if pending == 0 {
             (
                 "No books yet".to_string(),
-                "Send a book to this Kindle from Folio, then tap Sync now. It lands here, cover first."
-                    .to_string(),
+                if offline {
+                    "Send a book to this Kindle from Folio. It lands here when the Kindle is online."
+                } else {
+                    "Send a book to this Kindle from Folio, then tap Sync now. It lands here, cover first."
+                }
+                .to_string(),
             )
         } else {
             (
                 "On the way".to_string(),
                 format!(
-                    "{pending} book{} arrive{} at the next sync.",
+                    "{pending} book{} arrive{} {}.",
                     if pending == 1 { "" } else { "s" },
-                    if pending == 1 { "s" } else { "" }
+                    if pending == 1 { "s" } else { "" },
+                    if offline { "when the Kindle is online" } else { "at the next sync" }
                 ),
             )
         };
         let slab = if self.sync_paused() {
             "<span class='cta off'>Sync paused</span>\n".to_string()
-        } else if self.sync_requested() || model.sync.running {
+        } else if offline && !model.net.connecting {
+            if model.net.network == Network::Airplane {
+                format!(
+                    "<form method='post' action='/{}/wifi'>{}<button type='submit'><span class='cta'>Turn on Wi-Fi</span></button></form>\n",
+                    self.token,
+                    self.hidden(None)
+                )
+            } else {
+                String::new()
+            }
+        } else if self.sync_requested() || model.sync.running || model.net.connecting {
             format!(
                 "<a href='{}'><span class='cta'>Refresh</span></a>\n",
                 self.here()
@@ -3029,7 +3191,9 @@ impl Layout<'_> {
             // A pass that was skipped is not a sync.
             PassOutcome::Paused => (format!("Paused{when}"), false),
             PassOutcome::Ok => {
-                if when.is_empty() {
+                if self.model.net.waiting > 0 {
+                    (format!("{} to send", self.model.net.waiting), false)
+                } else if when.is_empty() {
                     ("Never synced".to_string(), false)
                 } else {
                     (format!("Synced{when}"), false)
@@ -3044,6 +3208,70 @@ impl Layout<'_> {
             && self.view == View::Library
             && self.has_library()
             && self.pages > NUMERAL_PAGES
+    }
+
+    /// About how many characters of a status have room beside `Turn on Wi-Fi`,
+    /// or alone in the cell, from the widths of the other cells (7.2 px a
+    /// character at most).
+    fn offline_room(&self) -> usize {
+        let button = self.model.net.network == Network::Airplane;
+        let tabs: usize = if !self.has_library() {
+            36
+        } else if self.view == View::Library && self.pages > NUMERAL_PAGES {
+            12
+        } else {
+            match self.pages {
+                2 => 22,
+                3 => 17,
+                _ => 28,
+            }
+        };
+        let owner = self.owner_link().is_some() && self.has_library();
+        tabs.saturating_add(if self.model.catalog { 0 } else { 10 })
+            .saturating_add(if button { 0 } else { 14 })
+            .saturating_sub(if owner { 24 } else { 0 })
+    }
+
+    /// `Offline`, with what waits to be sent or else when the last sync was, as
+    /// far as there is room for it.
+    fn offline_status(&self) -> String {
+        let net = &self.model.net;
+        let room = self.offline_room();
+        let mut said = Vec::new();
+        if net.waiting > 0 {
+            said.push(format!("Offline \u{b7} {} to send", net.waiting));
+            said.push(format!("{} to send", net.waiting));
+        } else if let Some(when) = net.synced.and_then(|ts| sync_when_text(ts, self.model)) {
+            said.push(format!("Offline \u{b7} synced {when}"));
+        }
+        said.into_iter()
+            .find(|text| text.chars().count() <= room)
+            .unwrap_or_else(|| "Offline".to_string())
+    }
+
+    /// The sync cell without a network. In airplane mode the button turns
+    /// Wi-Fi on, and the sync follows by itself; otherwise there is nothing to
+    /// press.
+    fn offline_cell(&self) -> String {
+        let net = &self.model.net;
+        if net.connecting {
+            return format!(
+                "<a class='c sy req' href='{}'><span class='bs'><u>Connecting\u{2026}</u><b>Refresh</b></span></a>\n",
+                self.here()
+            );
+        }
+        let status = escape_html(&self.offline_status());
+        // An empty Home has its own slab for it.
+        let slab = self.view == View::Home && self.total == 0 && self.model.storage_ok;
+        if net.network != Network::Airplane || slab {
+            return format!("<div class='c sy'><span class='bs'><u>{status}</u></span></div>\n");
+        }
+        format!(
+            "<form class='sy' method='post' action='/{}/wifi'>{}\
+             <button class='c' type='submit'><span class='bs'><u>{status}</u><b>Turn on Wi-Fi</b></span></button></form>\n",
+            self.token,
+            self.hidden(None)
+        )
     }
 
     fn sync_cell(&self) -> String {
@@ -3067,9 +3295,12 @@ impl Layout<'_> {
                 "<div class='c sy off'><span class='bs'>{status}<b>Sync paused</b></span></div>\n"
             );
         }
+        if model.net.offline() {
+            return self.offline_cell();
+        }
         let requested = if self.sync_requested() {
             Some("Sync requested".to_string())
-        } else if model.sync.running {
+        } else if model.sync.running || model.net.connecting {
             Some("Syncing\u{2026}".to_string())
         } else {
             None
@@ -3396,6 +3627,7 @@ mod tests {
             undone: None,
             shelf: Shelf::Mine,
             sort: Sort::Recent,
+            net: Net::default(),
         }
     }
 
@@ -4607,6 +4839,209 @@ mod tests {
         // Where there is room it says the whole thing.
         m.view = View::Home;
         assert_eq!(sync_text(&bar_of(&m)), "Synced \u{b7} 12 errors");
+    }
+
+    // ---- without a network ----
+
+    fn without(mut m: PageModel, network: Network) -> PageModel {
+        m.net = Net {
+            network,
+            synced: Some(NOW - 600),
+            ..Net::default()
+        };
+        // What the last try said is no news here.
+        m.sync.outcome = PassOutcome::Failed;
+        m
+    }
+
+    /// The status of the sync cell, whatever kind of cell it is.
+    fn status_of(m: &PageModel) -> String {
+        let bar = bar_of(m);
+        let text = bar.split("<span class='bs'><u>").nth(1).unwrap();
+        text.split("</u>").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn without_a_network_the_bar_says_offline_and_when_the_last_sync_was_never_that_it_failed() {
+        let m = model(unread(3));
+        for (network, button) in [(Network::Airplane, true), (Network::Disconnected, false)] {
+            let mut m = without(m.clone(), network);
+            let bar = bar_of(&m);
+            assert_eq!(status_of(&m), "Offline \u{b7} synced 14:22");
+            assert!(!bar.contains("failed") && !bar.contains("Sync now"), "{bar}");
+            assert!(!bar.contains("/sync'"), "{bar}");
+            assert_eq!(bar.contains("<b>Turn on Wi-Fi</b>"), button, "{network:?}");
+            assert_eq!(bar.contains(&format!("action='/{TOKEN}/wifi'")), button);
+            assert!(!render(&m).contains("http-equiv"));
+
+            m.net.waiting = 3;
+            assert_eq!(status_of(&m), "Offline \u{b7} 3 to send");
+            m.net.waiting = 0;
+            m.net.synced = Some(NOW - 86_400);
+            assert_eq!(status_of(&m), "Offline \u{b7} synced yesterday");
+            m.net.synced = Some(NOW - 15 * 86_400);
+            assert_eq!(status_of(&m), "Offline \u{b7} synced 5 Dec");
+            m.net.synced = None;
+            assert_eq!(status_of(&m), "Offline");
+        }
+        // The button brings the page back it was on.
+        let bar = bar_of(&without(lib(model(unread(30)), 2), Network::Airplane));
+        assert!(bar.contains("<input type='hidden' name='v' value='lib'><input type='hidden' name='p' value='2'>"));
+        // A pause is still what is said first.
+        let mut paused = without(m, Network::Airplane);
+        paused.paused = true;
+        assert!(bar_of(&paused).contains("<b>Sync paused</b>"));
+    }
+
+    #[test]
+    fn after_turn_on_wi_fi_the_page_looks_again_by_itself_until_the_sync_has_run() {
+        let mut m = without(lib(model(unread(30)), 2), Network::Airplane);
+        m.net.connecting = true;
+        for (network, says) in [
+            (Network::Airplane, "Connecting\u{2026}"),
+            (Network::Disconnected, "Connecting\u{2026}"),
+            (Network::Online, "Syncing\u{2026}"),
+        ] {
+            m.net.network = network;
+            let page = render(&m);
+            assert!(page.contains(&format!("<u>{says}</u><b>Refresh</b>")), "{network:?}");
+            assert!(page.contains(&format!(
+                "<meta http-equiv='refresh' content='10;url=/{TOKEN}/home?v=lib&amp;p=2&amp;r=1'>"
+            )));
+        }
+        // Home's address has no question mark of its own.
+        let mut home = without(model(unread(3)), Network::Disconnected);
+        home.net.connecting = true;
+        assert!(render(&home).contains(&format!("content='10;url=/{TOKEN}/home?r=1'>")));
+        // The sync is over: the page says how it went and stands still.
+        m.net.connecting = false;
+        m.sync.outcome = PassOutcome::Ok;
+        let page = render(&m);
+        assert!(page.contains("<u>Synced 14:22</u>") && !page.contains("http-equiv"));
+    }
+
+    #[test]
+    fn an_offline_status_fits_beside_the_button_on_every_bar() {
+        // As in `a_status_fits_the_cell_the_catalog_leaves_it`, with a button
+        // that is 36 px wider: about 5 characters less.
+        let shapes: [(usize, View, usize, usize); 4] = [
+            (50, View::Library, 2, 12),
+            (40, View::Home, 1, 17),
+            (20, View::Home, 1, 22),
+            (9, View::Home, 1, 28),
+        ];
+        for (books, view, page, budget) in shapes {
+            for waiting in [0, 1, 3, 20] {
+                for synced in [None, Some(NOW - 600), Some(NOW - 86_400), Some(NOW - 9 * 86_400)] {
+                    let mut m = without(on(model(unread(books))), Network::Airplane);
+                    (m.view, m.page) = (view, page);
+                    (m.net.waiting, m.net.synced) = (waiting, synced);
+                    let text = status_of(&m);
+                    assert!(text.chars().count() <= budget, "{books} books: {text:?} is over {budget}");
+                    // What waits is said on every bar, and that it is offline
+                    // on every bar where nothing waits.
+                    if waiting > 0 {
+                        assert!(text.contains(&format!("{waiting} to send")), "{text}");
+                    } else {
+                        assert!(text.starts_with("Offline"), "{text}");
+                    }
+                }
+            }
+        }
+        let narrow = without(on(lib(model(unread(50)), 2)), Network::Airplane);
+        assert_eq!(status_of(&narrow), "Offline");
+        // Alone in the cell there is room for the time.
+        let narrow = without(on(lib(model(unread(50)), 2)), Network::Disconnected);
+        assert_eq!(status_of(&narrow), "Offline \u{b7} synced 14:22");
+        // The owner's link takes most of the bar.
+        let mut owned = without(model(unread(40)), Network::Airplane);
+        owned.links = vec![link("Knowledge base", "https://kb.example.org/")];
+        assert_eq!(status_of(&owned), "Offline");
+    }
+
+    #[test]
+    fn with_a_network_only_what_waits_to_be_sent_changes_a_page() {
+        for view in [View::Home, View::Library, View::More] {
+            let mut m = on(model(unread(20)));
+            m.view = view;
+            let before = render(&m);
+            // When the last sync was is known with a network too.
+            m.net.synced = Some(NOW - 600);
+            assert_eq!(render(&m), before, "{view:?}");
+            m.net.waiting = 2;
+            assert_eq!(status_of(&m), "2 to send");
+            assert!(bar_of(&m).contains("<b>Sync now</b>"));
+            // A problem is still the first thing to say.
+            m.sync.outcome = PassOutcome::Failed;
+            assert_eq!(status_of_bad(&m), "Sync failed");
+        }
+    }
+
+    fn status_of_bad(m: &PageModel) -> String {
+        let bar = bar_of(m);
+        let text = bar.split("<u class='bad'>").nth(1).unwrap();
+        text.split("</u>").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn more_says_why_there_is_no_sync_and_what_waits() {
+        let fact = |m: &PageModel| {
+            let page = render(m);
+            let line = page.split("<span>Last sync</span>").nth(1).unwrap();
+            line.split("</p>").next().unwrap().to_string()
+        };
+        let mut m = without(more(model(unread(3))), Network::Airplane);
+        assert_eq!(fact(&m), "today 14:22 \u{2014} airplane mode is on");
+        m.net.waiting = 2;
+        assert_eq!(fact(&m), "today 14:22 \u{2014} airplane mode is on \u{b7} 2 to send");
+        m.net.network = Network::Disconnected;
+        m.net.synced = None;
+        assert_eq!(fact(&m), "never \u{2014} no network now \u{b7} 2 to send");
+        m.net.network = Network::Online;
+        m.sync.outcome = PassOutcome::Ok;
+        assert_eq!(fact(&m), "today 14:22 \u{2014} ok \u{b7} 2 to send");
+    }
+
+    #[test]
+    fn an_empty_home_without_a_network_offers_wi_fi_once_and_no_sync() {
+        let m = without(model(vec![]), Network::Airplane);
+        let page = render(&m);
+        assert_eq!(page.matches("Turn on Wi-Fi").count(), 1, "the slab, not the bar too");
+        assert!(page.contains("<span class='cta'>Turn on Wi-Fi</span>"));
+        assert!(page.contains("when the Kindle is online") && !page.contains("Sync now"));
+        assert_eq!(status_of(&m), "Offline \u{b7} synced 14:22");
+        let page = render(&without(model(vec![]), Network::Disconnected));
+        assert!(!page.contains("Turn on Wi-Fi") && !page.contains("Sync now"));
+        let mut waiting = m;
+        waiting.net.connecting = true;
+        assert!(render(&waiting).contains("<span class='cta'>Refresh</span>"));
+    }
+
+    #[test]
+    fn a_book_that_could_not_be_sent_later_has_a_band_on_home_that_leads_to_the_reason() {
+        let mut m = on(model(unread(3)));
+        m.net.refused = Some(Refused {
+            book: crate::outbox::Wanted {
+                id: "1d0761c5ac75212a2f5e".into(),
+                title: "Il <faro> in fondo al mare e altri racconti".into(),
+                u: String::new(),
+            },
+            why: "unknown".into(),
+        });
+        let page = render(&m);
+        assert!(
+            page.contains(&format!(
+                "<a class='band' href='/{TOKEN}/cat?k=book:1d0761c5ac75212a2f5e&amp;n=unknown'><span><b>\u{201c}Il &lt;faro&gt; in fondo al mare e\u{2026}\u{201d} could not be sent.</b></span><i>Why</i></a>"
+            )),
+            "{page}"
+        );
+        // On Home only, and after everything that says more.
+        assert!(!render(&more(m.clone())).contains("could not be sent"));
+        m.gate = Some(Gate::Paused);
+        assert!(!render(&m).contains("could not be sent"));
+        m.gate = None;
+        m.net.refused.as_mut().unwrap().book.id = "'><b>".into();
+        assert!(!render(&m).contains("could not be sent"));
     }
 
     #[test]
@@ -6719,6 +7154,11 @@ mod tests {
             assert!(page.contains("href='https://kb.example/r/secret?a=1&amp;b=2'"));
             assert!(!page.contains("/site/"));
         }
+    }
+
+    /// The page around a site while there is a network.
+    fn site_page(token: &str, link: &HomeLink) -> String {
+        super::site_page(token, link, &SiteView::of(link))
     }
 
     #[test]
