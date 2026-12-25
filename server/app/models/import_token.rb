@@ -1,11 +1,13 @@
 # What a program shows to send books to the library (Api::V1::LibraryController).
-# It allows adding books, replacing the ones that were sent this way and sending
-# them to its reader's Kindle, nothing else. Only the digest is stored, as for a
+# It allows adding books, replacing the ones that were sent this way, sending
+# them to its reader's Kindle, listing them, and reading its reader's own
+# highlights and notes in them; nothing else. Only the digest is stored, as for a
 # Device.
 class ImportToken < ApplicationRecord
   NAME_MAX = 60
 
-  # Whose books it sends: the reader they belong to on a Kindle.
+  # Whose books it sends, the reader they belong to on a Kindle, and whose notes
+  # it may read. Never a child: one who becomes a child loses theirs (User).
   belongs_to :user
 
   # The plaintext, in memory only and only right after creation, so that the

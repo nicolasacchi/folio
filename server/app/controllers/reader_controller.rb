@@ -74,6 +74,9 @@ class ReaderController < ApplicationController
   # Minimum seconds between two web reading-history samples of one book.
   WEB_SAMPLE_MIN_INTERVAL = 30
 
+  # See BookFile#sha256; of the text companion its own.
+  FILE_SHA256_HEADER = "X-File-Sha256".freeze
+
   # The client's own CONTEXT_EXACT_CHARS/CONTEXT_BEFORE_CHARS/
   # CONTEXT_AFTER_CHARS (reader_controller.js) target 100-150 chars each;
   # this is a generous multiple of that, not a tight bound — just enough to
@@ -135,6 +138,9 @@ class ReaderController < ApplicationController
       # reads/writes — "text" and every other variant never share
       # pagination (a different underlying file, incompatible cfis).
       @position_variant = @variant == "text" ? "text" : ""
+      # The version of the book a place on this page counts in. An OCR run
+      # changes the bytes of a scan but not its pages, so it is not a version.
+      @file_sha256 = @variant == "text" ? @file.text_sha256 : @file.sha256
       @initial_position = position_for_variant(@position_variant)
       @text_length = mobi_text_length
     else
@@ -185,6 +191,9 @@ class ReaderController < ApplicationController
     # ocr_fresh? check so the sha picked always matches the path actually
     # being served in both the raw=1 and default branches. Path stays in
     # the etag array too, for raw/OCR variant separation.
+    # The version goes along with the bytes: the page that asks may be older
+    # than the file by now.
+    response.headers[FILE_SHA256_HEADER] = @file.sha256
     serving_ocr = !raw && @file.ocr_fresh?
     content_sha = serving_ocr ? @file.ocr_sha256 : @file.sha256
     fresh_when etag: [ path.to_s, content_sha ], last_modified: File.mtime(path)
@@ -249,6 +258,7 @@ class ReaderController < ApplicationController
     path = @file.text_absolute_path
     return head :not_found unless File.exist?(path)
 
+    response.headers[FILE_SHA256_HEADER] = @file.text_sha256
     fresh_when etag: [ path.to_s, @file.text_sha256 ], last_modified: File.mtime(path)
     return if request.fresh?(response)
 
@@ -306,6 +316,7 @@ class ReaderController < ApplicationController
   def assign_position_attributes(position)
     position.assign_attributes(
       cfi: params[:cfi].presence,
+      cfi_sha256: params[:cfi_sha256].presence,
       fraction: params[:fraction].presence&.to_f,
       percent: params[:percent].presence&.to_f,
       context: parsed_context
@@ -385,12 +396,17 @@ class ReaderController < ApplicationController
 
   # Best-effort: any failure to read the Kindle's file or decode its text
   # (including Library::Mobi::Unsupported for a PDF or a KFX) just means no
-  # snippet — never a 500 on the state endpoint.
+  # snippet — never a 500 on the state endpoint. The Kindle may hold an older
+  # version of the book than the page shows: the words are those of the present
+  # one at the place the Kindle's went to.
   def kindle_snippet(state)
-    file = @book.kindle_file
-    return nil unless file && state.last_position
+    return nil unless state.last_position
 
-    Reader::Anchor.snippet_at(file, state.last_position, half: state.text_half)
+    text = Reader::KindleText.find(@book, state.kindle_sha256, half: state.text_half)
+    now = Reader::KindleText.find(@book, half: state.text_half)
+    return text&.around(state.last_position) if now.nil? || text.nil?
+
+    now.around(text.move_offset(state.last_position, to: now).at)
   rescue StandardError
     nil
   end

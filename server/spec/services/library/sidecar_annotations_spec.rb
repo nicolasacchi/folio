@@ -183,6 +183,115 @@ RSpec.describe Library::SidecarAnnotations do
     end
   end
 
+  # The Kindle got a new version of the book and moved what is in its sidecar.
+  describe "the annotations of a sidecar that was moved to another version of the book" do
+    let(:serena) { create(:user, email_address: "serena@example.com", name: "Serena") }
+    let(:elmer) { create(:user, email_address: "elmer@example.com", name: "Elmer") }
+    let(:versions) { %w[a b c].map { |letter| letter * 64 } }
+
+    def entry(kind, from, to, second)
+      described_class::Entry.new(kind: kind, position_start: from, position_end: to, added_at: Time.utc(2026, 12, 25, 10, 0, second))
+    end
+
+    def import(version, *entries, user: serena, on: device)
+      described_class.upsert(book: book, device: on, user: user, entries: entries, version: version)
+    end
+
+    def rows
+      Annotation.where(book_id: book.id).order(:id).pluck(:kind, :position_start, :position_end, :kindle_sha256)
+    end
+
+    it "are the same rows at their new positions, through two replacements" do
+      import(versions[0], entry("highlight", 100, 160, 1), entry("note", 159, 160, 2))
+      ids = Annotation.order(:id).ids
+      Annotation.first.update!(content: "The words.")
+
+      # The second highlight now stands where the first one stood.
+      import(versions[1], entry("highlight", 300, 360, 1), entry("note", 359, 360, 2), entry("highlight", 100, 160, 3))
+      import(versions[2], entry("highlight", 400, 460, 1), entry("note", 459, 460, 2), entry("highlight", 300, 360, 3))
+
+      expect(rows).to eq([ [ "highlight", 400, 460, versions[2] ], [ "note", 459, 460, versions[2] ],
+                           [ "highlight", 300, 360, versions[2] ] ])
+      expect(Annotation.order(:id).ids.first(2)).to eq(ids)
+      expect(Annotation.first.content).to eq("The words.")
+    end
+
+    it "are the rows from before versions were known, too" do
+      old = create(:annotation, book: book, device: device, user: serena, source: "sidecar", kindle_sha256: versions[0],
+        position_start: 100, position_end: 160, added_at: Time.utc(2026, 12, 25, 10, 0, 1),
+        fingerprint: Digest::SHA256.hexdigest([ "sidecar", book.id, device.id, "highlight", 100, 160, "reader", serena.id ].join("\n")))
+
+      import(versions[1], entry("highlight", 300, 360, 1), entry("highlight", 100, 160, 9))
+
+      expect(old.reload).to have_attributes(position_start: 300, kindle_sha256: versions[1])
+      expect(Annotation.count).to eq(2)
+    end
+
+    it "keep a new highlight apart from one that is gone and stood at the same offsets in the old version" do
+      import(versions[0], entry("highlight", 100, 160, 1))
+      import(versions[1], entry("highlight", 100, 160, 7))
+
+      expect(rows).to eq([ [ "highlight", 100, 160, versions[0] ], [ "highlight", 100, 160, versions[1] ] ])
+    end
+
+    it "keep the version their offsets are of when the Kindle did not move them" do
+      import(versions[0], entry("highlight", 100, 160, 1))
+
+      expect(import(versions[1], entry("highlight", 100, 160, 1))).to eq(0)
+      expect(rows).to eq([ [ "highlight", 100, 160, versions[0] ] ])
+    end
+
+    it "count in the new version where nothing before them changed, and do not where other words stand now" do
+      file = kindle_text_file(book)
+      first, second = [ 20, 120 ].map { |number| [ offset_of(novel, number), page_at(number)["exact"].bytesize ] }
+      marks = [ first, second ].each_with_index.map { |(at, size), index| entry("highlight", at, at + size, index) }
+      import(versions[0], *marks)
+      Annotation.order(:id).zip([ page_at(20)["exact"], "Words that stood there before." ]) { |row, words| row.update!(content: words) }
+
+      import(file.sha256, *marks)
+
+      expect(Annotation.order(:id).pluck(:kindle_sha256)).to eq([ file.sha256, versions[0] ])
+    end
+
+    it "stay each reader's own" do
+      import(versions[0], entry("highlight", 100, 160, 1))
+      import(versions[0], entry("highlight", 100, 160, 2), user: elmer)
+
+      import(versions[1], entry("highlight", 300, 360, 2), user: elmer)
+
+      expect(Annotation.order(:id).pluck(:user_id, :position_start)).to eq([ [ serena.id, 100 ], [ elmer.id, 300 ] ])
+    end
+
+    it "are still the reader's when nobody's old sidecar brings them once more" do
+      import(versions[0], entry("highlight", 100, 160, 1), user: nil)
+      import(versions[0], entry("highlight", 100, 160, 1))
+      import(versions[1], entry("highlight", 300, 360, 1))
+
+      import(versions[0], entry("highlight", 100, 160, 1), user: nil)
+
+      expect(rows).to eq([ [ "highlight", 300, 360, versions[1] ] ])
+    end
+
+    it "are the clipping they came from, when its time was read in another zone" do
+      file = kindle_text_file(book)
+      words = page_at(120)["exact"]
+      clip = create(:annotation, book: book, device: device, user: serena, content: words, kindle_sha256: versions[0],
+        added_at: Time.utc(2026, 12, 25, 11, 0, 1), position_start: 10, position_end: 20)
+      start = offset_of(novel, 120)
+
+      import(file.sha256, entry("highlight", start, start + words.bytesize, 1), entry("highlight", 40, 70, 5))
+
+      expect(clip.reload).to have_attributes(position_start: start, kindle_sha256: file.sha256)
+      expect(Annotation.count).to eq(2)
+    end
+
+    it "are all kept when two of one kind were made in the same second" do
+      2.times { import(versions[0], entry("highlight", 100, 160, 1), entry("highlight", 200, 260, 1)) }
+
+      expect(rows.map(&:second)).to eq([ 100, 200 ])
+    end
+  end
+
   # Two readers share the Kindle and each has a sidecar of their own for
   # the book; My Clippings.txt is one file for both and names neither.
   describe "whose an annotation is" do

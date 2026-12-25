@@ -4,6 +4,9 @@
 # act, like Amazon's own delivery model. `delivered_at` flips when the
 # device actually downloads the file.
 #
+# `delivered_sha256` is the file it downloaded last, which can be an older
+# version of the book than the one there is now.
+#
 # Removal mirrors delivery: `evict_requested_at` puts the book in the
 # manifest's `removals` list, the daemon deletes the file and acks, and
 # `removed_at` closes the loop (the row stays as on-device history).

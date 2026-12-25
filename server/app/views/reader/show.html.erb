@@ -20,7 +20,9 @@
          data-reader-csrf-token-value="<%= form_authenticity_token %>"
          data-reader-preferences-url-value="<%= reader_preferences_path %>"
          data-reader-server-preferences-value="<%= ERB::Util.html_escape(@reader_preferences.to_json) %>"
-         data-reader-cfi-value="<%= @initial_position&.cfi %>"
+         data-reader-file-sha256-value="<%= @file_sha256 %>"
+         data-reader-cfi-value="<%= @initial_position&.cfi_in(@file_sha256) %>"
+         data-reader-context-value="<%= @initial_position&.context.to_h.slice("exact", "before", "after").to_json %>"
          data-reader-fraction-value="<%= @initial_position&.fraction %>"
          <% if @text_length %>data-reader-text-length-value="<%= @text_length %>"<% end %>>
 

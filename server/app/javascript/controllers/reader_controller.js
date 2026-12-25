@@ -1,5 +1,6 @@
 import { Controller } from "@hotwired/stimulus"
 import { Overlayer } from "foliate-overlayer"
+import { Passages } from "passages"
 
 // Hosts a <foliate-view> and wires it up to Folio's reading-position API,
 // plus the Kindle-style reading chrome: tap zones, top/bottom overlay
@@ -120,11 +121,9 @@ const COLOR_HEX = { yellow: "#f0c33c", blue: "#5a93d6", pink: "#e17ea6", orange:
 // keeps requests small.
 const MAX_HIGHLIGHT_CONTENT_LENGTH = 1000
 
-// Clippings-imported (source "clippings") highlight rows have no CFI of
-// their own; resolving one takes a full-book text search, so this is
-// capped and done a few at a time in the background — see
-// resolveKindleAnnotationsInBackground().
-const MAX_LAZY_LOCATE_ROWS = 30
+// How many highlights without a place in this file are looked for at one
+// opening — see placeAnnotationsInBackground().
+const MAX_LAZY_LOCATE_ROWS = 300
 
 // Kindle-style "quick define": a fresh selection this short fetches its
 // definition immediately (see maybeAutoLookup()) rather than waiting for
@@ -156,14 +155,6 @@ const SYNC_PERCENT_SLACK = 0.5
 const LIVE_POLL_INTERVAL_MS = 30_000
 const LIVE_POLL_MAX_FAILURES = 3
 const SYNC_TOAST_AUTO_DISMISS_MS = 15_000
-
-// search.js/text-walker.js aren't pinned in importmap.rb (only the four
-// modules the reader imports directly are) — needed here, dynamically,
-// for the background clippings-locate pass, which deliberately avoids
-// view.search() (that mutates the single shared search-panel state; see
-// resolveKindleAnnotationsInBackground()). Keep this in sync with
-// importmap.rb's foliate-js directory pin if that ever bumps.
-const FOLIATE_JS_BASE = "/reader/foliate-js-78914ae"
 
 export default class extends Controller {
   static targets = [
@@ -200,7 +191,12 @@ export default class extends Controller {
     csrfToken: String,
     preferencesUrl: String,
     serverPreferences: Object,
+    // Which version of the book the page was made for, and the saved place in
+    // it: a cfi (empty when it was saved in another version), the words of the
+    // page { exact, before, after }, and how far into the book it was.
+    fileSha256: String,
     cfi: String,
+    context: Object,
     fraction: Number,
     textLength: Number,
     // "ocr" | "raw" | "none" — which BookFile variant this session is
@@ -252,6 +248,9 @@ export default class extends Controller {
     this.pollFailures = 0
     this.syncToastTimer = null
     this.backwardPromptDismissed = false
+
+    // Saved-place state — see the "-- Opening at the saved place --" section.
+    this.forgetHeldPlace()
 
     // Screen Wake Lock state — see the "-- Wake lock --" section below.
     this.wakeLock = null
@@ -325,6 +324,9 @@ export default class extends Controller {
       this.showLoading()
       const response = await fetch(this.fileUrlValue)
       if (!response.ok) throw new Error(`fetch ${this.fileUrlValue} -> ${response.status}`)
+      // The page can be older than the file it gets (an open tab, a cached
+      // page); every place saved from here on is one in this file.
+      this.fileSha256 = response.headers.get("X-File-Sha256") || this.fileSha256Value
       const blob = await response.blob()
       const file = new File([ blob ], this.filenameValue || "book")
 
@@ -352,6 +354,9 @@ export default class extends Controller {
       this.applyContentStyles()
       this.applyPageMode()
       this.view.addEventListener("relocate", (event) => this.onRelocate(event))
+      // The view's own event does not say why the page changed. This one does,
+      // and comes after it.
+      this.view.renderer.addEventListener("relocate", (event) => this.onPageChange(event.detail.reason))
       this.view.addEventListener("draw-annotation", (event) => this.onDrawAnnotation(event))
       this.view.addEventListener("show-annotation", (event) => this.onShowAnnotation(event))
       // Fires once a section's overlayer is ready to draw into — see the
@@ -359,10 +364,7 @@ export default class extends Controller {
       // drawing straight from the 'load' handler above) is required.
       this.view.addEventListener("create-overlay", () => this.redrawAnnotations())
 
-      const lastLocation = this.hasCfiValue && this.cfiValue
-        ? this.cfiValue
-        : (this.hasFractionValue && this.fractionValue > 0 ? { fraction: this.fractionValue } : null)
-      await this.view.init({ lastLocation, showTextStart: !lastLocation })
+      await this.openSavedPlace()
 
       this.populateToc()
       this.loadAnnotations() // not awaited — runs in the background, doesn't delay first paint
@@ -387,7 +389,80 @@ export default class extends Controller {
     this.annotations = []
     this.annotationsById = new Map()
     this.annotationsByCfi = new Map()
+    this.forgetHeldPlace()
     this.open()
+  }
+
+  // -- Opening at the saved place -----------------------------------------
+  //
+  // The book may have been replaced since the place was saved. Its cfi then
+  // names another place in the new file, or none, so the page is found by its
+  // words before anything is shown. When those are gone too, the book opens
+  // about as far in as it was. Neither is saved over the place until the reader
+  // goes somewhere: the guess may be wrong, and the page around the words that
+  // were found begins a little before them, so that a book replaced again and
+  // again would slip back a page each time it is opened.
+
+  async openSavedPlace() {
+    const cfi = this.fileSha256 === this.fileSha256Value ? this.cfiValue : ""
+    if (cfi && await this.openAt(cfi)) return
+
+    this.placeHeld = Boolean(this.contextValue.exact || this.cfiValue)
+    const page = this.contextValue.exact && await this.findSavedPage()
+    if (!(page && await this.openAt(page))) {
+      const fraction = this.hasFractionValue ? this.fractionValue : 0
+      if (!(fraction > 0 && await this.openAt({ fraction }))) await this.view.init({ showTextStart: true })
+      if (this.placeHeld) {
+        this.showSyncToast({ message: "This book has changed, and the page you were on is gone. It was about here." })
+      }
+    }
+    this.placeShown = true
+  }
+
+  // False when the book has no such place.
+  async openAt(target) {
+    const place = this.view.resolveNavigation(target)
+    if (!this.view.book.sections[place?.index]) return false
+    try {
+      await this.view.init({ lastLocation: target })
+      return true
+    } catch (error) {
+      console.warn("[reader] the saved place is not in this file", error)
+      return false
+    }
+  }
+
+  async findSavedPage() {
+    try {
+      const passages = await this.readPassages()
+      const page = passages.findPage(this.contextValue, this.fractionValue)
+      return page && this.view.getCFI(page.index, page.range)
+    } catch (error) {
+      console.error("[reader] failed to look for the saved page", error)
+      return null
+    }
+  }
+
+  // The words of the whole book, read once and kept while there is something
+  // to look for (see placeAnnotationsInBackground()).
+  readPassages() {
+    this.passages ||= Passages.read(this.view.book.sections)
+    return this.passages
+  }
+
+  // "anchor" is the page being laid out again (a font arrived, the window
+  // changed); everything else is the reader going somewhere.
+  onPageChange(reason) {
+    if (!this.placeHeld || !this.placeShown || reason === "anchor") return
+    this.placeHeld = false
+    this.queuePosition(this.heldPosition)
+  }
+
+  forgetHeldPlace() {
+    this.placeHeld = false // the page the book opened at is not saved
+    this.placeShown = false // and it is on the screen by now
+    this.heldPosition = null
+    this.passages = null
   }
 
   // -- Tap zones: left/right ~30% pages, the middle toggles chrome -------
@@ -428,15 +503,29 @@ export default class extends Controller {
       // exactly this, so ask it directly instead of relying on ordering.
       if (isDocument && this.tappedAnnotation(target, event)) return
 
-      const width = isDocument ? target.defaultView?.innerWidth : target.clientWidth
-      if (!width) return
-      const x = isDocument ? event.clientX : event.clientX - target.getBoundingClientRect().left
-      this.onZoneTap(x / width)
+      const ratio = this.tapRatio(target, event)
+      if (ratio !== null) this.onZoneTap(ratio)
     }
 
     target.addEventListener("pointerdown", onDown, { passive: true })
     target.addEventListener("pointermove", onMove, { passive: true })
     target.addEventListener("click", onClick)
+  }
+
+  // Where on the screen a tap was: 0 at the left edge of the reader, 1 at the
+  // right. A section's own document is no measure of that: its frame is as wide
+  // as all the pages of the chapter side by side, and most of it is off screen
+  // (a page of a fixed-layout book is scaled instead).
+  tapRatio(target, event) {
+    const reader = this.viewportTarget.getBoundingClientRect()
+    if (!reader.width) return null
+    const frame = target.nodeType === Node.DOCUMENT_NODE ? target.defaultView?.frameElement : null
+    let x = event.clientX
+    if (frame) {
+      const rect = frame.getBoundingClientRect()
+      x = rect.left + x * rect.width / target.defaultView.innerWidth
+    }
+    return (x - reader.left) / reader.width
   }
 
   bindDocTapZone(doc) {
@@ -1425,7 +1514,8 @@ export default class extends Controller {
   async loadAnnotations() {
     if (!this.annotationsUrlValue) return
     try {
-      const response = await fetch(this.annotationsUrlValue, { headers: { Accept: "application/json" } })
+      const url = `${this.annotationsUrlValue}?cfi_sha256=${encodeURIComponent(this.fileSha256)}`
+      const response = await fetch(url, { headers: { Accept: "application/json" } })
       if (!response.ok) throw new Error(`fetch ${this.annotationsUrlValue} -> ${response.status}`)
       const rows = await response.json()
       this.annotations = rows
@@ -1433,7 +1523,7 @@ export default class extends Controller {
       this.annotationsByCfi = new Map(rows.filter((row) => row.cfi).map((row) => [ row.cfi, row ]))
       this.renderAnnotationsList()
       await this.drawAnnotations(rows)
-      this.resolveKindleAnnotationsInBackground(rows)
+      await this.placeAnnotationsInBackground(rows)
     } catch (error) {
       console.error("[reader] failed to load annotations", error)
     }
@@ -1745,108 +1835,49 @@ export default class extends Controller {
     }
   }
 
-  // -- Kindle clippings without a CFI: background best-effort locate -----
+  // -- Highlights without a place in this file: found in the background ----
   //
-  // Clippings-imported highlights only carry the passage text (no CFI).
-  // We locate at most MAX_LAZY_LOCATE_ROWS of them per book-open, one at a
-  // time, by searching the whole book's text for a unique occurrence of
-  // the passage. Deliberately doesn't use view.search(): that method
-  // clears and overwrites the single shared search-result state the
-  // user-facing search panel also uses (see View#search/#clearSearch in
-  // view.js), which would stomp an in-progress user search. Instead this
-  // drives foliate-js's lower-level search.js/text-walker.js matcher
-  // directly against documents it creates and discards itself.
-  async resolveKindleAnnotationsInBackground(rows) {
+  // A highlight from a Kindle comes with its passage but no CFI, and any CFI is
+  // good only in the file it was made in. Both are found by the words of the
+  // passage, one row after the other, and the place is saved so that the next
+  // opening has it. A passage that is not there any more, or is there twice
+  // with nothing to tell which is meant, stays in the list without a place.
+  // Doesn't use view.search(): that clears and overwrites the one search the
+  // reader's own search panel shows.
+  async placeAnnotationsInBackground(rows) {
     const targets = rows
-      .filter((row) => row.source !== "web" && row.kind === "highlight" && !row.cfi && row.content?.trim())
+      // A Kindle note's content is what was typed, not a passage of the book.
+      .filter((row) => !row.cfi && row.content?.trim() && (row.source === "web" || row.kind === "highlight"))
       .slice(0, MAX_LAZY_LOCATE_ROWS)
-    if (!targets.length || !this.view) return
 
     const token = this.lazyLocateToken
-    let matcher
     try {
-      matcher = await this.loadSearchMatcher()
-    } catch (error) {
-      console.error("[reader] failed to load search plumbing for background locate", error)
-      return
-    }
-
-    const docCache = new Map()
-    for (const row of targets) {
-      // Aborted by disconnect()/retry() bumping the token — leaving the
-      // reader or reopening the book mid-pass.
-      if (token !== this.lazyLocateToken || !this.view) return
-      await this.resolveOneKindleAnnotation(row, matcher, docCache)
+      if (!targets.length || !this.view) return
+      const passages = await this.readPassages()
+      for (const row of targets) {
+        // Aborted by disconnect()/retry() bumping the token — leaving the
+        // reader or reopening the book mid-pass.
+        if (token !== this.lazyLocateToken || !this.view) return
+        await this.placeAnnotation(row, passages)
+      }
+    } finally {
+      if (token === this.lazyLocateToken) this.passages = null
     }
   }
 
-  async resolveOneKindleAnnotation(row, matcher, docCache) {
+  async placeAnnotation(row, passages) {
     try {
-      const hit = await this.findUniqueMatchInBook(matcher, row.content, docCache)
-      if (!hit) return // no match, or more than one — not unique enough; skip silently
-      const updated = await this.patchAnnotationLocate(row.id, hit.cfi)
-      if (!updated || !updated.cfi) return
+      const section = row.stale_cfi ? this.view.resolveNavigation(row.stale_cfi)?.index : undefined
+      const found = passages.findPassage(row.content, section)
+      if (!found) return
+      const updated = await this.patchAnnotationLocate(row.id, this.view.getCFI(found.index, found.range))
+      if (!updated?.cfi || !this.view) return
       this.upsertAnnotationState(updated)
       await this.drawAnnotationRow(updated)
       this.renderAnnotationsList()
     } catch (error) {
-      console.error("[reader] failed to locate clipping", row.id, error)
+      console.error("[reader] failed to locate highlight", row.id, error)
     }
-  }
-
-  // search.js/text-walker.js aren't pinned in importmap.rb (only the four
-  // modules the reader imports directly are) — loaded dynamically here,
-  // shared by both callers below that need "search hit -> cfi" without
-  // going through view.search() (which clears/overwrites the single
-  // shared search-panel state — see the comment above
-  // resolveKindleAnnotationsInBackground()).
-  async loadSearchMatcher() {
-    const [ searchModule, textWalkerModule ] = await Promise.all([
-      import(`${FOLIATE_JS_BASE}/search.js`),
-      import(`${FOLIATE_JS_BASE}/text-walker.js`)
-    ])
-    return searchModule.searchMatcher(textWalkerModule.textWalker, {})
-  }
-
-  // Shared section-by-section walk (each section's document created and
-  // cached on first visit) yielding every {index, range} match — the only
-  // difference between findUniqueMatchInBook (used to auto-locate a
-  // Kindle clipping, where a non-unique match isn't trustworthy enough to
-  // silently attach) and findFirstMatchInBook (used to jump to a Kindle
-  // sync position, where any hit is good enough) is how many of these
-  // they consume.
-  async *iterateBookMatches(matcher, query, docCache) {
-    const sections = this.view?.book?.sections
-    if (!sections) return
-
-    for (let index = 0; index < sections.length; index++) {
-      const section = sections[index]
-      if (!section.createDocument) continue
-      let doc = docCache.get(index)
-      if (doc === undefined) {
-        doc = await section.createDocument()
-        docCache.set(index, doc)
-      }
-      if (!doc) continue
-      for (const { range } of matcher(doc, query)) yield { index, range }
-    }
-  }
-
-  async findUniqueMatchInBook(matcher, query, docCache) {
-    let found = null
-    for await (const hit of this.iterateBookMatches(matcher, query, docCache)) {
-      if (found) return null // a second occurrence anywhere — not unique
-      found = hit
-    }
-    if (!found) return null
-    return { cfi: this.view.getCFI(found.index, found.range) }
-  }
-
-  async findFirstMatchInBook(matcher, query, docCache) {
-    for await (const hit of this.iterateBookMatches(matcher, query, docCache)) {
-      return { cfi: this.view.getCFI(hit.index, hit.range) }
-    }
-    return null
   }
 
   // -- Annotation CRUD (fetch helpers) -----------------------------------
@@ -1866,7 +1897,7 @@ export default class extends Controller {
   }
 
   createAnnotation(payload) {
-    return this.mutateAnnotation(this.annotationsUrlValue, "POST", payload)
+    return this.mutateAnnotation(this.annotationsUrlValue, "POST", { ...payload, cfi_sha256: this.fileSha256 })
   }
 
   patchAnnotation(id, payload) {
@@ -1874,7 +1905,7 @@ export default class extends Controller {
   }
 
   patchAnnotationLocate(id, cfi) {
-    return this.mutateAnnotation(`${this.annotationsUrlValue}/${id}/locate`, "PATCH", { cfi })
+    return this.mutateAnnotation(`${this.annotationsUrlValue}/${id}/locate`, "PATCH", { cfi, cfi_sha256: this.fileSha256 })
   }
 
   async destroyAnnotation(id) {
@@ -2365,7 +2396,13 @@ export default class extends Controller {
     this.updateTocHighlight(tocItem)
     if (this.hasProgressSliderTarget && !this.sliderDragging) this.progressSliderTarget.value = fraction ?? 0
 
-    this.pendingPosition = { cfi, fraction, percent, context: this.buildPositionContext(range) }
+    const position = { cfi, fraction, percent, context: this.buildPositionContext(range) }
+    if (this.placeHeld) this.heldPosition = position
+    else this.queuePosition(position)
+  }
+
+  queuePosition(position) {
+    this.pendingPosition = position
     if (this.saveTimer) clearTimeout(this.saveTimer)
     this.saveTimer = setTimeout(() => this.flushPosition(), SAVE_DEBOUNCE_MS)
   }
@@ -2396,7 +2433,7 @@ export default class extends Controller {
     // "no_context" outcome), never an error here.
     const body = {
       cfi: position.cfi, fraction: position.fraction, percent: position.percent,
-      context: position.context || {}, variant: this.positionVariantValue
+      cfi_sha256: this.fileSha256, context: position.context || {}, variant: this.positionVariantValue
     }
     try {
       const data = await this.putPosition(body)
@@ -2542,14 +2579,14 @@ export default class extends Controller {
   // doesn't move the web view. Prefers a text search hit for the synced
   // position's own snippet (precise, survives re-pagination/EPUB-vs-MOBI
   // offset differences) and falls back to the coarser percent when there's
-  // no snippet or it doesn't resolve to a unique-enough hit. Either way,
+  // no snippet or none of its words are there. Either way,
   // the resulting 'relocate' event feeds the normal debounced-save flow
   // (onRelocate/flushPosition, above), persisting the jump like any other
   // navigation.
   async goToKindlePosition(kindle) {
     if (!this.view || !kindle) return
     try {
-      const cfi = kindle.snippet?.exact ? await this.locateSnippetCfi(kindle.snippet.exact) : null
+      const cfi = kindle.snippet?.exact ? await this.locateSnippetCfi(kindle.snippet, (kindle.percent || 0) / 100) : null
       if (cfi) await this.view.goTo(cfi)
       else if (typeof kindle.percent === "number") await this.view.goToFraction(kindle.percent / 100)
     } catch (error) {
@@ -2557,12 +2594,11 @@ export default class extends Controller {
     }
   }
 
-  async locateSnippetCfi(snippetText) {
-    if (!snippetText || !this.view) return null
+  async locateSnippetCfi(snippet, fraction) {
     try {
-      const matcher = await this.loadSearchMatcher()
-      const hit = await this.findFirstMatchInBook(matcher, snippetText, new Map())
-      return hit?.cfi || null
+      const passages = await Passages.read(this.view.book.sections)
+      const page = passages.findPage(snippet, fraction)
+      return page && this.view.getCFI(page.index, page.range)
     } catch (error) {
       console.error("[reader] failed to locate kindle snippet", error)
       return null

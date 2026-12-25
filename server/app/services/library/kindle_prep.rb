@@ -89,9 +89,11 @@ module Library
         # uuid), so identity neutralization must come after.
         embed_cover(staging, book_file.book)
         neutralize_store_identity!(staging)
+        keep_old_copy(book_file.book, source_sha)
         # A previous prep may have used a different container format.
         FileUtils.rm_f(Dir.glob(root.join("#{book_file.book.public_id}.*").to_s))
         File.rename(staging, dest)
+        forget_old_copies(book_file)
       ensure
         FileUtils.rm_f(staging)
       end
@@ -110,6 +112,28 @@ module Library
         cde_parsed_at: Time.current
       )
       book_file
+    end
+
+    # A book has one prepared copy, whichever of its formats it was made from.
+    # Kindles may hold the one that goes now or, before the first one, the
+    # source itself.
+    def keep_old_copy(book, source_sha)
+      owner = BookFile.where(book_id: book.id).where.not(prepared_path: [ nil, "" ]).find do |file|
+        File.exist?(file.prepared_absolute_path) && Library.sha256(file.prepared_absolute_path) == file.prepared_sha256
+      end
+      if owner
+        Reader::KindleText.keep(owner, path: owner.prepared_absolute_path, sha256: owner.prepared_sha256)
+      else
+        Reader::KindleText.settle(book, source_sha)
+      end
+    end
+
+    # The other formats' rows would go on naming a copy that is not theirs.
+    def forget_old_copies(book_file)
+      BookFile.where(book_id: book_file.book_id).where.not(id: book_file.id).where.not(prepared_path: nil).update_all(
+        prepared_path: nil, prepared_sha256: nil, prepared_size: nil, prepared_at: nil, prepared_source_sha256: nil,
+        asin: nil, cde_type: nil, cde_parsed_at: nil
+      )
     end
 
     # In-place byte pokes, lengths unchanged: the ASIN records' type ids

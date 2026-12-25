@@ -7,7 +7,9 @@
 # Book#latest_reading_state).
 # The progress fields are best-effort extractions from the bundle (see
 # Library::SidecarProgress); content_mtime is always a reliable
-# last-read-activity signal regardless.
+# last-read-activity signal regardless. +kindle_sha256+ is the file the offsets
+# in the bundle count in (see Reader::KindleText); NULL when the Kindle did not
+# say: then it is the file it is given now.
 class ReadingState < ApplicationRecord
   belongs_to :book
   belongs_to :device
@@ -80,7 +82,8 @@ class ReadingState < ApplicationRecord
   # Replaces the bundle. The bytes go to the row's own file (named after
   # book, device and reader, see Library.reading_state_path) in one rename,
   # so a download in flight never reads half a bundle.
-  def store!(bytes, content_mtime:)
+  # +kindle_sha256+: the version of the book the bundle's offsets count in.
+  def store!(bytes, content_mtime:, kindle_sha256: nil)
     previous = absolute_path if path.present?
     target = Library.reading_state_path(book, device, user)
     FileUtils.mkdir_p(target.dirname)
@@ -90,6 +93,7 @@ class ReadingState < ApplicationRecord
     update!(
       path: target.relative_path_from(Library.reading_states_root).to_s,
       content_mtime: content_mtime,
+      kindle_sha256: kindle_sha256,
       size: bytes.bytesize,
       sha256: Digest::SHA256.hexdigest(bytes)
     )

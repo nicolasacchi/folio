@@ -108,6 +108,30 @@ RSpec.describe "Device API rate limiting", type: :request do
     end
   end
 
+  describe "what other programs read" do
+    def read_as(token, path = "/api/v1/library")
+      get path, headers: { "Authorization" => "Bearer #{token}" }
+    end
+
+    it "limits the list and the notes together to 120 a minute per token" do
+      reader = create(:user)
+      token = create(:import_token, user: reader).raw_token
+      119.times { read_as(token) }
+      read_as(token, "/api/v1/library/#{SecureRandom.uuid}/notes")
+      expect(response).to have_http_status(:not_found)
+
+      read_as(token)
+      expect(response).to have_http_status(:too_many_requests)
+      read_as(token, "/api/v1/library/#{SecureRandom.uuid}/notes")
+      expect(response).to have_http_status(:too_many_requests)
+
+      read_as(create(:import_token, user: reader).raw_token)
+      expect(response).to have_http_status(:ok)
+      put "/api/v1/library/not-a-key", headers: { "Authorization" => "Bearer #{token}" }
+      expect(response).to have_http_status(:unprocessable_content)
+    end
+  end
+
   describe "the Kindle catalog" do
     let!(:device) { create(:device, catalog_enabled: true) }
     let(:book) { create(:book) }

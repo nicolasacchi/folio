@@ -9,6 +9,9 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
   include NamesReader
 
   MAX_BUNDLE_BYTES = 20.megabytes
+  # The SHA-256 of the book file the bundle's offsets count in, both ways. A
+  # daemon that does not send it says nothing about it.
+  BOOK_SHA256_HEADER = "X-Book-Sha256".freeze
 
   # The newest bundle of the reader across devices; never another reader's.
   def show
@@ -24,6 +27,7 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
     response.headers["X-Sdr-Mtime"] = state.content_mtime.to_i.to_s
     response.headers["X-Sdr-Sha256"] = state.sha256
     response.headers["X-Sdr-Device-Id"] = state.device_id.to_s
+    response.headers[BOOK_SHA256_HEADER] = state.kindle_sha256 if state.kindle_sha256
     send_file state.absolute_path,
       filename: "#{book.public_id}.tar.gz",
       type: "application/gzip",
@@ -53,9 +57,21 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
     state = ReadingState.for_upload(
       book: delivery.book, device: current_device, user: reader_for(delivery), shared: delivery.user_id.nil?
     )
-    state.store!(body, content_mtime: Time.zone.at(mtime))
+    state.store!(body, content_mtime: Time.zone.at(mtime), kindle_sha256: book_sha256)
     ParseSidecarJob.perform_later(state.id)
+    # ok means that the highlights and notes are in Folio: the Kindle may take one
+    # out of its file next, and its next upload writes over this bundle, both
+    # before the job has read it. A bundle nobody can read is kept all the same.
+    Library::SidecarAnnotations.import_bundle(state)
 
     render json: { ok: true, mtime: state.content_mtime.to_i, sha256: state.sha256 }
+  end
+
+  private
+
+  # Not worth refusing a bookmark for: anything but a checksum is no answer.
+  def book_sha256
+    sha256 = request.headers[BOOK_SHA256_HEADER].to_s.downcase
+    sha256 if Reader::KindleText::SHA256.match?(sha256)
   end
 end

@@ -27,6 +27,40 @@ RSpec.describe TextCompanionJob do
     expect { described_class.perform_now(conversion.id) }.not_to raise_error
   end
 
+  describe "a text version that a Kindle has and that is built anew" do
+    let(:old) { novel(60) }
+    let(:new) { old.sub("<p class=\"calibre1\">Paragraph 10 ", "<p class=\"calibre1\">Serena read the page again.</p>\\0") }
+
+    before do
+      stub_extract_text
+      create(:delivery, book: book, variant: "text", delivered_at: 1.day.ago)
+    end
+
+    def build(text)
+      allow(Calibre).to receive(:convert) { |_source, target, **| MobiFixture.write_with_halves(target, kf8: text) }
+      described_class.perform_now(create(:conversion, :text, book: book, book_file: source).id)
+      source.reload.text_kindle_sha256
+    end
+
+    def find(sha256) = Reader::KindleText.find(Book.find(book.id), sha256)
+
+    it "still says where the places of the old one are" do
+      first = build(old)
+      second = build(new)
+
+      expect(find(first).move_offset(offset_of(old, 30), to: find(second))).to have_attributes(at: offset_of(new, 30), how: "same")
+    end
+
+    it "is known still when the new one could not be built" do
+      first = build(old)
+      allow(Calibre).to receive(:convert).and_raise(Calibre::Error, "broken")
+      described_class.perform_now(create(:conversion, :text, book: book, book_file: source).id)
+      expect(source.reload.text_kindle_sha256).to be_nil
+
+      expect(find(first).around(offset_of(old, 30))[:exact]).to start_with("Paragraph 30 began")
+    end
+  end
+
   it "does nothing when the conversion no longer exists" do
     expect { described_class.perform_now(-1) }.not_to raise_error
   end

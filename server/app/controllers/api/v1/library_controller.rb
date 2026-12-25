@@ -1,7 +1,14 @@
-# Takes a book from another program: PUT /api/v1/library/:key with an EPUB as
-# the body. The key names the book for good, so the same key again replaces it
-# (Library::Import). The caller is a program with an ImportToken, not a Kindle:
-# a device token opens nothing here, and an import token opens nothing else.
+# What a program does with its books in the library.
+#
+# PUT /api/v1/library/:key with an EPUB as the body sends one. The key names the
+# book for good, so the same key again replaces it (Library::Import).
+#
+# GET /api/v1/library lists every book that came this way, whoever sent it, with
+# a mark that moves when the notes in it do; GET /api/v1/library/:key/notes has
+# the notes. They are only ever those of the token's reader (Library::Notes).
+#
+# The caller is a program with an ImportToken, not a Kindle: a device token opens
+# nothing here, and an import token opens nothing else.
 class Api::V1::LibraryController < ActionController::API
   include AnswersBusyDatabase
 
@@ -12,6 +19,21 @@ class Api::V1::LibraryController < ActionController::API
 
   rescue_from Library::Import::NotReplaceable do |error|
     render_error error.message, :conflict
+  end
+
+  def index
+    books = Library::Notes.library(@token.user).map do |entry|
+      book_facts(entry.book).merge(notes: { count: entry.count, rev: entry.rev })
+    end
+    render json: { books: books }
+  end
+
+  def notes
+    book = Book.find_by(import_key: params[:key])
+    return render_error("no such book", :not_found) unless book
+
+    notes = Library::Notes.new(book, @token.user)
+    render json: { book: book_facts(book), notes: notes.list, withheld: notes.withheld }
   end
 
   # category: a shelf of the taxonomy, for a book that has none. kindle=1: send
@@ -50,6 +72,10 @@ class Api::V1::LibraryController < ActionController::API
 
   def shelf?(category)
     Book::CATEGORY_FORMAT.match?(category) && Library::Taxonomy.known?(category)
+  end
+
+  def book_facts(book)
+    { key: book.import_key, title: book.title, url: book_url(book) }
   end
 
   def render_error(message, status)

@@ -29,6 +29,77 @@ RSpec.describe Library::MergeBooks do
     expect(target.reading_samples.pluck(:progress_percent)).to eq([ 5.0 ])
   end
 
+  describe "the highlights and notes" do
+    let(:target) { create(:book, title: "Dune") }
+    let(:source) { create(:book, title: "Dune") }
+    let(:serena) { create(:user) }
+
+    it "follow the book, whoever made them and wherever" do
+      create(:book_file, :on_disk, book: source, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3")
+      kindle = create(:annotation, book: source, user: serena)
+      web = create(:annotation, book: source, user: serena, device: Device.web_reader!, source: "web", color: "yellow")
+      own = create(:annotation, book: target)
+
+      described_class.call(source, target)
+
+      expect(Book.exists?(source.id)).to be(false)
+      expect(target.annotations).to contain_exactly(kindle, web, own)
+    end
+
+    it "stay with a source that keeps a file, and so stays itself" do
+      create(:book_file, :on_disk, book: source, format: "epub")
+      create(:book_file, :on_disk, book: target, format: "epub")
+      note = create(:annotation, book: source)
+
+      described_class.call(source, target)
+
+      expect(note.reload.book).to eq(source)
+    end
+
+    it "go with the key a program looks for them under, although the source keeps a file" do
+      key = SecureRandom.uuid
+      source.update!(import_key: key)
+      create(:book_file, :on_disk, book: source, format: "epub")
+      [ source, target ].each do |book|
+        create(:book_file, :on_disk, book: book, format: "mobi", path: "#{SecureRandom.hex(4)}/dune.mobi")
+      end
+      note = create(:annotation, book: source, user: serena, content: "a passage")
+
+      described_class.call(source, target)
+
+      expect(Book.exists?(source.id)).to be(true)
+      sent = Book.find_by!(import_key: key)
+      expect(sent).to eq(target)
+      expect(Library::Notes.new(sent, serena).list.pluck(:id)).to eq([ note.id.to_s ])
+    end
+
+    it "keep the words of a highlight whose file is dropped" do
+      create(:book_file, :on_disk, book: target, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3")
+      file = kindle_text_file(source)
+      file.update!(path: file.absolute_path.to_s)
+      from = offset_of(novel, 5)
+      words = format(KindleText::PARAGRAPH, 5)
+      highlight = create(:annotation, book: source, source: "sidecar", content: nil,
+                                      position_start: from, position_end: from + words.bytesize)
+
+      described_class.call(source, target)
+
+      expect(highlight.reload).to have_attributes(book: target, content: words)
+    end
+
+    it "keep the file their places count in, when another becomes the book's" do
+      create(:book_file, :on_disk, book: target, format: "mobi", path: "#{SecureRandom.hex(4)}/dune.mobi", sha256: "a" * 64)
+      create(:book_file, :on_disk, book: source, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3", sha256: "b" * 64)
+      old = create(:annotation, book: target, position_start: 10, position_end: 20)
+      moved = create(:annotation, book: source, position_start: 10, position_end: 20)
+      older = create(:annotation, book: source, position_start: 30, position_end: 40, kindle_sha256: "c" * 64)
+
+      described_class.call(source, target)
+
+      expect([ old, moved, older ].map { |row| row.reload.kindle_sha256 }).to eq([ "a" * 64, "b" * 64, "c" * 64 ])
+    end
+  end
+
   describe "the key a program sends a book under" do
     let(:target) { create(:book, title: "Dune") }
     let(:source) { create(:book, title: "Dune", import_key: "0f8fad5b-d9cb-469f-a165-70867728950e") }
