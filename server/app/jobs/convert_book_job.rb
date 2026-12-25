@@ -1,6 +1,7 @@
 # Runs one queued Conversion through ebook-convert and ingests the result
 # as an additional file of the same book, or puts it in the place of the
-# copy an earlier conversion made (its source has changed since).
+# copy an earlier conversion made (its source has changed since). A source that
+# changes while the conversion is reading it is converted once more at the end.
 class ConvertBookJob < ApplicationJob
   queue_as :conversion
 
@@ -26,11 +27,24 @@ class ConvertBookJob < ApplicationJob
       return
     end
 
+    begin
+      convert(conversion)
+    ensure
+      Library::Reconversion.catch_up(conversion)
+    end
+  end
+
+  private
+
+  def convert(conversion)
     source = conversion.book_file
     book = conversion.book
+    # What is about to be read, which may be newer than what was queued.
+    conversion.source_sha256 = source.sha256
     conversion.mark_running!
 
     had_fulltext = BookSearch.stored_fulltext(book.id).present?
+    new_text = false
 
     Dir.mktmpdir("conversion") do |dir|
       target = File.join(dir, "#{Library.filename_stem(book)}.#{conversion.target_format}")
@@ -55,6 +69,7 @@ class ConvertBookJob < ApplicationJob
       earlier = book.file_for(conversion.target_format)
       if earlier&.source == "converted"
         earlier.replace_content!(target)
+        new_text = conversion.target_format == IndexBookJob::TEXT_SOURCE_PREFERENCE.first
       else
         Library::Ingest.call(
           target,
@@ -81,7 +96,9 @@ class ConvertBookJob < ApplicationJob
     # to register (see CatalogOperationJob#index_fulltext) — and a
     # minutes-long extraction on this queue would block reader
     # auto-conversions and Kindle prep behind it.
-    IndexBookJob.perform_later(book.id) if book.fulltext_enabled? && !had_fulltext
+    # new_text: the copy that was just replaced is the one the stored text is
+    # taken from before any other, so that text is of the old content.
+    IndexBookJob.perform_later(book.id) if book.fulltext_enabled? && (!had_fulltext || new_text)
   rescue Calibre::DrmProtected
     # Calibre's own verdict on a file Folio's header check did not flag:
     # same outcome as a detected one, so the shelf shows no failure badge.
@@ -98,7 +115,7 @@ class ConvertBookJob < ApplicationJob
     # future auto-retry (ensure_epub_conversion / ConversionsController
     # both skip while an active conversion exists). Mark it failed but
     # re-raise so ActiveJob/SolidQueue still records and can retry the job.
-    conversion&.mark_failed!(error.message)
+    conversion.mark_failed!(error.message)
     raise
   end
 end

@@ -1,4 +1,8 @@
 <% content_for :title, "Users — Folio" %>
+<% if @new_token %>
+  <%# Turbo keeps copies of the pages it leaves: not of one that shows a token. %>
+  <% content_for :head do %><meta name="turbo-cache-control" content="no-cache"><% end %>
+<% end %>
 
 <p class="kicker">Access</p>
 <h1 class="page-title">Users</h1>
@@ -88,6 +92,57 @@
       <%= button_to "Remove", user_path(user), method: :delete, class: "btn btn--danger",
             form: { data: { turbo_confirm: "Remove #{user.name} (#{user.email_address})? Everyone but you will be signed out and has to sign in again, and their books on the Kindles become everyone's." } } %>
     <% end %>
+  </div>
+<% end %>
+
+<p class="section-label">Programs that send books</p>
+<p class="muted small">
+  A token allows a program to add books to the library, to replace the ones that
+  were sent this way, and to send them to its reader's Kindle; nothing else.
+</p>
+
+<% if @new_token %>
+  <div class="device-row" role="status">
+    <span class="grow">
+      <b><%= @new_token.name %></b>
+      <span class="stamp stamp--pending">shown once</span>
+      <br>
+      <span class="small muted">Token:</span>
+      <span class="token-box" data-controller="clipboard" data-clipboard-text-value="<%= @new_token.raw_token %>">
+        <%= @new_token.raw_token %>
+        <button type="button" class="top-link" data-action="clipboard#copy" title="Copy token">copy</button>
+      </span>
+      <br>
+      <span class="small muted">Copy it now: it will not be shown again.</span>
+    </span>
+  </div>
+<% end %>
+
+<% @import_tokens.each do |token| %>
+  <div class="device-row">
+    <span class="grow">
+      <b><%= token.name %></b>
+      <br>
+      <span class="small muted">
+        for <%= token.user.name %>
+        · created <%= l token.created_at.to_date, format: :long %>
+        · <%= token.last_used_at ? "last used #{time_ago_in_words(token.last_used_at)} ago" : "never used" %>
+      </span>
+    </span>
+    <%= button_to "Revoke", import_token_path(token), method: :delete, class: "btn btn--danger",
+          form: { data: { turbo_confirm: "Revoke “#{token.name}”? It cannot send books any more. The ones it sent stay." } } %>
+  </div>
+<% end %>
+
+<%# Not through Turbo, which refuses to show a page that answers a form without
+    a redirect. %>
+<%= form_with url: import_tokens_path, scope: :import_token, data: { turbo: false } do |form| %>
+  <%= form.label :name, "Program" %>
+  <%= form.text_field :name, required: true, maxlength: ImportToken::NAME_MAX, placeholder: "kb", autocomplete: "off" %>
+  <%= form.label :user_id, "Reader whose books it sends" %>
+  <%= form.select :user_id, options_from_collection_for_select(@users.reject(&:child?), :id, :name, Current.user.id) %>
+  <div class="actions">
+    <%= form.submit "Create token", class: "btn btn--primary" %>
   </div>
 <% end %>
 

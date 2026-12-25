@@ -263,24 +263,8 @@ class Library::Scan
                       drm: drm, drm_checked_at: (Time.current if drm))
     book = book_file.book
     book.update!(category: category) if category.present? && book.category.blank?
-    reconvert(book_file) if book_file.saved_change_to_sha256?
+    Library::Reconversion.call(book_file) if book_file.saved_change_to_sha256?
     Library::Ingest::Result.new(book, book_file, false)
-  end
-
-  # What Folio converted from the old content is out of date: each copy is
-  # made again, and the new one takes its place once it is there
-  # (ConvertBookJob).
-  def reconvert(book_file)
-    return if book_file.drm_protected?
-
-    book = book_file.book
-    formats = book_file.conversions.where(kind: "calibre", status: "completed").distinct.pluck(:target_format)
-    book.book_files.where(source: "converted", format: formats).pluck(:format).each do |format|
-      next if book.conversions.active.exists?(target_format: format)
-
-      conversion = book.conversions.create!(book_file: book_file, target_format: format)
-      ConvertBookJob.perform_later(conversion.id)
-    end
   end
 
   # stat may be nil when the file vanished mid-scan; record the failure

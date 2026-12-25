@@ -78,6 +78,36 @@ RSpec.describe "Device API rate limiting", type: :request do
     end
   end
 
+  describe "books sent by other programs" do
+    def send_as(token)
+      put "/api/v1/library/not-a-key", headers: { "Authorization" => "Bearer #{token}" }
+    end
+
+    it "limits them to 20 a minute per token" do
+      token = create(:import_token).raw_token
+      Rack::Attack::LIBRARY_LIMIT.times { send_as(token) }
+      expect(response).to have_http_status(:unprocessable_content)
+
+      send_as(token)
+      expect(response).to have_http_status(:too_many_requests)
+
+      send_as("another")
+      expect(response).to have_http_status(:unauthorized)
+    end
+
+    it "counts calls without a token by address, and none of them against the devices" do
+      Rack::Attack::LIBRARY_LIMIT.times { put "/api/v1/library/not-a-key" }
+      expect(response).to have_http_status(:unauthorized)
+
+      put "/api/v1/library/not-a-key"
+      expect(response).to have_http_status(:too_many_requests)
+
+      (Rack::Attack::DEVICE_API_LIMIT + 1).times { |n| send_as("unknown-#{n}") }
+      get "/api/v1/queue_version"
+      expect(response).to have_http_status(:unauthorized)
+    end
+  end
+
   describe "the Kindle catalog" do
     let!(:device) { create(:device, catalog_enabled: true) }
     let(:book) { create(:book) }

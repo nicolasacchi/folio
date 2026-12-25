@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_23_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_24_100100) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -101,6 +101,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_23_120000) do
     t.boolean "drm_free_available", default: false, null: false
     t.string "drm_free_hint"
     t.text "note"
+    t.string "import_key"
     t.index "lower(title)", name: "index_books_on_lower_title"
     t.index ["author"], name: "index_books_on_author"
     t.index ["category"], name: "index_books_on_category"
@@ -109,6 +110,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_23_120000) do
     t.index ["external_entry"], name: "index_books_on_external_entry"
     t.index ["fulltext_enabled"], name: "index_books_on_fulltext_enabled"
     t.index ["has_fulltext"], name: "index_books_on_has_fulltext"
+    t.index ["import_key"], name: "index_books_on_import_key", unique: true
     t.index ["public_id"], name: "index_books_on_public_id", unique: true
     t.index ["series"], name: "index_books_on_series"
     t.index ["title"], name: "index_books_on_title"
@@ -231,6 +233,17 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_23_120000) do
     t.index ["path"], name: "index_import_files_on_path", unique: true
     t.index ["sha256"], name: "index_import_files_on_sha256"
     t.index ["status"], name: "index_import_files_on_status"
+  end
+
+  create_table "import_tokens", force: :cascade do |t|
+    t.integer "user_id", null: false
+    t.string "name", null: false
+    t.string "token_digest", null: false
+    t.datetime "last_used_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["token_digest"], name: "index_import_tokens_on_token_digest", unique: true
+    t.index ["user_id"], name: "index_import_tokens_on_user_id"
   end
 
   create_table "kosync_credentials", force: :cascade do |t|
@@ -385,6 +398,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_23_120000) do
   add_foreign_key "device_syncs", "devices"
   add_foreign_key "devices", "users", column: "main_user_id", on_delete: :nullify
   add_foreign_key "import_files", "book_files", on_delete: :nullify
+  add_foreign_key "import_tokens", "users"
   add_foreign_key "kosync_credentials", "users"
   add_foreign_key "kosync_progresses", "kosync_credentials"
   add_foreign_key "reader_positions", "books"

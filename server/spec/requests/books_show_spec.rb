@@ -7,6 +7,16 @@ RSpec.describe "Book detail page", type: :request do
     post session_path, params: { email_address: user.email_address, password: "password" }
   end
 
+  it "says which book another program sent, and that a new version replaces it" do
+    sent = create(:book, import_key: SecureRandom.uuid)
+
+    get book_path(sent)
+    expect(response.body).to include("sent by another program; a new version replaces this one")
+
+    get book_path(create(:book))
+    expect(response.body).not_to include("sent by another program")
+  end
+
   describe "Reading section" do
     let!(:book) { create(:book) }
     let!(:kindle) { create(:device, name: "kindle-pw12") }

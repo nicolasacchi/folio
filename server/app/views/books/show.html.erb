@@ -44,6 +44,9 @@
       <%= link_to "added #{l @book.created_at.to_date, format: :long}",
             root_path(added: @book.created_at.to_date.iso8601),
             title: "Everything added that day" %>
+      <% if @book.import_key? %>
+        · <span class="muted">sent by another program; a new version replaces this one</span>
+      <% end %>
     </p>
 
     <% if @book.external_entry? %>

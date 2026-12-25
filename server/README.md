@@ -56,6 +56,19 @@ with `LIBRARY_ROOT`).
     | sed 's#^/srv/library#/library#' \
     | docker exec -i folio bin/rails library:refresh
   ```
+- **Books from another program** (`Library::Import`): an admin makes a token
+  on the Users page, under "Programs that send books", for the reader whose
+  books the program sends. The program then sends an EPUB to
+  `PUT /api/v1/library/<key>` with `Authorization: Bearer <token>`, where the
+  key is a UUID it keeps for that book. The same key again replaces the
+  book's EPUB, and the Kindle copy, the cover and the search index are made
+  again. The book itself stays, with its reading places, notes and
+  deliveries, and so does each title, author or other field that was changed
+  in Folio since. `?category=fiction/sf` names the shelf of a book that has
+  none, and `kindle=1` also sends the book to the reader's preferred Kindle,
+  or to the only one there is. A token opens nothing else, Folio stores only
+  its digest, and revoking it leaves the books alone. Deleting the book in
+  Folio and sending it again makes a new one.
 - **Conversion** (`ConvertBookJob`): `ebook-convert` on a single-threaded
   `conversion` queue; results are ingested as additional formats of the
   same book. Scans don't auto-convert (that would queue days of CPU for a

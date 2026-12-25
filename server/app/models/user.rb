@@ -24,6 +24,8 @@ class User < ApplicationRecord
   # The books a parent added to this child's catalog or hid from it (see
   # ChildCatalog).
   has_many :child_books, dependent: :delete_all
+  # The programs that send books as this reader.
+  has_many :import_tokens, dependent: :delete_all
   belongs_to :preferred_device, class_name: "Device", optional: true
 
   normalizes :email_address, with: ->(e) { e.strip.downcase }

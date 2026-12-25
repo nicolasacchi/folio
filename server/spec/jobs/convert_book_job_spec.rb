@@ -23,6 +23,47 @@ RSpec.describe ConvertBookJob do
     expect(conversion.error).to eq("disk exploded")
   end
 
+  describe "when the source changes while it is being converted" do
+    let(:content) { "converted text " * 20 }
+
+    before { allow(Calibre).to receive(:extract_cover).and_return(false) }
+
+    # What another program (Library::Import) or a scan does meanwhile.
+    def replace_source = BookFile.find(source.id).update!(sha256: "new")
+
+    it "keeps the finished copy and queues one more conversion, of the new content" do
+      allow(Calibre).to receive(:convert) do |_source, target, **_options|
+        replace_source
+        File.write(target, content)
+      end
+
+      expect { described_class.perform_now(conversion.id) }.to have_enqueued_job(described_class).once
+
+      expect(conversion.reload).to be_completed
+      expect(book.conversions.active.sole)
+        .to have_attributes(book_file: source, target_format: "azw3", source_sha256: "new")
+    end
+
+    it "queues it too when the old content could not be converted" do
+      allow(Calibre).to receive(:convert) do
+        replace_source
+        raise Calibre::Error, "boom"
+      end
+
+      expect { described_class.perform_now(conversion.id) }.to have_enqueued_job(described_class).once
+      expect(conversion.reload).to be_failed
+    end
+
+    it "converts once when the source changed before the conversion started" do
+      allow(Calibre).to receive(:convert) { |_source, target, **_options| File.write(target, content) }
+      conversion
+      replace_source
+
+      expect { described_class.perform_now(conversion.id) }.not_to have_enqueued_job(described_class)
+      expect(conversion.reload).to have_attributes(status: "completed", source_sha256: "new")
+    end
+  end
+
   describe "when an earlier conversion already made that format" do
     let(:content) { "corrected text " * 20 }
 
@@ -136,6 +177,15 @@ RSpec.describe ConvertBookJob do
 
       expect { described_class.perform_now(conversion.id) }
         .to have_enqueued_job(IndexBookJob).with(book.id).on_queue("indexing")
+    end
+
+    it "queues it again when the text file the stored text came from was made anew" do
+      book.update!(fulltext_enabled: true)
+      BookSearch.index_book!(book, fulltext: "already extracted")
+      create(:book_file, :on_disk, book: book, format: "txt", source: "converted", path: "#{book.public_id}/copy.txt")
+      to_text = create(:conversion, book: book, book_file: source, target_format: "txt")
+
+      expect { described_class.perform_now(to_text.id) }.to have_enqueued_job(IndexBookJob).with(book.id)
     end
 
     it "does not queue IndexBookJob for an opted-in book that already has fulltext" do
