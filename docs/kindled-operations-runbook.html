@@ -55,6 +55,7 @@ last and optional.</div>
   <li><a href="#stage-resume">Stage 16: the page from the website (steps R0 to R8)</a></li>
   <li><a href="#stage-children">Stage 17: a child's profile (steps K1 to K5)</a></li>
   <li><a href="#stage-offline">Stage 18: without a network (steps N0 to N10)</a></li>
+  <li><a href="#stage-places">Stage 19: places that stay on their words (steps V0 to V8)</a></li>
   <li><a href="#deploy-rollback">Deploy / upgrade with rollback</a></li>
   <li><a href="#kill-switches">Kill switches without a working GUI</a></li>
   <li><a href="#hardening">Hardening (off by default)</a></li>
@@ -1819,6 +1820,131 @@ xwininfo -root -tree -display :0 | grep -i pillow      # the titles of the Kindl
 0.11.0 with the key runs again. To be sure that nothing waits, look at the bar with a network before you
 go back. The files can be deleted by hand while the daemon is stopped.</p>
 
+<h3 id="stage-places">Stage 19 &mdash; Places that stay on their words</h3>
+<p><strong>Places that stay on their words</strong> (kindled 0.12.0,
+<code>KEEP_PLACES=1</code>, with a Folio of the same day or later): when a book is replaced
+by a new version under the same name, the page, the highlights and the notes of every
+reader move with their words, before the new file is put in place. A highlight whose words
+are gone leaves the Kindle once Folio has it, and Folio keeps it; a page or a note goes to
+the nearest place that did not change. <strong>With <code>KEEP_PLACES=0</code> (the default)
+nothing is asked of Folio and no sidecar is changed: they count in the old text, and after a
+change before them they stand on other words.</strong></p>
+<p><strong>Tried in the emulated Kindle</strong> on 2026-12-25 and 26, with the real daemon
+and Folio, two readers and twelve versions of one book; the sidecar files were written by a
+script, not by a reader application:</p>
+<ul>
+  <li>The page, the highlights (one across two paragraphs) and the notes stood on the same
+  words after every version. A deleted sentence left the Kindle and stayed in Folio, and
+  Folio had nothing twice.</li>
+  <li>Folio cut off during the download, and before it was asked for the places: the old
+  book with its old places until it was back, then everything moved once.</li>
+  <li><code>kill -9</code> after each of the renames: with the old file there, or none, every
+  sidecar had its old bytes and dates again right after the start, also without Folio, and
+  the next pass moved them once; with the new file there they stayed moved.</li>
+  <li>Killed between the old file and the new one (about 1.5&nbsp;s), the book is missing
+  until Folio answers.</li>
+</ul>
+<p><strong>Only the device can tell</strong>, and none of it was run there:</p>
+<ul>
+  <li>whether the reader application takes an <code>.azw3r</code> that kindled wrote, on the
+  second opening too, and one whose last highlight was removed. An <code>.azw3f</code> from
+  kindled it does take (<a href="#stage-resume">stage 16</a>);</li>
+  <li>whether it draws the highlights and notes on those words, and what it writes when the
+  book is closed;</li>
+  <li>what a real power cut leaves: a killed process does not show whether the bytes were on
+  the disk.</li>
+</ul>
+<p>Take each step once, in order, and stop at the first failed check. <strong>Before
+anything:</strong> <code>SDR_PUSH=1</code>, <code>SDR_APPLY=0</code> and
+<code>LIPC=1</code> (without it kindled does not see that a book is open, only that its
+sidecar was written or Folio Home opened it in the last <code>BOOK_IN_USE_SECS</code>), and
+a test book whose text you can change and send again under the same title and author, for
+example a folder of kb with <code>kb ebook &lt;folder&gt;/ --kb &lt;kb&gt; --folio</code>.
+Have a root shell open. The names below are:</p>
+<pre>cd /mnt/us/privatecloud
+S="/mnt/us/documents/PrivateCloud/&lt;stem&gt;.sdr"   # the sidecar beside the book
+P="positions/&lt;book id&gt;"                         # what kindled keeps about it
+grep 'places:' kindled.log | tail
+grep -l '"moving"' positions/*/places.json       # a replacement under way; else nothing</pre>
+<p id="places-back"><strong>Going back, from any step:</strong> <code>KEEP_PLACES=0</code> and
+a daemon restart. What was moved stays, and is right for the file that is there. A
+replacement that was cut short is still put right with the switch off. The sidecar files
+from before the last move are in <code>$P/places.before/&lt;reader id&gt;/</code>
+(<code>book</code> when nobody holds the book). They fit the <em>old text</em> only. To put
+them back: switch off, send the old text again and let it arrive, run <code>./kindled
+stop</code> with the book closed, copy the files over those in <code>$S</code> for the reader
+named as <code>holder</code> in <code>$P/slot.json</code> (or for <code>book</code>), and over
+those in <code>$P/&lt;reader id&gt;/</code> for the others, and start the daemon. For 0.11.1 see
+<a href="#places-switches">below</a>.</p>
+<ol>
+  <li id="places-v0"><strong>V0 &mdash; the binary, switch off.</strong> Deploy the server,
+  install 0.12.0 by <a href="#deploy-rollback">Deploy / upgrade</a> and do not touch the
+  config. <strong>Pass when:</strong> <code>./kindled doctor</code> has <code>places</code>
+  with <code>off (KEEP_PLACES=0)</code>; one pass is clean; a book opens and closes as
+  before. <strong>Back:</strong> <a href="#rollback">Rollback</a>.</li>
+  <li id="places-v1"><strong>V1 &mdash; switch it on.</strong> Add
+  <code>KEEP_PLACES=1</code> and restart the daemon. <strong>Pass when:</strong>
+  <code>./kindled doctor</code> has <code>switch KEEP_PLACES=1</code> and
+  <code>places on</code>, both <code>OK</code>; one pass is clean and no file under
+  <code>/mnt/us/documents/PrivateCloud</code> changed.</li>
+  <li id="places-v2"><strong>V2 &mdash; a book with places.</strong> Send the test book and
+  read it from Folio Home to about the middle. Make four highlights: one near the start, two
+  further on, one across two paragraphs; and a note on the last. Close the book and
+  let a pass finish. Write down the first words of the page and of each highlight.
+  <strong>Pass when:</strong> the book's page in Folio has the four highlights with their
+  words, and the note. The book must have come with 0.12.0: in one that came
+  before, the highlights made before the upgrade stay where they are, for good.</li>
+  <li id="places-v3"><strong>V3 &mdash; the new version.</strong> Insert a paragraph
+  before the second highlight, delete the sentence of the third, and send the book again.
+  Stay on Folio Home, with every book closed for <code>BOOK_IN_USE_SECS</code> (300).
+<pre>ls -l --full-time "$S" "$P"/places.before/*; ls "$P"; ls "$S" | grep bad_file</pre>
+  <strong>Pass when:</strong> the log says <code>has a new version; page, highlights and notes
+  moved with their words in 1 sidecar(s), 1 highlight(s) left out whose words are gone</code>;
+  the files in <code>$S</code> are dated one second after the newest of those in
+  <code>places.before</code>; <code>places.json</code> is gone. After one more pass
+  Folio still has all four highlights, each once.</li>
+  <li id="places-v4"><strong>V4 &mdash; open it. This is the step that decides.</strong> Open
+  the book from Folio Home, look at every place, close it, and do so twice more.
+  <strong>Pass when:</strong> it opens at the words of V2 each time; three highlights stand on
+  exactly their words, and the deleted one is nowhere; the note opens with its text; and
+  <code>$S</code> has no <code>.azw3r.bad_file</code>. <strong>If not:</strong> keep a copy of
+  <code>$S</code> and of <code>places.before</code>, and go back.</li>
+  <li id="places-v5"><strong>V5 &mdash; once more, after the reader application wrote.</strong>
+  Turn some pages, make one more highlight, close the book, let a pass finish, and send a
+  third version with another paragraph near the start. <strong>Pass when:</strong> V3 and V4
+  hold again, for the new highlight as well, and Folio has each highlight once.</li>
+  <li id="places-v6"><strong>V6 &mdash; the last highlight goes.</strong> In a second test book
+  make one highlight and no note, let a pass finish, and send it with that sentence deleted.
+  Open it twice. <strong>Pass when:</strong> it opens at its page both times, takes a new
+  highlight, and Folio has the old one. An <code>.azw3r.bad_file</code> is no failure
+  here: the reader application makes one by itself for a book without highlights
+  (<a href="#stage-resume">stage 16</a>).</li>
+  <li id="places-v7"><strong>V7 &mdash; a book that is open.</strong> Open the test book, send a
+  new version, and wait for a pass with the book still open. <strong>Pass when:</strong>
+  <code>last-sync.txt</code> names it with <code>book_in_use</code> and nothing in
+  <code>$S</code> was changed by kindled; after it was closed for
+  <code>BOOK_IN_USE_SECS</code> the new version comes, with the places on their words. Another
+  book that is open makes it wait as well.</li>
+  <li id="places-v8"><strong>V8 &mdash; two readers, and switching it off.</strong> With
+  <a href="#stage-positions">reader positions</a>: let a second reader open the book from
+  Folio Home, make a highlight and close it, and send a new version. <strong>Pass
+  when:</strong> the log says <code>in 2 sidecar(s)</code> and each reader finds their own page
+  and highlights on their words. Then set <code>KEEP_PLACES=0</code> and restart the daemon:
+  <code>./kindled doctor</code> says <code>off</code> and both still do. Switch it on again if it
+  is to stay, and update the README &ldquo;Verified&rdquo; section and this stage with what
+  was observed, and nothing more.</li>
+</ol>
+<h4 id="places-switches">Switching it off, and rolling back to 0.11.1</h4>
+<p><code>KEEP_PLACES=0</code> and a restart, as <a href="#places-back">above</a>. Before 0.11.1
+make sure that no replacement is under way (the last command above prints nothing): 0.11.1
+does not know the record and would leave the sidecars moved beside the old file. If one is,
+start 0.12.0, go back to Folio Home and let a pass finish. 0.11.1 ignores the key,
+<code>places.json</code>, <code>places.before</code> and <code>places.kept</code>, and reads
+the <code>state.json</code> of 0.12.0; do not restore <code>state.json.prev</code> for this.
+At its next save it drops what 0.12.0 wrote down about the version each highlight counts in:
+when 0.12.0 runs again, highlights and notes older than the book's file stay as they are at
+the next new version, and only the page moves.</p>
+
 <h2 id="deploy-rollback">Deploy / upgrade with rollback</h2>
 <p>Never overwrite the running binary in one step. The new binary is tested
 under a different name, the old one is kept as <code>kindled.prev</code>, and
@@ -1904,6 +2030,9 @@ Wi-Fi, no SSH. What still works?</p>
   <a href="#catalog-switches">Kill switches of the catalog</a>.
   <code>OFFLINE=0</code> (plus a restart) removes only what
   <a href="#stage-offline">stage 18</a> brought.
+  <code>KEEP_PLACES=0</code> (plus a restart) lets a new version of a book come without
+  its places being moved; what was moved stays
+  (<a href="#stage-places">stage 19</a>).
   <code>FULLSCREEN=0</code> (plus a restart) removes only full screen; while it is
   on, the browser has its bars back with the next page under <code>PAUSE</code> and at
   once after <code>kindled stop</code> (<a href="#stage-fullscreen">stage
@@ -2134,7 +2263,9 @@ after the reboot in step 4.</p>
   <code>book_in_use</code> (the book's sidecar changed in the last
   <code>BOOK_IN_USE_SECS</code>, or with reader positions Folio Home opened it
   for a reader within that time; its replacement, restore and removal wait,
-  its reading state is still pushed), <code>clock_skew</code> (the device clock
+  its reading state is still pushed; with
+  <a href="#stage-places"><code>KEEP_PLACES=1</code></a> a replacement also waits
+  while any book is open in the reader), <code>clock_skew</code> (the device clock
   is more than 120 s off the server's: no server reading state is applied),
   <code>unsafe_path</code> and <code>too_large</code> (a sidecar over 20 MiB
   is not uploaded). A skip that is waiting for something retries by itself;
@@ -2300,6 +2431,12 @@ symptoms may have other causes.</p>
   <li><strong>Reading badge reset to 0% after re-delivery</strong> —
     cosmetic; the catalog row was recreated. Position lives in the
     <code>.sdr</code> and restores on open.</li>
+  <li><strong>Page or highlights on other words after a new version</strong> —
+    the <code>.sdr</code> counts in the text it was made in, so a text that
+    changed before them shifts them. <a
+    href="#stage-places"><code>KEEP_PLACES=1</code></a> moves them with their
+    words; with it on, <code>grep 'places:' kindled.log</code> says why a
+    book was replaced without.</li>
   <li><strong>Scanner errors in /var/log/messages</strong>
     (<code>scan_file_err … scan file failed</code>) — normal during the
     delete-first replacement dance (file briefly absent).</li>
