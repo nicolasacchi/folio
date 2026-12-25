@@ -152,6 +152,14 @@ module MobiFixture
     path
   end
 
+  # Makes the first text of the file one nobody here can read (compressed in the
+  # way of dictionaries), with its length still in the header.
+  def make_unreadable(path)
+    bytes = File.binread(path)
+    bytes[bytes[78, 4].unpack1("N"), 2] = [ Library::Mobi::COMPRESSION_HUFF ].pack("n")
+    File.binwrite(path, bytes)
+  end
+
   # The header record of a text. Field offsets count from the start of the
   # record: 36 the version, 0xC0 the record that lists a KF8 text's flows
   # (counted from this header), 0xF2 the flags of the trailing entries.

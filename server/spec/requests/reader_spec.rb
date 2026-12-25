@@ -26,6 +26,45 @@ RSpec.describe "In-browser reader", type: :request do
         expect(response.body).to include(read_book_file_path(book))
       end
 
+      describe "a place saved before the book was replaced" do
+        let(:words) { { "exact" => "The words of “the page”.", "before" => "Before.", "after" => "After.", "toc" => "ch1" } }
+        let(:shell) { Nokogiri::HTML(response.body).at_css("#reader-root") }
+
+        def saved(sha256)
+          create(:reader_position, book: book, user: user, cfi: "epubcfi(/6/2!/4)", cfi_sha256: sha256, context: words, fraction: 0.4)
+          sign_in(user)
+          get read_book_path(book)
+          [ shell["data-reader-cfi-value"], JSON.parse(shell["data-reader-context-value"]), shell["data-reader-fraction-value"] ]
+        end
+
+        it "is handed over by its words, without the cfi that means another place now" do
+          expect(saved("a" * 64)).to eq([ "", words.except("toc"), "0.4" ])
+          expect(shell["data-reader-file-sha256-value"]).to eq(epub_file.reload.sha256)
+        end
+
+        it "keeps its cfi while the file is the same, or nobody noted which one it was" do
+          expect(saved(epub_file.reload.sha256).first).to eq("epubcfi(/6/2!/4)")
+          ReaderPosition.delete_all
+          expect(saved(nil).first).to eq("epubcfi(/6/2!/4)")
+        end
+
+        it "is one of the file the page that saved it showed, whatever the book has by now" do
+          sign_in(user)
+          put read_book_position_path(book), params: { cfi: "epubcfi(/6/2!/4)", cfi_sha256: "a" * 64, fraction: 0.4, percent: 40, context: words }
+          get read_book_path(book)
+
+          expect(response).to have_http_status(:ok)
+          expect(shell["data-reader-cfi-value"]).to eq("")
+        end
+      end
+
+      it "says which version of the book it serves" do
+        sign_in(user)
+        get read_book_file_path(book)
+
+        expect(response.headers["X-File-Sha256"]).to eq(epub_file.reload.sha256)
+      end
+
       it "threads ?raw=1 into the file URL the reader shell fetches" do
         sign_in(user)
         get read_book_path(book, raw: 1)

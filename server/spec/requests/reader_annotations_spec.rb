@@ -271,6 +271,63 @@ RSpec.describe "Reader annotations", type: :request do
     end
   end
 
+  describe "after the book was replaced" do
+    let!(:file) { create(:book_file, :epub_fixture, book: book) }
+    let(:now) { file.reload.sha256 }
+    let(:before_that) { "a" * 64 }
+    let(:web) do
+      post annotations_path(book), params: { kind: "highlight", cfi: "epubcfi(/6/2!/4/2,/1:0,/1:9)", content: "A passage",
+                                             color: "yellow", cfi_sha256: before_that }
+      Annotation.find(response.parsed_body["id"])
+    end
+
+    def listed = get(annotations_path(book), params: { cfi_sha256: now }).then { response.parsed_body }
+
+    before { sign_in(user) }
+
+    it "lists a highlight of the old version without its place, and with it again once it was found" do
+      web
+
+      expect(listed.sole).to include("cfi" => nil, "stale_cfi" => web.cfi, "content" => "A passage")
+
+      patch locate_path(book, web), params: { cfi: "epubcfi(/6/2!/4/8,/1:0,/1:9)", cfi_sha256: now }
+
+      expect(listed).to match([ a_hash_including("id" => web.id, "cfi" => "epubcfi(/6/2!/4/8,/1:0,/1:9)", "stale_cfi" => nil) ])
+    end
+
+    it "makes a new highlight of its own where an old one stood" do
+      web
+      post annotations_path(book), params: { kind: "highlight", cfi: web.cfi, content: "Other words", color: "blue", cfi_sha256: now }
+
+      expect(response).to have_http_status(:created)
+      expect(response.parsed_body).to include("content" => "Other words")
+
+      post annotations_path(book), params: { kind: "highlight", cfi: web.cfi, content: "Other words", color: "blue", cfi_sha256: now }
+      expect(response).to have_http_status(:ok)
+      expect(Annotation.count).to eq(2)
+    end
+
+    it "does not take the place of a page that still shows the old version" do
+      web
+      patch locate_path(book, web), params: { cfi: "epubcfi(/6/2!/4/8,/1:0,/1:9)", cfi_sha256: now }
+
+      patch locate_path(book, web), params: { cfi: web.cfi, cfi_sha256: before_that }
+
+      expect(web.reload).to have_attributes(cfi: "epubcfi(/6/2!/4/8,/1:0,/1:9)", cfi_sha256: now)
+    end
+
+    it "leaves a highlight without a place when another one of the new version is there" do
+      web
+      post annotations_path(book), params: { kind: "highlight", cfi: "epubcfi(/6/2!/4/8,/1:0,/1:9)", content: "A passage",
+                                             color: "pink", cfi_sha256: now }
+
+      patch locate_path(book, web), params: { cfi: "epubcfi(/6/2!/4/8,/1:0,/1:9)", cfi_sha256: now }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body).to include("id" => web.id, "cfi" => nil)
+    end
+  end
+
   describe "PATCH /books/:id/read/annotations/:annotation_id/locate" do
     before { sign_in(user) }
 

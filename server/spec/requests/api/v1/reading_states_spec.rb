@@ -41,6 +41,21 @@ RSpec.describe "API v1 reading states", type: :request do
       expect(response.parsed_body["mtime"]).to eq(stored)
     end
 
+    it "stores which file of the book the offsets count in, gives it back, and forgets it when it is not told" do
+      push = lambda do |**more|
+        put "/api/v1/books/#{book.public_id}/reading_state", params: "sdr-bundle-bytes",
+          headers: headers.merge("X-Sdr-Mtime" => "1752150000", **more)
+        get "/api/v1/books/#{book.public_id}/reading_state", headers: headers
+        response.headers["X-Book-Sha256"]
+      end
+
+      expect(push.call("X-Book-Sha256" => "AB" * 32)).to eq("ab" * 32)
+      expect(book.reading_states.sole.kindle_sha256).to eq("ab" * 32)
+      expect(push.call("X-Book-Sha256" => "../etc/passwd")).to be_nil
+      push.call("X-Book-Sha256" => "ab" * 32)
+      expect(push.call).to be_nil
+    end
+
     it "requires the X-Sdr-Mtime header" do
       put "/api/v1/books/#{book.public_id}/reading_state",
         params: "sdr-bundle-bytes", headers: headers

@@ -4,6 +4,7 @@
 #   <covers_root>/<public_id>.jpg                   covers
 #   <reading_states_root>/<public_id>/device-<device_id>.tar.gz             nobody's bundle
 #   <reading_states_root>/<public_id>/device-<device_id>-user-<id>.tar.gz   a reader's
+#   <root>/../kindle_texts/<public_id>/<sha256>-<half>.gz   texts of replaced versions (Reader::KindleText)
 #
 # Roots default to Rails storage/ and can be moved with LIBRARY_ROOT.
 module Library
@@ -44,6 +45,7 @@ module Library
     FileUtils.rm_rf(root.join(book.public_id))
     FileUtils.rm_f(cover_path(book))
     FileUtils.rm_rf(reading_states_root.join(book.public_id))
+    FileUtils.rm_rf(Reader::KindleText.root.join(book.public_id))
     FileUtils.rm_f(Dir.glob(base_root.join("prepared", "#{book.public_id}.*").to_s))
     FileUtils.rm_f(Dir.glob(base_root.join("ocr", "#{book.public_id}.*").to_s))
     FileUtils.rm_f(Dir.glob(base_root.join("text", "#{book.public_id}.*").to_s))

@@ -28,25 +28,36 @@ class Rack::Attack
   FILE_LIMIT = 1200
   FILE_PERIOD = 1.minute
 
-  # Books sent by other programs (Api::V1::LibraryController): not a device's
-  # traffic, and each is up to 200 MB and a few runs of Calibre, so they have a
-  # small limit of their own, by the token of the program (its digest: the
-  # counters are kept in the cache database).
-  LIBRARY_PREFIX = "/api/v1/library/".freeze
+  # Other programs (Api::V1::LibraryController) are not a device's traffic: they
+  # have limits of their own, by the token of the program (its digest: the
+  # counters are kept in the cache database). A book they send is up to 200 MB
+  # and a few runs of Calibre. What they read is the list of their books every
+  # few minutes, and then the notes of each book where the list shows a change.
+  LIBRARY_PATH = "/api/v1/library".freeze
+  LIBRARY_PREFIX = "#{LIBRARY_PATH}/".freeze
   LIBRARY_LIMIT = 20
+  LIBRARY_READ_LIMIT = 120
   LIBRARY_PERIOD = 1.minute
 
   def self.library_import?(req) = req.put? && req.path.start_with?(LIBRARY_PREFIX)
+  def self.library_read?(req) = req.get? && (req.path == LIBRARY_PATH || req.path.start_with?(LIBRARY_PREFIX))
+
+  def self.program(req)
+    token = req.get_header("HTTP_AUTHORIZATION").to_s[/\ABearer (.+)\z/, 1]
+    token ? Digest::SHA256.hexdigest(token) : req.ip
+  end
 
   throttle("library/imports", limit: LIBRARY_LIMIT, period: LIBRARY_PERIOD) do |req|
-    if library_import?(req)
-      token = req.get_header("HTTP_AUTHORIZATION").to_s[/\ABearer (.+)\z/, 1]
-      token ? Digest::SHA256.hexdigest(token) : req.ip
-    end
+    program(req) if library_import?(req)
+  end
+
+  throttle("library/reads", limit: LIBRARY_READ_LIMIT, period: LIBRARY_PERIOD) do |req|
+    program(req) if library_read?(req)
   end
 
   throttle("device_api/token", limit: DEVICE_API_LIMIT, period: DEVICE_API_PERIOD) do |req|
-    if req.path.start_with?("/api/v1/") && !(req.get? && req.path.match?(FILE_PATH)) && !library_import?(req)
+    if req.path.start_with?("/api/v1/") && !(req.get? && req.path.match?(FILE_PATH)) && !library_import?(req) &&
+        !library_read?(req)
       req.get_header("HTTP_X_API_TOKEN").presence || req.ip
     end
   end

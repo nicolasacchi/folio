@@ -68,6 +68,8 @@ class ConvertBookJob < ApplicationJob
 
       earlier = book.file_for(conversion.target_format)
       if earlier&.source == "converted"
+        Reader::KindleText.keep(earlier, path: earlier.absolute_path, sha256: earlier.sha256,
+                                         counted_in: book.kindle_file&.delivery_sha256)
         earlier.replace_content!(target)
         new_text = conversion.target_format == IndexBookJob::TEXT_SOURCE_PREFERENCE.first
       else

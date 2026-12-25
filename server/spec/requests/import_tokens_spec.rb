@@ -47,6 +47,19 @@ RSpec.describe "Programs that send books", type: :request do
       expect(ImportToken.count).to eq(0)
     end
 
+    it "takes the tokens away from somebody who becomes a child" do
+      elmer = create(:user, email_address: "elmer@example.com", name: "Elmer")
+      raw = create(:import_token, user: elmer).raw_token
+      own = create(:import_token, user: admin)
+
+      patch user_path(elmer), params: { user: { child: "1" } }
+
+      expect(elmer.reload).to be_child
+      expect(ImportToken.all).to eq([ own ])
+      get "/api/v1/library", headers: { "Authorization" => "Bearer #{raw}" }
+      expect(response).to have_http_status(:unauthorized)
+    end
+
     it "wants a name" do
       create_token(name: " ")
 

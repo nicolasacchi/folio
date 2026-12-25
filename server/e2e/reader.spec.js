@@ -95,3 +95,85 @@ test("reflowable book hides the page-mode settings row", async ({ page }) => {
   await page.getByRole("button", { name: "Display settings" }).click()
   await expect(page.locator('[data-reader-target="pageModeRow"]')).toBeHidden()
 })
+
+// -- A book that was replaced since the reader was last in it --------------
+
+// The words on the screen: foliate-js keeps its pages in a closed shadow root,
+// so they are taken from its own account of what is visible.
+const wordsOnScreen = (page) => page.evaluate(() => {
+  const root = document.querySelector("#reader-root")
+  return window.Stimulus.getControllerForElementAndIdentifier(root, "reader").view.lastLocation.range.toString()
+})
+
+const savedPlace = async (page, id) => (await (await page.request.get(`/books/${id}/read/state`)).json()).web
+
+test("a page of a replaced book is found again by its words, and is saved once the reader goes on", async ({ page }) => {
+  await signIn(page)
+  const before = await savedPlace(page, seed.movedId)
+  await openBook(page, seed.movedId)
+
+  expect(await wordsOnScreen(page)).toContain("Beta 6 begins.")
+  await expect(page.locator(".reader-sync-toast")).not.toHaveClass(/is-open/)
+
+  // Longer than the reader waits before it saves a page.
+  await page.waitForTimeout(3000)
+  expect(await savedPlace(page, seed.movedId)).toEqual(before)
+
+  const saving = page.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith("/read/position"))
+  await page.keyboard.press("ArrowRight")
+  await (await saving).response()
+  expect((await savedPlace(page, seed.movedId)).cfi).not.toEqual(before.cfi)
+
+  // From now on it is a place in the new file, and the book opens right there.
+  const words = await wordsOnScreen(page)
+  await openBook(page, seed.movedId)
+  expect(await wordsOnScreen(page)).toBe(words)
+})
+
+test("a page that is gone opens about where it was, says so, and leaves the saved place alone", async ({ page }) => {
+  await signIn(page)
+  const before = await savedPlace(page, seed.shortenedId)
+  await openBook(page, seed.shortenedId)
+
+  await expect(page.locator(".reader-sync-toast")).toContainText("the page you were on is gone")
+  expect(await wordsOnScreen(page)).toMatch(/(Alpha (9|1\d)|Gamma [0-2]) begins/)
+  await page.setViewportSize({ width: 700, height: 1000 }) // laid out again, not turned
+  await page.waitForTimeout(3000)
+  expect(await savedPlace(page, seed.shortenedId)).toEqual(before)
+})
+
+test("a place that names nothing in the file is no error", async ({ page }) => {
+  await signIn(page)
+  await openBook(page, seed.unknownId)
+
+  await expect(page.locator(".reader-empty")).toHaveCount(0)
+  expect(await wordsOnScreen(page)).toContain("Beta 6 begins.")
+})
+
+test("highlights of a replaced book are found again, the web's and the Kindle's, and stay one each", async ({ page }) => {
+  await signIn(page)
+  const file = page.waitForResponse((response) => response.url().endsWith("/read/file"))
+  await openBook(page, seed.movedId)
+  const version = (await file).headers()["x-file-sha256"]
+  const rows = async () => (await page.request.get(`/books/${seed.movedId}/read/annotations?cfi_sha256=${version}`)).json()
+
+  await expect.poll(async () => (await rows()).filter((row) => row.cfi).length).toBe(2)
+  const all = await rows()
+  expect(all).toHaveLength(3)
+  expect(all.filter((row) => row.cfi).map((row) => [ row.source, row.content ]).sort())
+    .toEqual([ [ "sidecar", "Beta 6 begins" ], [ "web", "Beta 6 begins" ] ])
+
+  // The new place holds the very words.
+  const marked = await page.evaluate(async (cfi) => {
+    const view = window.Stimulus.getControllerForElementAndIdentifier(document.querySelector("#reader-root"), "reader").view
+    const { index, anchor } = view.resolveNavigation(cfi)
+    return anchor(await view.book.sections[index].createDocument()).toString()
+  }, all.find((row) => row.source === "web" && row.cfi).cfi)
+  expect(marked).toBe("Beta 6 begins")
+
+  // The one whose words are gone is still in the list, only without a place.
+  await revealChrome(page)
+  await page.getByRole("button", { name: "Highlights and notes" }).click()
+  await expect(page.locator(".reader-annotation-item")).toHaveCount(3)
+  await expect(page.locator(".reader-annotation-item.is-unresolved")).toHaveText(/Words that nobody finds/)
+})

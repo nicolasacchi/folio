@@ -35,6 +35,7 @@ class Api::V1::BookFilesController < Api::V1::BaseController
     # never disagree.
     variant = delivery&.variant || "auto"
     path = file&.delivery_path(variant: variant)
+    sha256 = file&.delivery_sha256(variant: variant)
     if file.nil? || !File.exist?(path)
       return render json: { error: "file not found" }, status: :not_found
     end
@@ -53,12 +54,12 @@ class Api::V1::BookFilesController < Api::V1::BaseController
     elsif ranges&.size == 1
       # Delivered means the last byte was served: a 4 MiB chunk in the
       # middle of a book is not a delivery (and costs no write per chunk).
-      stamp_delivered(delivery) if ranges.first.last == size - 1
+      stamp_delivered(delivery, sha256) if ranges.first.last == size - 1
       send_range(path, ranges.first, size, file.delivery_filename(variant: variant))
     else
       # No Range, a malformed one, or a multi-range request (not supported:
       # served in full, which RFC 9110 allows).
-      stamp_delivered(delivery)
+      stamp_delivered(delivery, sha256)
       send_file path, filename: download_filename(book, file, variant), type: "application/octet-stream",
         disposition: "attachment"
     end
@@ -67,10 +68,10 @@ class Api::V1::BookFilesController < Api::V1::BaseController
   private
 
   # A HEAD serves no bytes and is no delivery.
-  def stamp_delivered(delivery)
+  def stamp_delivered(delivery, sha256)
     return if request.head?
 
-    delivery&.update!(delivered_at: Time.current)
+    delivery&.update!(delivered_at: Time.current, delivered_sha256: sha256)
   end
 
   # The name the manifest advertises for this book on this device

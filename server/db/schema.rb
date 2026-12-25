@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_24_100100) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -32,6 +32,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_24_100100) do
     t.integer "position_start"
     t.integer "position_end"
     t.integer "user_id"
+    t.string "kindle_sha256"
+    t.string "cfi_sha256"
+    t.text "passage"
     t.index ["book_id", "added_at"], name: "index_annotations_on_book_id_and_added_at"
     t.index ["book_id"], name: "index_annotations_on_book_id"
     t.index ["device_id", "fingerprint"], name: "index_annotations_on_device_id_and_fingerprint", unique: true
@@ -156,6 +159,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_24_100100) do
     t.boolean "disambiguated"
     t.string "requested_via"
     t.integer "user_id"
+    t.string "delivered_sha256"
     t.index ["book_id", "device_id"], name: "index_deliveries_on_book_id_and_device_id", unique: true
     t.index ["book_id"], name: "index_deliveries_on_book_id"
     t.index ["device_id", "evict_requested_at"], name: "index_deliveries_on_device_active", where: "removed_at IS NULL"
@@ -286,6 +290,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_24_100100) do
     t.boolean "kindle_exact"
     t.string "kindle_sha256"
     t.datetime "kindle_located_for"
+    t.string "cfi_sha256"
     t.index ["book_id", "user_id", "variant"], name: "index_reader_positions_on_book_id_and_user_id_and_variant", unique: true
     t.index ["book_id"], name: "index_reader_positions_on_book_id"
     t.index ["user_id"], name: "index_reader_positions_on_user_id"
@@ -325,6 +330,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_24_100100) do
     t.integer "size", null: false
     t.datetime "updated_at", null: false
     t.integer "user_id"
+    t.string "kindle_sha256"
     t.index ["book_id", "device_id", "user_id"], name: "index_reading_states_on_book_id_and_device_id_and_user_id", unique: true
     t.index ["book_id", "device_id"], name: "index_reading_states_on_book_id_and_device_id_for_nobody", unique: true, where: "user_id IS NULL"
     t.index ["book_id"], name: "index_reading_states_on_book_id"

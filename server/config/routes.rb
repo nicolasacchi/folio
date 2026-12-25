@@ -152,6 +152,7 @@ Rails.application.routes.draw do
       get "books/:public_id/reading_state", to: "reading_states#show", as: :book_reading_state
       put "books/:public_id/reading_state", to: "reading_states#update"
       get "books/:public_id/resume", to: "resumes#show", as: :book_resume
+      post "books/:public_id/places", to: "places#create", as: :book_places
       post "device/status", to: "device_statuses#create", as: :device_status
       post "removals/:id/ack", to: "removals#ack", as: :ack_removal
       put "clippings", to: "clippings#update", as: :clippings
@@ -159,6 +160,9 @@ Rails.application.routes.draw do
       # A book from another program, under a key of its own (an ImportToken, not
       # a device's token). Any key gets here, so that a bad one is told so.
       put "library/:key", to: "library#update", as: :library_book, format: false, constraints: { key: %r{[^/]+} }
+      # What became of those books: the list, and the reader's notes in one.
+      get "library", to: "library#index", as: :library, format: false
+      get "library/:key/notes", to: "library#notes", as: :library_book_notes, format: false, constraints: { key: %r{[^/]+} }
 
       # The Kindle catalog (per-device switch, see Api::V1::Catalog::BaseController).
       namespace :catalog do

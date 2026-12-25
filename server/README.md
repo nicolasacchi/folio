@@ -66,9 +66,21 @@ with `LIBRARY_ROOT`).
   deliveries, and so does each title, author or other field that was changed
   in Folio since. `?category=fiction/sf` names the shelf of a book that has
   none, and `kindle=1` also sends the book to the reader's preferred Kindle,
-  or to the only one there is. A token opens nothing else, Folio stores only
-  its digest, and revoking it leaves the books alone. Deleting the book in
-  Folio and sending it again makes a new one.
+  or to the only one there is. Deleting the book in Folio and sending it
+  again makes a new one.
+- **Notes for that program** (`Library::Notes`): with the same token,
+  `GET /api/v1/library` lists the books that were sent this way, and
+  `GET /api/v1/library/<key>/notes` gives the highlights and notes the
+  token's reader made in one of them, on the Kindle or on the website: the
+  passage, the words around it, what was typed, when, and how far into the
+  book. The list has a `rev` for each book that changes when its notes may
+  have, so a program can ask for the list often and for the notes seldom
+  (120 requests a minute); an empty `rev` means that Folio cannot tell now.
+  `withheld` has the ids of notes that are still there but not given at the
+  moment: only an id in neither list is of a deleted one. A highlight that belongs to no reader is given
+  only when nobody else reads the book. A token opens nothing else: no other
+  book, no other reader's notes. Folio stores only its digest, and revoking
+  it leaves the books alone.
 - **Conversion** (`ConvertBookJob`): `ebook-convert` on a single-threaded
   `conversion` queue; results are ingested as additional formats of the
   same book. Scans don't auto-convert (that would queue days of CPU for a
@@ -123,6 +135,16 @@ with `LIBRARY_ROOT`).
   numbers only and changes nothing. On the library it was written for, 6
   highlights of 6 are found at 0 bytes from their Kindle position, and going
   by the percentage alone is off by 0.81% of the book at most.
+- **Places in a book that was replaced**: a place counts in one version of the
+  file, and moves to the next one by its words: the same sentence, else the
+  nearest passage that did not change, else as far into the book as before.
+  `Reader::KindleText` keeps the texts of the versions a Kindle may still have,
+  for half a year, under `storage/kindle_texts/` (compressed; none for a book
+  that was never replaced; deleted with the book). A Kindle that
+  gets a new file asks `POST /api/v1/books/:public_id/places` where its page,
+  highlights and notes are in it. On the website a page and the highlights are
+  found again when the book is opened; a page whose words are gone opens about
+  where it was, says so, and is not saved until the reader turns it.
 - **Device API** (`/api/v1`, token per device): manifest with
   reading-state summaries, file download by format, `.sdr` bundle
   GET/PUT with latest-mtime-wins. Consumed by `../kindled`. Only

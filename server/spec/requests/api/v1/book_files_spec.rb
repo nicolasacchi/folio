@@ -73,6 +73,19 @@ RSpec.describe "API v1 book files", type: :request do
       expect(delivery.reload).to be_delivered
     end
 
+    it "remembers which version the Kindle got, until it got another one whole" do
+      get url, headers: headers
+      first = azw3.sha256
+      expect(delivery.reload.delivered_sha256).to eq(first)
+
+      azw3.update!(sha256: "b" * 64)
+      get url, headers: headers.merge("Range" => "bytes=0-1")
+      expect(delivery.reload.delivered_sha256).to eq(first)
+
+      get url, headers: headers.merge("Range" => "bytes=2-")
+      expect(delivery.reload.delivered_sha256).to eq("b" * 64)
+    end
+
     it "answers an unsatisfiable range with 416" do
       get url, headers: headers.merge("Range" => "bytes=#{body.bytesize + 10}-")
 

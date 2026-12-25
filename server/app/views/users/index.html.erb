@@ -98,7 +98,10 @@
 <p class="section-label">Programs that send books</p>
 <p class="muted small">
   A token allows a program to add books to the library, to replace the ones that
-  were sent this way, and to send them to its reader's Kindle; nothing else.
+  were sent this way and to send them to its reader's Kindle. It can also see
+  the list of the books that were sent this way, and read the highlights and
+  notes its reader made in them: nobody else's, and nothing in other books. A
+  child has no token; marking somebody as a child revokes theirs.
 </p>
 
 <% if @new_token %>
@@ -130,7 +133,7 @@
       </span>
     </span>
     <%= button_to "Revoke", import_token_path(token), method: :delete, class: "btn btn--danger",
-          form: { data: { turbo_confirm: "Revoke “#{token.name}”? It cannot send books any more. The ones it sent stay." } } %>
+          form: { data: { turbo_confirm: "Revoke “#{token.name}”? It cannot send books or read notes any more. The books it sent stay." } } %>
   </div>
 <% end %>
 
@@ -139,7 +142,7 @@
 <%= form_with url: import_tokens_path, scope: :import_token, data: { turbo: false } do |form| %>
   <%= form.label :name, "Program" %>
   <%= form.text_field :name, required: true, maxlength: ImportToken::NAME_MAX, placeholder: "kb", autocomplete: "off" %>
-  <%= form.label :user_id, "Reader whose books it sends" %>
+  <%= form.label :user_id, "Reader whose books it sends and whose notes it may read" %>
   <%= form.select :user_id, options_from_collection_for_select(@users.reject(&:child?), :id, :name, Current.user.id) %>
   <div class="actions">
     <%= form.submit "Create token", class: "btn btn--primary" %>

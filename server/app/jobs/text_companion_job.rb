@@ -118,6 +118,11 @@ class TextCompanionJob < ApplicationJob
   # its own, so title/authors/cover have to be passed explicitly rather
   # than carried over from the source file).
   def build_kindle_azw3!(source, book)
+    # First of all: a build that fails forgets the old file, too.
+    if source.text_kindle_path.present? && File.exist?(source.text_kindle_absolute_path)
+      Reader::KindleText.keep(source, path: source.text_kindle_absolute_path, sha256: source.text_kindle_sha256)
+    end
+
     dest = Library::TextCompanion.kindle_path(book)
     staging = Library::TextCompanion.root.join("staging-#{book.public_id}.azw3")
     options = [ "--title", book.title ]

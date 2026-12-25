@@ -6,5 +6,6 @@ class SweepOrphanedArtifactsJob < ApplicationJob
 
   def perform
     Library::StorageGc.sweep!
+    Reader::KindleText.sweep
   end
 end

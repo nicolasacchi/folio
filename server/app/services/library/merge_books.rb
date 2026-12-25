@@ -16,6 +16,8 @@ class Library::MergeBooks
     # by the "source is empty now" cleanup below.
     return [] if source.external_entry?
 
+    [ source, target ].each { |book| settle_places(book) }
+
     moved = []
     source.book_files.each do |file|
       if (kept = target.file_for(file.format))
@@ -49,8 +51,10 @@ class Library::MergeBooks
 
     source.reload
     if source.book_files.none?
-      # Reading history is the owner's long-term record: it follows the book.
+      # Reading history is the owner's long-term record: it follows the book, and
+      # so do the highlights and notes.
       source.reading_samples.update_all(book_id: target.id)
+      source.annotations.update_all(book_id: target.id, updated_at: Time.current)
       move_child_books(source, target)
       source.reload.destroy!
     end
@@ -71,6 +75,18 @@ class Library::MergeBooks
     end
   end
   private_class_method :move_import_key
+
+  # A place in a Kindle file counts in the book's current one when nothing else is
+  # said. That can be another file after the merge, or be gone, so the places say
+  # now which one they mean, and the highlights take their words from it. (Asked
+  # of a fresh book: the merge changes the files of these.)
+  def self.settle_places(book)
+    fresh = Book.find(book.id)
+    file = fresh.kindle_file or return
+
+    Reader::KindleText.settle(fresh, file.delivery_sha256)
+  end
+  private_class_method :settle_places
 
   # What a parent said about the book for each child follows it too. Hidden
   # wins: whichever of the two was hidden from a child, the merged book is.

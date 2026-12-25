@@ -22,6 +22,8 @@ module Reader
     #   :no_reading_state      no physical device has synced a bundle of this
     #                          reader's, or nobody's, for this book
     #   :stale                 basis_state is older than what's now on disk — caller should re-map
+    #   :other_version         the bundle counts in another version of the book: a page of this one
+    #                          next to highlights of that one is a sidecar of neither
     #   :no_position_objects   the latest bundle has no KRDS member with a rewritable position
     #   :oversized_member      a bundle member exceeded MAX_MEMBER_BYTES (see read_bundle)
     Result = Struct.new(:written, :reason, keyword_init: true)
@@ -47,6 +49,9 @@ module Reader
 
       return not_written(:stale) if basis_state && latest.content_mtime > basis_state.content_mtime
 
+      current = book.kindle_file&.delivery_sha256
+      return not_written(:other_version) if latest.kindle_sha256 && latest.kindle_sha256 != current
+
       members = read_bundle(latest.absolute_path)
       write_at = [ Time.now, latest.content_mtime + 1 ].max
       rewritten, changed = rewrite_members(members, offset, write_at)
@@ -54,7 +59,7 @@ module Reader
 
       state = web_state(book, user: latest.user) ||
               ReadingState.new(book: book, device: Device.web_reader!, user: latest.user)
-      state.store!(write_tar_gz(rewritten), content_mtime: write_at)
+      state.store!(write_tar_gz(rewritten), content_mtime: write_at, kindle_sha256: latest.kindle_sha256)
       ParseSidecarJob.perform_later(state.id)
 
       Result.new(written: true, reason: nil)

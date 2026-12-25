@@ -6,6 +6,11 @@
 # Library::SidecarAnnotations), the signed-in user in the web reader. Nobody's
 # (NULL) is a clipping no reader's sidecar has claimed, and every annotation
 # of a sidecar that is nobody's.
+#
+# A place in a book is one in a certain file: position_start and position_end
+# count in the Kindle file +kindle_sha256+ (see Reader::KindleText), and +cfi+
+# in the file +cfi_sha256+ the web reader showed. NULL: the file there is now.
+# +passage+ is the sentence a Kindle's note was typed in, saved from that file.
 class Annotation < ApplicationRecord
   KINDS = %w[highlight note bookmark].freeze
   # Where the row was written from: parsed out of a device's

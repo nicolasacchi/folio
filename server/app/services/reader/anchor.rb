@@ -32,6 +32,9 @@ module Reader
     WINDOW_DRIFT = 10
 
     TAG = /<[^>]*>/m
+    # The tags a line of text ends at. The markup need not have white space
+    # there, and the words on both sides are two words.
+    LINE_END = %r{\A</?(?:p|div|br|h[1-6]|li|dt|dd|blockquote|tr|td|th|pre|section|article|figcaption|hr)\b}i
     ENTITY = /&(?:#(\d{1,7})|#[xX](\h{1,6})|(amp|lt|gt|quot|apos|nbsp));/
     NAMED = { "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => " " }.freeze
     WORD = /[\p{L}\p{M}\p{Nd}]+/
@@ -44,7 +47,8 @@ module Reader
     # the markup of each of its characters in +text_offsets+. +letters+ is
     # its letters and digits only, folded (see .fold) and binary, with the
     # offset of each of its BYTES in +letter_offsets+, so that a search
-    # needs no character counting. Offsets are packed, four bytes each.
+    # needs no character counting. The space between two paragraphs has the
+    # offset of the tag it stands for. Offsets are packed, four bytes each.
     Index = Struct.new(:text, :text_offsets, :letters, :letter_offsets)
 
     module_function
@@ -53,7 +57,11 @@ module Reader
     # byte offset (clamped to EOF; offsets that land inside a tag map to
     # the nearest actual text).
     def snippet_at(book_file, offset, half: nil, radius: 300)
-      index = load_or_build(book_file, half)
+      snippet_in(load_or_build(book_file, half), offset, radius: radius)
+    end
+
+    # The same in an index already at hand.
+    def snippet_in(index, offset, radius: 300)
       text = index.text
       return { before: "", exact: "", after: "" } if text.empty?
 
@@ -105,14 +113,27 @@ module Reader
       # Never reads a DRM-protected file's text: no snippet, no anchor.
       return build("") if book_file.drm_protected?
 
-      path = cache_path(book_file.delivery_sha256, half)
-      read_cache(path) || build(Library::Mobi.raw_text(book_file.delivery_path, half: half)).tap { |index| write_cache(path, index) }
+      sha256 = book_file.delivery_sha256
+      path = book_file.delivery_path
+      entry = cache_path(sha256, half)
+      read_cache(entry) || build(Library::Mobi.raw_text(path, half: half)).tap do |index|
+        # A file is replaced a moment before its row says so. The entry of the
+        # old one must not get the text of the new one, and stay.
+        write_cache(entry, index) if Library.sha256(path) == sha256
+      end
+    end
+
+    # The index of the text of the file +sha256+; the block gives the markup
+    # of that very file when there is no entry for it yet.
+    def cached(sha256, half)
+      path = cache_path(sha256, half)
+      read_cache(path) || build(yield).tap { |index| write_cache(path, index) }
     end
 
     # The number is the shape of the entry; an entry of another shape has
     # another name and is never read.
     def cache_path(sha256, half = nil)
-      CACHE_ROOT.join("#{sha256}-#{half || "opened"}-2.bin")
+      CACHE_ROOT.join("#{sha256}-#{half || "opened"}-3.bin")
     end
 
     # The file is the byte lengths of the index's four parts, four bytes each,
@@ -139,6 +160,13 @@ module Reader
       nil # best-effort — a failed cache write shouldn't break anchoring
     end
 
+    # Removes the entries made a month ago or longer.
+    def forget_unused
+      CACHE_ROOT.glob("*").each { |path| path.delete if path.mtime < 1.month.ago }
+    rescue SystemCallError => error
+      Rails.logger.warn("reader anchor: #{error.message}")
+    end
+
     # -- building the index -----------------------------------------------
 
     # Walks the markup once, token by token, noting where each character and
@@ -156,7 +184,13 @@ module Reader
 
       until scanner.eos?
         at = scanner.pos
-        next if scanner.skip(TAG)
+        if scanner.skip(TAG)
+          if scanner.matched.match?(LINE_END) && !text.empty? && !text.end_with?(" ")
+            text << " "
+            text_offsets << at
+          end
+          next
+        end
 
         if scanner.skip(ENTITY)
           run = decode_entity(scanner)
