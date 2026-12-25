@@ -490,7 +490,7 @@ fn cmd_daemon() -> Result<(), String> {
 fn no_network(config: &Config) -> bool {
     network::enabled(config)
         && home::lipc_gate(config).is_ok()
-        && network::state(config) != network::Network::Online
+        && network::look(config) != network::Network::Online
 }
 
 /// What was done without a network and has not been sent yet: the books sent
@@ -994,7 +994,7 @@ impl Ticker for RealTicker<'_> {
         slept
     }
     fn online(&self) -> bool {
-        let online = network::state(self.config) == network::Network::Online;
+        let online = network::look(self.config) == network::Network::Online;
         self.online.set(online);
         online
     }
@@ -1079,7 +1079,7 @@ fn wait_for_work(
         let mut was_offline = memory.offline;
         let mut back = false;
         let mut returned = || {
-            let online = network::state(config) == network::Network::Online;
+            let online = network::look(config) == network::Network::Online;
             back = online && was_offline && !quiet && (due || began.elapsed().as_secs() >= FLAP_SECS);
             was_offline = !online;
             back
