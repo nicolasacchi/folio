@@ -231,6 +231,7 @@ The daemon reads it when it starts, so restart it after a change.
 | `CATALOG` | `0` | the Folio library inside Folio Home (needs `HOME=1`) |
 | `POSITIONS` | `0` | each reader their own bookmark, highlights and notes (needs `HOME=1`, `LIPC=1` and two or more readers) |
 | `RESUME` | `0` | a book opens [where its reader left it on the website](#the-page-from-the-website) (needs reader positions in force), and a book that is delivered again gets its page, highlights and notes back |
+| `KEEP_PLACES` | `0` | a book that is replaced by a [new version](#a-new-version-of-a-book) keeps its page, highlights and notes on their words (needs a Folio that knows the way, and no other switch) |
 | `FULLSCREEN` | `0` | Folio's pages on the [whole screen](#full-screen), without the browser's bars (needs `HOME=1` and `LIPC=1`) |
 | `FULLSCREEN_LINKS` | none | numbers of `HOME_LINK_` entries, separated by commas, as in `1` or `1,3`: their [sites open in full screen](#sites-in-full-screen), inside a page of kindled's (needs `FULLSCREEN=1`). A number that cannot be used is left out and named by `doctor`; its link stays an ordinary one |
 | `OFFLINE` | `0` | [without a network](#without-a-network) the pages say so, what is done meanwhile is kept and sent later, and the Kindle's airplane mode question does not block the browser (needs `HOME=1` and `LIPC=1`) |
@@ -310,7 +311,8 @@ replacements follow, removals come last.
   time. A book left on one page for longer looks closed.
 
 When Folio replaces a book's file under the same name, the sidecar stays where
-it is and the reader keeps the page. With `LIPC=1` kindled removes the old file
+it is. What it says is a count of bytes, which in a text that changed is another
+sentence: see [below](#a-new-version-of-a-book). With `LIPC=1` kindled removes the old file
 first and gives the firmware a moment to notice; with `LIPC=0` it is one
 rename.
 
@@ -323,13 +325,69 @@ with neither the new file starts at the beginning and the old state is in Folio.
 A name that differs only in upper and lower case is the same file on this
 filesystem: kindled compares inodes, not spellings, and deletes nothing.
 
+### A new version of a book
+
+With `KEEP_PLACES=1` the page, the highlights and the notes stay on their words
+when a book is replaced by another version of it under the same name. kindled asks
+Folio, which has both texts, where each place went, and writes the answer into the
+sidecar beside the book and into those put aside for other readers, before the new
+file is put in place.
+
+| In the book | When its words are gone |
+| --- | --- |
+| the page, and the furthest page read | the nearest place that did not change |
+| a highlight | it leaves the Kindle once Folio has it, and Folio keeps it with its words |
+| a note, a bookmark | the nearest place that did not change |
+
+A note stays with the highlight it was made on. With `SDR_PUSH=0` Folio may not have a
+highlight: then the highlights and notes in that sidecar stay as they are, and only the
+page moves. The same goes for one sidecar that Folio refuses for good, because it no
+longer knows the reader or the bundle is too large; the other readers' move.
+
+- **While a book is open** in the reader the new version waits (`book_in_use`), also
+  when it is another book. So it does when the page changed while Folio was asked, and
+  for a minute after Folio Home opened it. While its places are being moved, Folio Home
+  opens the book for nobody.
+- **When Folio does not answer**, or does not take a highlight that would leave the
+  Kindle, the finished download waits for the next pass. After three such passes the book
+  is replaced and nothing is moved, and when Folio does not know one of the two versions,
+  at once.
+- **Highlights that were not moved** still count in the version they were made in. The
+  Kindle never corrects them, so kindled remembers that, and the next new version finds
+  them by their words again. For books that came before kindled 0.12.0 nobody wrote down
+  which version is meant: highlights and notes older than the book's file stay as they
+  are, for good. The page moves in any case.
+- **A sidecar file that kindled does not understand** stays as it is, with a line in
+  the log.
+- **A power cut** at any moment ends with the old book and its old places, or the new
+  one with all of the new ones. The next pass, the start of the daemon or a tap on the
+  book in Folio Home sees to it, whichever comes first, also without a network. If the
+  book was read in before that, from the Kindle's own library, what is new in it stays,
+  and the files from before are kept in `places.kept/` as well.
+
+The files from before the last move are kept in
+`positions/<book id>/places.before/`, by the reader's id, or `book` when nobody holds
+the book. `positions/<book id>/places.json` is there only while a replacement is under
+way or waits.
+
+A book Folio removed and sends again in a new version has its places moved in the
+same way when `RESUME=1` brings its sidecar back. A new version under a new *name* is
+not moved. Keep `SDR_APPLY=0`: a reading state from another Kindle may count in
+another version.
+
+**Switching it off**: `KEEP_PLACES=0` and a restart. What was moved stays where it is
+and is right for the file that is there. To put a book's old sidecar files back,
+stop kindled with the book closed, and copy them from `places.before` over the ones
+in `<name>.sdr/`; they fit the old version of the text only.
+
 ### Reading state
 
 The Kindle keeps a *sidecar* directory beside each book, `<name>.sdr/`, with the
 page, the highlights and the notes.
 
 - **Sending** (`SDR_PUSH=1`): a sidecar that changed is packed and sent, and
-  counts as sent only when Folio answers with the hash of what it stored.
+  counts as sent only when Folio answers with the hash of what it stored. With it
+  goes the hash of the book's file its places count in, unless they count in several.
   Sidecars over 20 MiB are reported as `too_large`.
 - **Receiving** (`SDR_APPLY=1`): the newest state wins across devices. A newer
   one from Folio is checked and unpacked beside the book after the present
@@ -373,7 +431,7 @@ All below `/mnt/us/privatecloud`:
 | `firmware.accepted` | the [firmware fingerprint](#firmware-fingerprint) |
 | `kindled.log`, `kindled.log.1` | the log, cut at 1 MiB when the daemon starts |
 | `home/` | Folio Home's titles and covers |
-| `positions/` | the [sidecars put aside](#reader-positions) for other readers and, with `RESUME=1`, the [way back](#the-page-from-the-website) from a page of the website |
+| `positions/` | the [sidecars put aside](#reader-positions) for other readers and, with `RESUME=1`, the [way back](#the-page-from-the-website) from a page of the website; with `KEEP_PLACES=1`, the sidecar files from before a [new version](#a-new-version-of-a-book) |
 | `PAUSE` | yours: see [Pausing](#pausing) |
 
 They are rewritten only when something changed, so an idle daemon leaves the
@@ -783,6 +841,7 @@ somebody else's bookmark.
 | The page says | Because |
 | --- | --- |
 | *The bookmark of this book is still being saved. Try again in a moment.* | the reader application is in front, the sidecar was written less than two seconds ago, a pass is packing it, or the book's file is being replaced under a new name |
+| *This book is being updated. Try again in a moment.* | a pass is replacing the book's file at this moment. Under a new file name that lasts for the whole download, which on slow Wi-Fi is minutes: the old sidecar was sent before it and is deleted after it, so what is read in between would be lost. Or a replacement was cut short and its places cannot be put right yet, because the reader application is in front or another kindled is at work. This is said with reader positions off too |
 | *Your bookmark of this book could not be put in place.* | anything else, with the reason in `kindled.log` |
 | the paused page | the `PAUSE` file, or the userstore check |
 
@@ -1230,6 +1289,7 @@ Tests do not say what a Kindle does. This does.
 | a shared book with reader positions; sleep and wake inside a book; switching reader positions off | stage 13, S7 to S9 |
 | a site in full screen: Wi-Fi off, a real finger | stage 15, L4 and L7 |
 | `RESUME=1` without Wi-Fi | stage 16, R6 |
+| `KEEP_PLACES=1`: whether the reader takes an `.azw3r` that kindled wrote, and shows the highlights and notes on their words | not in the runbook yet |
 | a child's profile without a network, and a restart then | stage 17, K4 |
 | `OFFLINE=1`: the bar and *Turn on Wi-Fi*; the sync within seconds of the network's return; the answer to the airplane mode question by kindled itself; hours without a network, asleep and awake | stage 18, N1 to N5 |
 | `OFFLINE=1`: a book sent without a network, over a restart of the Kindle; the chosen reader after one | stage 18, N6 and N7 |

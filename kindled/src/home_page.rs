@@ -205,10 +205,13 @@ pub enum Notice {
     /// Going back from the website's page did not work, or came too late.
     /// Nothing was changed and nothing was opened.
     NoBack,
+    /// The book was not opened because its file is being replaced, or such a
+    /// replacement was cut short and cannot be put right at this moment.
+    Updating,
 }
 
 impl Notice {
-    pub const ALL: [Notice; 15] = [
+    pub const ALL: [Notice; 16] = [
         Notice::Sync,
         Notice::Busy,
         Notice::Paused,
@@ -224,6 +227,7 @@ impl Notice {
         Notice::WrongCode,
         Notice::NoResume,
         Notice::NoBack,
+        Notice::Updating,
     ];
 
     pub fn code(self) -> &'static str {
@@ -243,6 +247,7 @@ impl Notice {
             Notice::WrongCode => "wrongcode",
             Notice::NoResume => "noresume",
             Notice::NoBack => "noback",
+            Notice::Updating => "updating",
         }
     }
 
@@ -293,6 +298,11 @@ impl Notice {
             Notice::NoBack => Some((
                 "Could not go back to the old page.",
                 "That works for 24 hours. The book is as it was.",
+                "OK",
+            )),
+            Notice::Updating => Some((
+                "This book is being updated.",
+                "Try again in a moment.",
                 "OK",
             )),
             Notice::Sync | Notice::Paused | Notice::NoLipc | Notice::Frozen => None,
@@ -5283,7 +5293,7 @@ mod tests {
         for bad in ["", "OPENING", "opening ", "<script>", "sync&x=1", "../x"] {
             assert_eq!(Notice::from_code(bad), None, "{bad:?}");
         }
-        assert_eq!(Notice::ALL.len(), 15);
+        assert_eq!(Notice::ALL.len(), 16);
         // A successful open has no answer: the old code is just a plain page.
         assert_eq!(Notice::from_code("opening"), None);
         let mut m = model(vec![book("a", "A", Some(5))]);

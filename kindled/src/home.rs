@@ -2123,15 +2123,30 @@ fn openable(ctx: &Ctx, id: &str) -> Result<BookState, Notice> {
 /// first, and a book whose sidecar cannot be swapped is not opened. Where the
 /// website has a later page the book is put there, or the reader is asked
 /// (`page_for`); a page that cannot be set opens nothing either.
+///
+/// Whatever the switches say, a book whose file a pass is replacing at this
+/// moment does not open, nor one whose places in the text are not put right
+/// after a replacement that was cut short (`places::ready`, which does it now
+/// when it can).
 fn open_book(ctx: &Ctx, form: &Form) -> Opening {
     let config = &ctx.config;
     let Some(id) = form.get("id").filter(|id| home_page::valid_id(id)) else {
         return Opening::No(Notice::Unknown);
     };
+    // Said first and looked for second: a pass does it the other way round, so
+    // one of the two gives way.
+    let announced = crate::sync::announce_opening(id);
+    if crate::sync::being_replaced(id) {
+        return Opening::No(Notice::Updating);
+    }
     let mut book = match openable(ctx, id) {
         Ok(book) => book,
         Err(notice) => return Opening::No(notice),
     };
+    let own_pass = PASS_RUNNING.load(Ordering::SeqCst);
+    if !crate::sync::places::ready(config, &ctx.swap, &|| halted(ctx), own_pass, id) {
+        return Opening::No(Notice::Updating);
+    }
     if ask_folio(ctx, form, id) {
         // Everything is looked at again after the wait. A pass that has just
         // replaced or removed the file has not necessarily said so in the
@@ -2170,6 +2185,7 @@ fn open_book(ctx: &Ctx, form: &Form) -> Opening {
         home_watch::disarm("the Kindle did not accept the book");
         return Opening::No(Notice::Failed);
     }
+    announced.accepted();
     Opening::Opened
 }
 
@@ -3334,6 +3350,7 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_file(self.root.with_extension("sdr-lock"));
+            let _ = fs::remove_file(self.root.with_extension("pass-lock"));
             let _ = fs::remove_dir_all(&self.root);
         }
     }
@@ -3348,6 +3365,7 @@ mod tests {
     fn swap_options(root: &Path) -> SwapOptions {
         SwapOptions {
             lock_paths: vec![root.with_extension("sdr-lock")],
+            pass_lock_paths: vec![root.with_extension("pass-lock")],
             foreground: Some(Arc::new(|| Some(lipc::APP_BROWSER.to_string()))),
             ..SwapOptions::real()
         }
@@ -7316,6 +7334,60 @@ mod tests {
         assert_eq!(tree(&fixture.root), settled);
         assert!(!signals::wake_pending());
         home_cache::forget_chosen_reader();
+    }
+
+    #[test]
+    fn a_book_a_pass_is_replacing_does_not_open_whoever_holds_it_and_whatever_is_switched_on() {
+        for (case, positions) in [("no-positions", false), ("its-holder", true)] {
+            let mut fixture = Fixture::new(&format!("replaced-{case}"));
+            nicolas_book(&mut fixture, positions);
+            if positions {
+                // His already: the swap has nothing to do and asks nobody.
+                assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+            }
+            let before = spawns();
+            let mark = crate::sync::mark_in_test("n1");
+            let target = location(&open(&fixture, "n1"));
+            assert_eq!(target, format!("/{TOKEN}/home?v=home&p=2&n=updating"), "{case}");
+            assert_opened_nothing(before);
+            let said = page(&fixture, "/home?n=updating");
+            assert!(said.contains("<b>This book is being updated.</b>"), "{said}");
+            drop(mark);
+            assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_book_whose_replacement_was_cut_short_opens_once_its_places_are_put_right() {
+        let mut fixture = Fixture::new("replaced-cut");
+        nicolas_book(&mut fixture, false);
+        let kept = positions::book_dir(&fixture.ctx.config, "n1").unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        let record = kept.join("places.json");
+        let plan = format!(
+            r#"{{"version":1,"moving":{{"book":"Wharf.azw3","to":"{}","files":[]}}}}"#,
+            "0".repeat(64)
+        );
+        fs::write(&record, plan).unwrap();
+
+        // It cannot be done while the reader application is in front.
+        fixture.ctx.swap.foreground = Some(Arc::new(|| Some(lipc::APP_READER.to_string())));
+        let before = spawns();
+        let target = location(&open(&fixture, "n1"));
+        assert_eq!(target, format!("/{TOKEN}/home?v=home&p=2&n=updating"));
+        assert_opened_nothing(before);
+        // Nor while another kindled is at work.
+        fixture.ctx.swap = swap_options(&fixture.root);
+        let other = lock::acquire(&fixture.ctx.swap.pass_lock_paths);
+        assert!(matches!(other, lock::PassLock::Held(_)));
+        let target = location(&open(&fixture, "n1"));
+        assert_eq!(target, format!("/{TOKEN}/home?v=home&p=2&n=updating"));
+        drop(other);
+
+        // The next tap does it and opens the book, also one of before.
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
+        assert!(!fs::read_to_string(&record).unwrap().contains("moving"));
+        assert_eq!(location(&open(&fixture, "n1")), format!("/{TOKEN}/home"));
     }
 
     #[test]

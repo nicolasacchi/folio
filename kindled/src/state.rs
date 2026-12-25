@@ -65,6 +65,37 @@ pub struct BookState {
     /// Left out of the file when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, Marks>,
+    /// The sidecars whose page does not count in the file with `sha256`, by
+    /// their newest content mtime: the sha256 of the file it does count in.
+    /// Such a one was not moved when the book was replaced; the reader
+    /// application writes it anew, at another time, once the book is opened.
+    /// An empty one is not known.
+    /// Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texts: BTreeMap<u64, String>,
+    /// When the file with `sha256` came (unix milliseconds): annotations made
+    /// since count in it. 0: not written down, the file's own dates say it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub came: i64,
+    /// Which file the annotations made before that count in, by reader (empty:
+    /// the sidecar nobody holds), the earliest first. The reader application
+    /// keeps their offsets for good, whatever file it opens the sidecar with.
+    /// Annotations of which nothing here says it count in an unknown one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<String, Vec<Era>>,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+/// Annotations by the time they were made.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Era {
+    /// Those made before this (unix milliseconds) and in no earlier era ...
+    pub before: i64,
+    /// ... count in the file with this sha256; empty: not known.
+    pub text: String,
 }
 
 /// The sync marks of one sidecar: what of it reached the server, what came
@@ -84,6 +115,12 @@ pub struct Marks {
 }
 
 impl BookState {
+    /// The file (its sha256) that the page in a sidecar with this newest content
+    /// mtime counts in.
+    pub fn text_of(&self, sdr_mtime: u64) -> &str {
+        self.texts.get(&sdr_mtime).unwrap_or(&self.sha256)
+    }
+
     /// The marks of the live sidecar.
     pub fn marks(&self) -> Marks {
         Marks {

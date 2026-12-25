@@ -3,7 +3,7 @@
 //! archives of that directory, exchanged with the server.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -74,6 +74,28 @@ fn latest_mtime_at(dir: &Path, depth: usize) -> Option<u64> {
 /// book, some seconds after the file arrives, before anybody has opened it.
 pub fn is_empty_dir(path: &Path) -> bool {
     is_real_dir(path) && has_content(path).is_ok_and(|content| !content)
+}
+
+/// Writes the file `target` in one step: its bytes lie complete, on disk and
+/// dated under [`PART_FILE`] beside it before one rename puts them in its
+/// place. A cut leaves the old file or the new one, never a part of it.
+pub fn replace_file(target: &Path, bytes: &[u8], date: Option<SystemTime>) -> io::Result<()> {
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let part = dir.join(PART_FILE);
+    let write = || {
+        let mut file = state::create_nofollow(&part)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if let Some(date) = date {
+            // After the bytes: a later flush of them would move it again.
+            state::set_file_time(&file, date)?;
+        }
+        drop(file);
+        state::rename_beside(&part, target)
+    };
+    write().inspect_err(|_| clear_part(dir))?;
+    sync_dir(dir);
+    Ok(())
 }
 
 /// Is there anything in the directory `dir`, a [`PART_FILE`] apart?
@@ -495,7 +517,7 @@ fn sync_tree(dir: &Path) -> io::Result<()> {
 
 /// The names in `dir`. Not every filesystem can do this for a directory, and
 /// one that cannot writes them with the files.
-fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
 }
 

@@ -104,6 +104,13 @@ pub struct Config {
     /// default off). The first needs reader positions in force. See resume.rs.
     pub resume: bool,
 
+    // ---- A new version of a book -----------------------------------------
+    /// A book that is replaced by another version keeps its page, underlines
+    /// and notes on their words (`KEEP_PLACES`, default off; needs nothing
+    /// else on this side, and a Folio that knows the way). See
+    /// places.rs.
+    pub keep_places: bool,
+
     // ---- Full screen (0.8.0) ---------------------------------------------
     /// Folio's pages fill the whole screen (`FULLSCREEN`, default off; needs
     /// `HOME=1` and `LIPC=1`). See screen.rs.
@@ -306,6 +313,7 @@ impl Config {
             catalog: false,
             positions: false,
             resume: false,
+            keep_places: false,
             fullscreen: false,
             x_socket: PathBuf::from(crate::screen::SOCKET),
             offline: false,
@@ -396,6 +404,7 @@ impl Config {
         config.catalog = values.get("CATALOG").is_some_and(|s| is_enabled(s));
         config.positions = values.get("POSITIONS").is_some_and(|s| is_enabled(s));
         config.resume = values.get("RESUME").is_some_and(|s| is_enabled(s));
+        config.keep_places = values.get("KEEP_PLACES").is_some_and(|s| is_enabled(s));
         config.fullscreen = values.get("FULLSCREEN").is_some_and(|s| is_enabled(s));
         config.offline = values.get("OFFLINE").is_some_and(|s| is_enabled(s));
         if let Some(value) = values.get("HOME_PORT") {
@@ -490,6 +499,9 @@ fn initial_body(server_url: &str, api_token: &str) -> String {
          # Resume: a book opens where its reader left it on the website (needs POSITIONS=1), and a book that\n\
          # is delivered again gets its page, highlights and notes back; see README.\n\
          # RESUME=0\n\
+         # Keep places: when a book is replaced by a new version of it, the page, the highlights and the notes\n\
+         # move with their words, for every reader (see README).\n\
+         # KEEP_PLACES=0\n\
          # Full screen: Folio's pages fill the whole screen of the Kindle (needs HOME=1 and LIPC=1; see README).\n\
          # FULLSCREEN=0\n\
          # The numbers of the links above (1,2) that are shown in full screen too, under a header of Folio's\n\
@@ -1206,6 +1218,13 @@ mod tests {
         let body = initial_body("http://h:1", "tok");
         assert!(body.lines().any(|l| l == "# RESUME=0"));
         assert!(!body.lines().any(|l| l.starts_with("RESUME=")));
+    }
+
+    #[test]
+    fn keep_places_is_off_by_default_and_needs_no_other_switch() {
+        assert!(!load_text("places-default", "RESUME=1").keep_places);
+        assert!(load_text("places-on", "KEEP_PLACES=1").keep_places);
+        assert!(!load_text("places-off", "KEEP_PLACES=0").keep_places);
     }
 
     #[test]

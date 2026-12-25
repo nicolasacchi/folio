@@ -401,6 +401,13 @@ fn cmd_daemon() -> Result<(), String> {
         // Without a network nothing is tried, so nothing fails either. The
         // pass runs as soon as the network is back.
         if no_network(&config) {
+            // No pass, but a replacement that was cut short is put right all
+            // the same: it needs nobody.
+            if !standing_still() {
+                let foreground = |bound| lipc::active_app_within(&config, bound);
+                let (pass, sdr) = (lock::default_paths(), lock::sdr_paths());
+                sync::places::recover_now(&config, &pass, &sdr, &standing_still, &foreground);
+            }
             if !memory.owed {
                 logln!("network: there is none; the next sync runs when it is back");
             }

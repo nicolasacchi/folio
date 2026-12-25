@@ -42,6 +42,10 @@
 //! (`restore_plan`): every reader's own while reader positions are in force.
 //! That only fills empty places, so it does not need `SDR_APPLY`, which
 //! replaces what is there.
+//!
+//! With `KEEP_PLACES=1` a book that is replaced by another version takes its
+//! page, underlines and notes to the same words in the new file, in the same
+//! gap between the download and the placing (places.rs).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -62,6 +66,9 @@ use crate::state::{BookState, Marks, State};
 use sha2::Digest;
 
 use crate::{lastsync, lipc, positions, sdr, signals};
+
+#[path = "places.rs"]
+pub(crate) mod places;
 
 /// `sdr::unpack` scratch directories older than this were left behind by a
 /// killed process and get swept at the start of a pass.
@@ -567,6 +574,8 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
     };
 
     let started = Instant::now();
+    let halt = Halt::new(config, options);
+    places::take_back_all(config, &halt);
     let client = Client::new(config);
     let manifest = client.manifest()?;
     let (mut state, loaded_clean) = State::load_checked(&config.state_file);
@@ -574,7 +583,6 @@ fn run_pass(config: &Config, options: &PassOptions) -> Result<SyncReport, ApiErr
     // was missing or corrupt), which forces the first save.
     let mut saved = loaded_clean.then(|| state.clone());
     let mut report = SyncReport::default();
-    let halt = Halt::new(config, options);
 
     migrate_legacy_fingerprint(config, &mut state, options.firmware.as_deref());
     let (mode, mut record_firmware) = decide_mode(config, &manifest, &state, options.firmware.as_deref());
@@ -875,6 +883,11 @@ fn run_actions(
     if halt.now() {
         return Ok(());
     }
+    // A replacement an earlier pass did not finish: what of it is on the disk
+    // has to be known before any sidecar is sent or any book touched.
+    let unfinished = places::settle(config, halt, state);
+    save_tracked(config, record, state, saved)?;
+    unfinished.saved(config);
     let swept = sdr::sweep_stale_scratch(&config.document_dir, SCRATCH_MAX_AGE);
     if swept > 0 {
         logln!("removed {swept} stale sidecar scratch dir(s)");
@@ -925,7 +938,7 @@ fn run_actions(
         report.adopted += u32::from(apply_readoption(state, &orphan_id, &item_id));
     }
 
-    let clashes = collisions(config, manifest, state);
+    let mut clashes = collisions(config, manifest, state);
     for &index in &clashes.items {
         let item = &manifest.items[index];
         logln!(
@@ -941,6 +954,20 @@ fn run_actions(
             removal.filename
         );
         report.skip(&removal.id, Skip::FilenameCollision);
+    }
+
+    // A book whose unfinished replacement has to wait is left alone too.
+    for (index, item) in manifest.items.iter().enumerate() {
+        if unfinished.waits.contains(&item.id) {
+            clashes.items.insert(index);
+            report.skip(&item.id, Skip::BookInUse);
+        }
+    }
+    for (index, removal) in manifest.removals.iter().enumerate() {
+        if unfinished.waits.contains(&removal.id) {
+            clashes.removals.insert(index);
+            report.skip(&removal.id, Skip::BookInUse);
+        }
     }
 
     // Reader positions in force: every owned book gets its slot now, so
@@ -1003,6 +1030,7 @@ fn run_actions(
         }
         let sdr_before = state.books.get(&item.id).map(|book| sdr::sdr_dir_for(&book.path));
         let readers = manifest.readers.as_slice();
+        let downloaded = report.downloaded;
         let result = place_item(config, client, halt, state, item, readers, report).and_then(|placed| {
             if !placed {
                 return Ok(());
@@ -1025,6 +1053,11 @@ fn run_actions(
         // Persist after every item that changed something; the Kindle may
         // sleep or lose wifi.
         save_tracked(config, record, state, saved)?;
+        if report.downloaded != downloaded {
+            #[cfg(test)]
+            places::cut::here();
+            places::finished(config, state, &item.id);
+        }
     }
 
     for (index, removal) in manifest.removals.iter().enumerate() {
@@ -1415,10 +1448,10 @@ fn pack_sidecar(
     Ok(Packed::Bundle(bundle))
 }
 
-/// Uploads `sdr_dir` when it holds reading state newer than both of its
-/// watermarks (`marks`) — the last chance before the sidecar is deleted.
-/// Returns the pushed mtime, or `None` when there was nothing to push (or
-/// SDR_PUSH is off).
+/// Uploads `sdr_dir`, a sidecar of `book`, when it holds reading state newer
+/// than both of its watermarks (`marks`) — the last chance before the sidecar
+/// is deleted. Returns the pushed mtime, or `None` when there was nothing to
+/// push (or SDR_PUSH is off).
 ///
 /// A 404 means the server no longer knows this book/delivery, and its own
 /// 422 "unknown reader" that it no longer knows the reader the sidecar
@@ -1431,12 +1464,14 @@ fn pack_sidecar(
 /// including a sidecar over the bundle cap, one that changed while it was
 /// being packed and one that changed hands meanwhile: the retry comes next
 /// pass.
+#[allow(clippy::too_many_arguments)]
 fn push_before_discard(
     config: &Config,
     client: &Client,
     halt: &Halt,
     book_id: &str,
     sdr_dir: &Path,
+    book: &BookState,
     marks: &Marks,
     whose: Whose,
 ) -> Result<Option<u64>, ApiError> {
@@ -1471,7 +1506,8 @@ fn push_before_discard(
             ))))
         }
     };
-    match client.push_reading_state(book_id, &bundle, local, whose.reader()) {
+    let text = places::upload_text(config, book_id, book, sdr_dir, local, whose.reader());
+    match client.push_reading_state(book_id, &bundle, local, whose.reader(), &text) {
         Ok(()) => Ok(Some(local)),
         Err(error) if error.is_not_found() => {
             logln!(
@@ -1512,7 +1548,7 @@ fn push_all_before_discard(
 ) -> (u32, Result<(), ApiError>) {
     let mut pushed = 0;
     let live = Whose::Live(seen.holder.as_deref());
-    match push_before_discard(config, client, halt, book_id, sdr_dir, &book.marks(), live) {
+    match push_before_discard(config, client, halt, book_id, sdr_dir, book, &book.marks(), live) {
         Ok(Some(mtime)) => {
             book.pushed_sdr_mtime = mtime;
             pushed += 1;
@@ -1526,7 +1562,7 @@ fn push_all_before_discard(
         };
         let marks = book.slots.get(reader).copied().unwrap_or_default();
         let aside = Whose::Aside(reader);
-        match push_before_discard(config, client, halt, book_id, &dir, &marks, aside) {
+        match push_before_discard(config, client, halt, book_id, &dir, book, &marks, aside) {
             Ok(Some(mtime)) => {
                 book.slots.entry(reader.clone()).or_default().pushed_sdr_mtime = mtime;
                 pushed += 1;
@@ -1863,6 +1899,7 @@ pub fn features(config: &Config) -> serde_json::Value {
         "catalog": config.catalog,
         "positions": config.positions,
         "resume": config.resume,
+        "keep_places": config.keep_places,
         "fullscreen": config.fullscreen,
     })
 }
@@ -1878,7 +1915,9 @@ pub static DL_ID_HASH: AtomicU64 = AtomicU64::new(0);
 /// along to the new name, or kept. Folio Home
 /// reads it under the sidecar lock and opens no such book
 /// (`positions::hold`): a sidecar swapped in meanwhile would be left behind
-/// under the old name. `DL_ID_HASH` cannot say this: it is set only around
+/// under the old name. With `KEEP_PLACES=1` it is set as well while a book is
+/// replaced under its own name, from before its places move until the state has
+/// the new file. `DL_ID_HASH` cannot say this: it is set only around
 /// the download itself, and for every download.
 ///
 /// The mark is this process's: a pass run by hand (`kindled sync`) beside
@@ -1887,13 +1926,14 @@ pub static DL_ID_HASH: AtomicU64 = AtomicU64::new(0);
 /// book to its new name instead of being left behind.
 static REPLACING_ID_HASH: AtomicU64 = AtomicU64::new(0);
 
-/// Is a pass of this process replacing book `id` under another file name?
+/// Is a pass of this process replacing book `id` under another file name, or
+/// with its places moved (`KEEP_PLACES=1`)?
 pub fn being_replaced(id: &str) -> bool {
     REPLACING_ID_HASH.load(AtomicOrdering::SeqCst) == id_hash(id)
 }
 
 /// Keeps [`REPLACING_ID_HASH`] at one book for as long as it lives.
-struct Replacing;
+pub(crate) struct Replacing;
 
 impl Replacing {
     fn of(id: &str) -> Replacing {
@@ -1910,6 +1950,103 @@ impl Drop for Replacing {
 
 #[cfg(test)]
 static DL_MARK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The mark, for a test of Folio Home: no pass of another test changes it as
+/// long as both live.
+#[cfg(test)]
+pub(crate) fn mark_in_test(id: &str) -> (Replacing, std::sync::MutexGuard<'static, ()>) {
+    let alone = DL_MARK_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    (Replacing::of(id), alone)
+}
+
+/// The book Folio Home of this process is opening, or opened a moment ago: the
+/// other half of [`REPLACING_ID_HASH`]. A tap says so before it looks for that
+/// mark, and a replacement looks here after it has set it, so that never both
+/// go ahead. Until the reader application is in front nothing else tells that a
+/// book is about to be read: its sidecar is old, and a reader who holds it
+/// already leaves no trace under `positions`.
+struct Tap {
+    /// [`id_hash`] of the book, 0 for none.
+    id: AtomicU64,
+    /// When the Kindle took the launch ([`uptime`]); [`OPENING`] before that.
+    since: AtomicU64,
+}
+
+const OPENING: u64 = u64::MAX;
+/// By then the reader application is in front, or the launch came to nothing.
+const LAUNCH_SECS: u64 = 60;
+
+impl Tap {
+    const fn none() -> Tap {
+        Tap { id: AtomicU64::new(0), since: AtomicU64::new(0) }
+    }
+}
+
+#[cfg(not(test))]
+static TAP: Tap = Tap::none();
+// The tests of Folio Home and of the passes run side by side in one process.
+#[cfg(test)]
+thread_local! {
+    static TAP: Tap = const { Tap::none() };
+}
+
+#[cfg(not(test))]
+fn tap<T>(look: impl FnOnce(&Tap) -> T) -> T {
+    look(&TAP)
+}
+
+#[cfg(test)]
+fn tap<T>(look: impl FnOnce(&Tap) -> T) -> T {
+    TAP.with(look)
+}
+
+/// Seconds that no change of the clock touches.
+fn uptime() -> u64 {
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Keeps the mark of a tap; without [`Announced::accepted`] it goes with this.
+pub struct Announced {
+    accepted: bool,
+}
+
+/// Folio Home is about to open book `id`. To be said before
+/// [`being_replaced`] is asked.
+pub fn announce_opening(id: &str) -> Announced {
+    tap(|tap| {
+        tap.since.store(OPENING, AtomicOrdering::SeqCst);
+        tap.id.store(id_hash(id), AtomicOrdering::SeqCst);
+    });
+    Announced { accepted: false }
+}
+
+impl Announced {
+    /// The Kindle took the launch.
+    pub fn accepted(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for Announced {
+    fn drop(&mut self) {
+        tap(|tap| {
+            if self.accepted {
+                tap.since.store(uptime(), AtomicOrdering::SeqCst);
+            } else {
+                tap.id.store(0, AtomicOrdering::SeqCst);
+            }
+        });
+    }
+}
+
+fn being_opened(id: &str) -> bool {
+    tap(|tap| {
+        let since = tap.since.load(AtomicOrdering::SeqCst);
+        tap.id.load(AtomicOrdering::SeqCst) == id_hash(id)
+            && (since == OPENING || uptime().saturating_sub(since) < LAUNCH_SECS)
+    })
+}
 
 /// FNV-1a 64 of a book id (never 0).
 pub fn id_hash(id: &str) -> u64 {
@@ -2188,14 +2325,17 @@ fn place_item(
                 destination.display(),
                 item.title
             );
-            state.books.insert(
-                item.id.clone(),
-                BookState {
-                    path: destination,
-                    sha256: item.sha256.clone(),
-                    ..book_state.unwrap_or_default()
-                },
-            );
+            let known = book_state.unwrap_or_else(|| BookState {
+                // Nothing says that its sidecar is about anything else.
+                sha256: item.sha256.clone(),
+                ..BookState::default()
+            });
+            let kept = places::leave(config, &item.id, &known, &destination, &item.sha256);
+            let mut book = BookState { sha256: item.sha256.clone(), ..known };
+            let came = places::arrived(&destination).unwrap_or(0);
+            kept.versions.enter(&mut book, &item.sha256, came);
+            book.path = destination;
+            state.books.insert(item.id.clone(), book);
             report.adopted += 1;
             Ok(true)
         }
@@ -2487,7 +2627,7 @@ fn restore_sidecars(
     book: &mut BookState,
     report: &mut SyncReport,
 ) -> Result<(), ApiError> {
-    let mut fetched: Vec<(Restore, Vec<u8>)> = Vec::new();
+    let mut fetched: Vec<(Restore, api::Bundle)> = Vec::new();
     for wanted in restore_plan(config, readers, item, previous, destination) {
         if halt.now() {
             return Err(ApiError::Interrupted);
@@ -2518,10 +2658,17 @@ fn restore_sidecars(
         book.follow_holder(seen.holder.as_deref(), seen.first.as_deref());
     }
     for (wanted, bundle) in &fetched {
-        if !place_restore(config, halt, item, destination, wanted, bundle)? {
+        if !place_restore(config, halt, item, destination, wanted, &bundle.bytes)? {
             continue;
         }
+        // It may be of an earlier version of the book than the one that comes.
         let whose = wanted.reader.as_deref();
+        let text = bundle.text.clone().unwrap_or_default();
+        if config.keep_places && !text.is_empty() {
+            places::came_back(config, &item.id, whose, wanted.mtime, &text)?;
+        }
+        places::notes_from(book, whose, &text);
+        book.texts.insert(wanted.mtime, text);
         logln!(
             "{:?} gets its reading state{} back before the book is placed",
             item.title,
@@ -2545,7 +2692,7 @@ fn fetch_restore(
     client: &Client,
     item: &ManifestItem,
     wanted: &Restore,
-) -> Result<Option<Vec<u8>>, ApiError> {
+) -> Result<Option<api::Bundle>, ApiError> {
     let bundle = match client.fetch_reading_state(&item.id, wanted.reader.as_deref()) {
         Ok(Some(bundle)) => bundle,
         Ok(None) => return Ok(None),
@@ -2555,7 +2702,7 @@ fn fetch_restore(
         }
         Err(error) => return Err(error),
     };
-    let actual = api::hex(&sha2::Sha256::digest(&bundle));
+    let actual = api::hex(&sha2::Sha256::digest(&bundle.bytes));
     if wanted.sha256.as_deref().is_some_and(|promised| !promised.eq_ignore_ascii_case(&actual)) {
         return Err(ApiError::ChecksumMismatch {
             expected: wanted.sha256.clone().unwrap_or_default(),
@@ -2737,7 +2884,7 @@ fn download_item(
             // The replacement was planned before the mark was set: a book
             // Folio Home opened in between is in use now, whoever holds it,
             // and waits like any book in use.
-            if in_use(config, &item.id, old_sdr) {
+            if in_use(config, &item.id, old_sdr) || being_opened(&item.id) {
                 logln!(
                     "not replacing {}: Folio Home opened it just now (book in use); will retry",
                     item.title
@@ -2757,7 +2904,8 @@ fn download_item(
         }
         discard_holder = seen.holder;
         let live = Whose::Live(discard_holder.as_deref());
-        match push_before_discard(config, client, halt, &item.id, old_sdr, &carried.marks(), live) {
+        let marks = carried.marks();
+        match push_before_discard(config, client, halt, &item.id, old_sdr, &carried, &marks, live) {
             Ok(Some(pushed)) => {
                 carried.pushed_sdr_mtime = pushed;
                 report.pushed_states += 1;
@@ -2810,7 +2958,22 @@ fn download_item(
             }
         }
     }
-    place_part(config, &part, destination)?;
+    // The sidecars beside this name count in the old file. The mark that
+    // comes back keeps Folio Home off the book until the state has the new
+    // one.
+    let kept = if config.keep_places && stale_sdr.is_none() {
+        places::keep(config, client, halt, state, item, destination, &mut carried, report)?
+    } else {
+        places::leave(config, &item.id, &carried, destination, &item.sha256)
+    };
+    if let Err(error) = place_part(config, &part, destination) {
+        places::not_placed(config, halt, &item.id);
+        return Err(error.into());
+    }
+    #[cfg(test)]
+    places::cut::here();
+    let came = places::arrived(destination).unwrap_or(0);
+    kept.versions.enter(&mut carried, &item.sha256, came);
     report.downloaded += 1;
     state.books.insert(
         item.id.clone(),
@@ -2935,6 +3098,8 @@ fn place_part(config: &Config, part: &Path, destination: &Path) -> std::io::Resu
         // refreshes the catalog anyway, so the rename below simply replaces
         // the file in one step: no moment with the book deleted.
         fs::remove_file(destination)?;
+        #[cfg(test)]
+        places::cut::here();
         lipc::refresh_file(config, destination);
         thread::sleep(Duration::from_millis(1500));
     }
@@ -3051,7 +3216,9 @@ enum PushOutcome {
 }
 
 /// Packs and uploads the sidecar whose newest content mtime is `local`,
-/// under the name of the reader it belongs to.
+/// under the name of the reader it belongs to. Its offsets count in the file
+/// `text` (a sha256; empty: not known).
+#[allow(clippy::too_many_arguments)]
 fn push_sidecar(
     config: &Config,
     client: &Client,
@@ -3060,6 +3227,7 @@ fn push_sidecar(
     sdr_dir: &Path,
     local: u64,
     whose: Whose,
+    text: &str,
 ) -> Result<PushOutcome, ApiError> {
     let bundle = match pack_sidecar(config, halt, book_id, sdr_dir, local, whose)? {
         Packed::Bundle(bundle) => bundle,
@@ -3067,7 +3235,7 @@ fn push_sidecar(
         Packed::Changed => return Ok(PushOutcome::Changed),
         Packed::Moved => return Ok(PushOutcome::Moved),
     };
-    match client.push_reading_state(book_id, &bundle, local, whose.reader()) {
+    match client.push_reading_state(book_id, &bundle, local, whose.reader(), text) {
         Ok(()) => Ok(PushOutcome::Pushed),
         Err(ApiError::TooLarge(_)) => Ok(PushOutcome::TooLarge),
         Err(error) => Err(error),
@@ -3088,6 +3256,7 @@ fn push_and_mark(
     sdr_dir: &Path,
     local: u64,
     whose: Whose,
+    text: &str,
     marks: &mut Marks,
     report: &mut SyncReport,
 ) -> Result<bool, ApiError> {
@@ -3097,7 +3266,7 @@ fn push_and_mark(
             format!("reading state of {:?} put aside for reader {reader}", item.title)
         }
     };
-    match push_sidecar(config, client, halt, &item.id, sdr_dir, local, whose) {
+    match push_sidecar(config, client, halt, &item.id, sdr_dir, local, whose, text) {
         Ok(PushOutcome::Pushed) => {
             report.pushed_states += 1;
             marks.pushed_sdr_mtime = local;
@@ -3207,8 +3376,10 @@ fn sync_reading_state(
     if let Some(local) = plan.push {
         let mut marks = book_state.marks();
         let live = Whose::Live(holder);
-        let pushed =
-            push_and_mark(config, client, halt, item, &sdr_dir, local, live, &mut marks, report);
+        let text = places::upload_text(config, &item.id, &book_state, &sdr_dir, local, holder);
+        let pushed = push_and_mark(
+            config, client, halt, item, &sdr_dir, local, live, &text, &mut marks, report,
+        );
         if let Some(book) = state.books.get_mut(&item.id) {
             book.set_marks(marks);
         }
@@ -3231,13 +3402,17 @@ fn sync_reading_state(
         );
     } else if let (Some(_), Some(server)) = (plan.apply, server) {
         match apply_server_state(config, client, halt, item, &sdr_dir, server, holder, report) {
-            Ok(true) => {
-                state
-                    .books
-                    .entry(item.id.clone())
-                    .and_modify(|b| b.applied_sdr_mtime = server.mtime);
+            Ok(Some(text)) => {
+                if let Some(book) = state.books.get_mut(&item.id) {
+                    book.texts.remove(&book.applied_sdr_mtime);
+                    book.applied_sdr_mtime = server.mtime;
+                    places::notes_from(book, holder, &text);
+                    if !text.is_empty() && text != book.sha256 {
+                        book.texts.insert(server.mtime, text);
+                    }
+                }
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => note(error),
         }
     }
@@ -3280,8 +3455,16 @@ fn push_aside(
         };
         let mut marks = before;
         let aside = Whose::Aside(reader);
-        let pushed =
-            push_and_mark(config, client, halt, item, &aside_dir, local, aside, &mut marks, report);
+        let text = state
+            .books
+            .get(&item.id)
+            .map(|book| {
+                places::upload_text(config, &item.id, book, &aside_dir, local, Some(reader.as_str()))
+            })
+            .unwrap_or_default();
+        let pushed = push_and_mark(
+            config, client, halt, item, &aside_dir, local, aside, &text, &mut marks, report,
+        );
         if marks != before {
             if let Some(book) = state.books.get_mut(&item.id) {
                 book.slots.insert(reader.clone(), marks);
@@ -3317,7 +3500,8 @@ fn push_put_aside(
 /// the live sidecar (the old one is kept as a backup). `server` is the state
 /// the manifest announced for it and `holder` whose it is: with a holder the
 /// bundle is that reader's own, and it is unpacked only while they still
-/// hold the live sidecar. `Ok(true)` when it was applied.
+/// hold the live sidecar. `Ok(Some(_))` when it was applied: the file its
+/// offsets count in, empty when Folio did not say.
 #[allow(clippy::too_many_arguments)]
 fn apply_server_state(
     config: &Config,
@@ -3328,22 +3512,22 @@ fn apply_server_state(
     server: &api::ReadingStateSummary,
     holder: Option<&str>,
     report: &mut SyncReport,
-) -> Result<bool, ApiError> {
+) -> Result<Option<String>, ApiError> {
     // The unpack writes next to the book; keep MIN_FREE_MB free.
     let budget = match unpack_budget(config) {
         Some(budget) if budget > 0 => budget,
         _ => {
             report.skip(&item.id, Skip::LowSpace);
-            return Ok(false);
+            return Ok(None);
         }
     };
     let bundle = match client.fetch_reading_state(&item.id, holder) {
         Ok(Some(bundle)) => bundle,
-        Ok(None) => return Ok(false), // the server has nothing after all
+        Ok(None) => return Ok(None), // the server has nothing after all
         Err(ApiError::TooLarge(what)) => {
             logln!("not applying the reading state of {:?}: {what}", item.title);
             report.skip(&item.id, Skip::TooLarge);
-            return Ok(false);
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
@@ -3351,14 +3535,14 @@ fn apply_server_state(
     // sidecar: a bundle that changed in between (another device pushed) is
     // not unpacked; the next pass sees the new manifest.
     if let Some(promised) = server.sha256.as_deref() {
-        let actual = api::hex(&sha2::Sha256::digest(&bundle));
+        let actual = api::hex(&sha2::Sha256::digest(&bundle.bytes));
         if !promised.eq_ignore_ascii_case(&actual) {
             logln!(
                 "not applying the reading state of {:?}: the bundle's sha256 is not the one \
                  the manifest announced; will retry next pass",
                 item.title
             );
-            return Ok(false);
+            return Ok(None);
         }
     }
     {
@@ -3377,9 +3561,9 @@ fn apply_server_state(
                  meanwhile; will retry next pass",
                 item.title
             );
-            return Ok(false);
+            return Ok(None);
         }
-        let backup = sdr::unpack_limited(&bundle, sdr_dir, budget)?;
+        let backup = sdr::unpack_limited(&bundle.bytes, sdr_dir, budget)?;
         if let Some(backup) = backup {
             logln!("local sidecar backed up to {}", backup.display());
             // One backup per book is the safety net; older ones
@@ -3390,7 +3574,7 @@ fn apply_server_state(
     }
     lipc::trigger_catalog_update(config);
     report.applied_states += 1;
-    Ok(true)
+    Ok(Some(bundle.text.unwrap_or_default()))
 }
 
 /// After restoring a bundle the extracted files carry "now" as mtime,
@@ -3625,6 +3809,8 @@ mod tests {
         body: Vec<u8>,
         /// The `X-Reader-Id` header: whose sidecar a reading-state request is.
         reader: Option<String>,
+        /// The `X-Book-Sha256` header: the file its offsets count in.
+        text: Option<String>,
     }
 
     struct TestServer {
@@ -3636,6 +3822,16 @@ mod tests {
         /// Serves `handler(request) -> (status, body)` on a loopback port
         /// until the test process exits.
         fn start(handler: impl Fn(&Request) -> (u16, Vec<u8>) + Send + 'static) -> TestServer {
+            TestServer::start_with(move |request| {
+                let (status, body) = handler(request);
+                (status, String::new(), body)
+            })
+        }
+
+        /// The same with header lines of the answer's own, each ended by CRLF.
+        fn start_with(
+            handler: impl Fn(&Request) -> (u16, String, Vec<u8>) + Send + 'static,
+        ) -> TestServer {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -3644,10 +3840,10 @@ mod tests {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
                     let Some(request) = read_request(&mut stream) else { continue };
-                    let (status, body) = handler(&request);
+                    let (status, headers, body) = handler(&request);
                     log.lock().unwrap().push(request);
                     let head = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(head.as_bytes());
@@ -3703,7 +3899,7 @@ mod tests {
                 .map(|(_, value)| value.trim().to_string())
         };
         let length = header("content-length").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
-        let reader = header("x-reader-id");
+        let (reader, text) = (header("x-reader-id"), header("x-book-sha256"));
         let mut body = raw[header_end..].to_vec();
         while body.len() < length {
             let read = stream.read(&mut chunk).ok()?;
@@ -3712,7 +3908,7 @@ mod tests {
             }
             body.extend_from_slice(&chunk[..read]);
         }
-        Some(Request { method, path, body, reader })
+        Some(Request { method, path, body, reader, text })
     }
 
     const STATUS_URL: &str = "/api/v1/device/status";
@@ -5846,7 +6042,7 @@ mod tests {
         let options = fixture.options();
         let halt = Halt::new(&fixture.config, &options);
         let push = |local| {
-            push_sidecar(&fixture.config, &client, &halt, "a", &sdr_dir, local, Whose::Live(None))
+            push_sidecar(&fixture.config, &client, &halt, "a", &sdr_dir, local, Whose::Live(None), "")
                 .unwrap()
         };
 
@@ -7673,7 +7869,7 @@ mod tests {
         let options = fixture.options();
         let halt = Halt::new(&fixture.config, &options);
         let push = |dir: &Path, whose| {
-            push_sidecar(&fixture.config, &client, &halt, "a", dir, local, whose).unwrap()
+            push_sidecar(&fixture.config, &client, &halt, "a", dir, local, whose, "").unwrap()
         };
 
         // The push was planned while Nicola held the book (or while nobody
@@ -8731,11 +8927,11 @@ mod tests {
                     continue;
                 };
                 let whose = Whose::Live(seen.holder.as_deref());
-                push_sidecar(&fixture.config, &client, &halt, "a", &live, mtime, whose).unwrap();
+                push_sidecar(&fixture.config, &client, &halt, "a", &live, mtime, whose, "").unwrap();
                 for (reader, _) in &seen.aside {
                     let dir = positions::stash_dir(&fixture.config, "a", reader).unwrap();
                     let whose = Whose::Aside(reader);
-                    push_sidecar(&fixture.config, &client, &halt, "a", &dir, mtime, whose).unwrap();
+                    push_sidecar(&fixture.config, &client, &halt, "a", &dir, mtime, whose, "").unwrap();
                 }
             }
             stop.store(true, Ordering::SeqCst);
@@ -9187,5 +9383,9 @@ mod tests {
         assert_eq!((report.downloaded, report.errors.len()), (0, 1), "{:?}", report.errors);
         assert!(old.exists() && !fixture.docs().join("Book.mobi").exists());
         assert_eq!(fixture.state().books["a"].path, old);
+    }
+
+    mod places {
+        include!("places_tests.rs");
     }
 }

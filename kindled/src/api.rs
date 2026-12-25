@@ -409,6 +409,30 @@ pub struct Quote {
 /// reader id (see [`valid_reader_id`]).
 const READER_HEADER: &str = "X-Reader-Id";
 
+/// The header that says which file (its sha256) the offsets in a reading-state
+/// bundle count in, on the way there and back. Without it that is not known.
+const TEXT_HEADER: &str = "X-Book-Sha256";
+
+/// A reading-state bundle of the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundle {
+    pub bytes: Vec<u8>,
+    /// The file its offsets count in, when the server knows.
+    pub text: Option<String>,
+}
+
+/// Where offsets of one version of a book are in another, in the order they
+/// were asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Places {
+    pub offsets: Vec<u64>,
+    /// `None`: those words are gone.
+    pub ranges: Vec<Option<(u64, u64)>>,
+}
+
+/// The most offsets, and the most ranges, Folio takes in one request.
+pub const MAX_PLACES: usize = 2000;
+
 /// A reader id as the server hands them out: 1 to 9 decimal digits.
 pub fn valid_reader_id(id: &str) -> bool {
     (1..=9).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
@@ -627,6 +651,11 @@ const MAX_SMALL_BYTES: usize = 1024 * 1024;
 /// just truncated — the status is what matters there.
 fn exchange(request: minreq::Request, cap: usize, what: &str) -> Result<(i32, Vec<u8>), ApiError> {
     let response = request.send_lazy().map_err(|e| ApiError::Http(e.to_string()))?;
+    received(response, cap, what)
+}
+
+/// The second half of [`exchange`], for a caller that looks at the headers.
+fn received(response: minreq::ResponseLazy, cap: usize, what: &str) -> Result<(i32, Vec<u8>), ApiError> {
     let status = response.status_code;
     let success = (200..300).contains(&status);
     let declared = response
@@ -1346,19 +1375,78 @@ impl<'a> Client<'a> {
         &self,
         book_id: &str,
         reader: Option<&str>,
-    ) -> Result<Option<Vec<u8>>, ApiError> {
+    ) -> Result<Option<Bundle>, ApiError> {
         let path = format!("/api/v1/books/{book_id}/reading_state");
         // A bundle can be sizeable: its own timeout, like the other transfers.
         let mut request = self.get(&path).with_timeout(120);
         if let Some(reader) = reader {
             request = request.with_header(READER_HEADER, reader);
         }
-        let (status, body) = exchange(request, crate::sdr::MAX_BUNDLE_BYTES, &path)?;
+        let response = request.send_lazy().map_err(|e| ApiError::Http(e.to_string()))?;
+        let text = response
+            .headers
+            .get(&TEXT_HEADER.to_ascii_lowercase())
+            .map(|text| text.trim().to_string())
+            .filter(|text| crate::home_page::valid_sha(text));
+        let (status, bytes) = received(response, crate::sdr::MAX_BUNDLE_BYTES, &path)?;
         if status == 404 {
             return Ok(None);
         }
         expect_ok(status, &path)?;
-        Ok(Some(body))
+        Ok(Some(Bundle { bytes, text }))
+    }
+
+    /// Where places in the file `from` of a book are in its file `to` (both by
+    /// sha256); at most [`MAX_PLACES`] of each. `Ok(None)`: Folio says it does
+    /// not know the one or the other. An answer that does not fit the question
+    /// is an error, like none.
+    pub fn places(
+        &self,
+        book_id: &str,
+        (from, to): (&str, &str),
+        offsets: &[u64],
+        ranges: &[(u64, u64)],
+    ) -> Result<Option<Places>, ApiError> {
+        #[derive(Deserialize)]
+        struct At {
+            at: u64,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            offsets: Vec<At>,
+            ranges: Vec<Option<(u64, u64)>>,
+        }
+        let path = format!("/api/v1/books/{book_id}/places");
+        let question = serde_json::json!({
+            "from": from, "to": to, "offsets": offsets, "ranges": ranges
+        })
+        .to_string();
+        with_retry(&path, RETRY_ATTEMPTS, || {
+            let request = minreq::post(self.url(&path))
+                .with_follow_redirects(false)
+                .with_header("X-Api-Token", &self.config.api_token)
+                .with_header("Content-Type", "application/json")
+                .with_timeout(60)
+                .with_body(question.clone());
+            let (status, body) = exchange(request, MAX_SMALL_BYTES, &path)?;
+            // As for an upload: only the API's own 404 is an answer.
+            if status == 404 && is_api_error_body(&body) {
+                return Ok(None);
+            }
+            expect_ok(status, &path)?;
+            let answer: Answer = serde_json::from_slice(&body)
+                .map_err(|error| ApiError::Unconfirmed(format!("{path}: {error}")))?;
+            let fits = answer.offsets.len() == offsets.len()
+                && answer.ranges.len() == ranges.len()
+                && answer.ranges.iter().flatten().all(|(start, end)| start <= end);
+            if !fits {
+                return Err(ApiError::Unconfirmed(format!("{path}: not an answer to the question")));
+            }
+            Ok(Some(Places {
+                offsets: answer.offsets.iter().map(|place| place.at).collect(),
+                ranges: answer.ranges,
+            }))
+        })
     }
 
     /// Where `reader` left the book on the website, asked right before it is
@@ -1388,13 +1476,15 @@ impl<'a> Client<'a> {
     /// watermark. A bundle over the server's cap is refused up front.
     /// `reader` says whose sidecar this is (`X-Reader-Id`); without it the
     /// server files the bundle under the delivery's owner, as before reader
-    /// positions. A reader the server does not know is a 422.
+    /// positions. A reader the server does not know is a 422. `text` is the
+    /// sha256 of the file the offsets in it count in, empty when not known.
     pub fn push_reading_state(
         &self,
         book_id: &str,
         bundle: &[u8],
         mtime: u64,
         reader: Option<&str>,
+        text: &str,
     ) -> Result<(), ApiError> {
         let path = format!("/api/v1/books/{book_id}/reading_state");
         if bundle.len() > crate::sdr::MAX_BUNDLE_BYTES {
@@ -1415,6 +1505,9 @@ impl<'a> Client<'a> {
                 .with_body(bundle.to_vec());
             if let Some(reader) = reader {
                 request = request.with_header(READER_HEADER, reader);
+            }
+            if !text.is_empty() {
+                request = request.with_header(TEXT_HEADER, text);
             }
             let (status, answer) = exchange(request, MAX_SMALL_BYTES, &path)?;
             // Only the Folio API's own 404 (a JSON error body) may be read
