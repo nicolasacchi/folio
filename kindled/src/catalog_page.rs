@@ -22,6 +22,11 @@
 //! nothing of that is sent, and no more is drawn than that window has room
 //! for, whatever the server sent.
 //!
+//! Without a network (`PageModel.net`, `OFFLINE=1`) a page that was seen
+//! before is drawn again under a band that says when Folio sent it, and of its
+//! buttons only the ones that can wait are there: opening a book and sending
+//! one. Every other page is one quiet page ([`render_offline`]).
+//!
 //! See the panic-freedom note in home_http.rs.
 #![cfg_attr(
     not(test),
@@ -38,6 +43,7 @@
     )
 )]
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::catalog_api::{
@@ -46,6 +52,7 @@ use crate::catalog_api::{
 };
 use crate::home_http::Form;
 use crate::home_page::{self, escape_html, Frame, Gate, PageModel};
+use crate::network::Network;
 
 /// The catalog's own stylesheet; it follows `home.css` and `catalog_bar.css`.
 pub const CSS: &str = include_str!("catalog.css");
@@ -393,6 +400,8 @@ pub struct Facts {
     pub book_in_use: bool,
     /// The cover of this page's book is in RAM, verified.
     pub cover_ready: bool,
+    /// This page's book was sent without a network and waits for one.
+    pub kept: bool,
 }
 
 /// The book ids whose file is on the Kindle.
@@ -445,7 +454,8 @@ pub enum PlanLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The row of the table, 1 to 20 (21: a state this build does not know;
-    /// 22: a send this Kindle cannot serve now).
+    /// 22: a send this Kindle cannot serve now; 23: a book that waits for a
+    /// network to be sent; 24: one that is on its way and waits for one).
     pub row: u8,
     pub line: String,
     pub grey: Option<&'static str>,
@@ -630,7 +640,7 @@ fn esc(text: &str) -> String {
 
 struct Band {
     lead: &'static str,
-    rest: &'static str,
+    rest: Cow<'static, str>,
     /// `Some(label)`: the band is a link to `href`.
     action: Option<&'static str>,
     href: String,
@@ -641,7 +651,7 @@ fn band_html(band: &Band) -> String {
     let rest = if band.rest.is_empty() {
         String::new()
     } else {
-        format!(" {}", esc(band.rest))
+        format!(" {}", esc(&band.rest))
     };
     let text = format!("<span><b>{}</b>{rest}</span>", esc(band.lead));
     match band.action {
@@ -751,13 +761,14 @@ fn document(
 }
 
 /// At most one band, in Home's order: the storage notice, then the answer to
-/// a button, then the gate (so a catalog page never hides what Home says).
+/// a button, then the gate (so a catalog page never hides what Home says),
+/// then how old a page from memory is.
 fn band_for(model: &PageModel, params: &Params) -> Option<Band> {
     let token = model.token.as_str();
     if !model.storage_ok {
         return Some(Band {
             lead: "Storage is busy.",
-            rest: "Unplug USB, then tap Refresh.",
+            rest: "Unplug USB, then tap Refresh.".into(),
             action: Some("Refresh"),
             href: params.plain_href(token),
             grey: false,
@@ -766,22 +777,26 @@ fn band_for(model: &PageModel, params: &Params) -> Option<Band> {
     if let Some((lead, rest, action)) = params.n.and_then(CatNotice::band) {
         return Some(Band {
             lead,
-            rest,
+            rest: rest.into(),
             action: Some(action),
             href: params.plain_href(token),
             grey: false,
         });
     }
-    model.gate.map(|gate| {
+    let grey = |lead, rest| Band {
+        lead,
+        rest,
+        action: None,
+        href: String::new(),
+        grey: true,
+    };
+    if let Some(gate) = model.gate {
         let (lead, rest) = gate.band();
-        Band {
-            lead,
-            rest,
-            action: None,
-            href: String::new(),
-            grey: true,
-        }
-    })
+        return Some(grey(lead, rest.into()));
+    }
+    let seen = model.net.seen?;
+    let when = home_page::when_text(seen, model).unwrap_or_else(|| "earlier".to_string());
+    Some(grey("Offline.", format!("This page is as you saw it {when}.").into()))
 }
 
 /// A back link, the title and the right-hand text, one 44 px line. `chip`
@@ -1398,7 +1413,8 @@ fn book_body(
     }
     out.push_str(&format!("<p class='sb'>{line}</p>\n"));
     // `Make it mine`: only with People on, and only when the server allows it.
-    let claim = (active.is_some() && book.delivery.can_claim).then(|| {
+    // It is not kept for later, so it is not there without a network.
+    let claim = (active.is_some() && book.delivery.can_claim && !model.net.offline()).then(|| {
         form(
             token,
             "claim",
@@ -1547,7 +1563,54 @@ pub fn book_plan(model: &PageModel, facts: &Facts, book: &BookScreen, params: &P
         model.free_bytes,
         params.r,
     );
+    let plan = if facts.kept && !here {
+        kept(model, params.r)
+    } else if model.net.offline() {
+        offline(plan)
+    } else {
+        plan
+    };
     unserved(plan, model)
+}
+
+/// A book that was sent without a network: there is nothing to press, it goes
+/// by itself.
+fn kept(model: &PageModel, r: u8) -> Plan {
+    let offline = model.net.offline();
+    Plan {
+        row: 23,
+        line: if offline {
+            "It will come when the Kindle is online."
+        } else {
+            "The Kindle is online again. Folio is asked for the book in a moment."
+        }
+        .to_string(),
+        grey: None,
+        button: None,
+        link: None,
+        refresh: !offline && r < BOOK_REFRESHES,
+        still: false,
+    }
+}
+
+/// The plan of a page from memory. What needs Folio now is left out, and
+/// nothing refreshes itself; a book can be opened, and one can be sent, which
+/// is kept.
+fn offline(plan: Plan) -> Plan {
+    let coming = (7..=11).contains(&plan.row);
+    Plan {
+        row: if coming { 24 } else { plan.row },
+        line: if coming {
+            "On its way. It will come when the Kindle is online.".to_string()
+        } else {
+            plan.line
+        },
+        button: plan.button.filter(|button| *button != Button::Keep),
+        link: plan.link.filter(|link| *link != PlanLink::Remove),
+        refresh: false,
+        still: false,
+        ..plan
+    }
 }
 
 /// The rows of the table that promise a pass or ask the server to queue a
@@ -1596,7 +1659,7 @@ pub fn render_screen(model: &PageModel, facts: &Facts, params: &Params, screen: 
 fn render_book(model: &PageModel, facts: &Facts, params: &Params, book: &BookScreen) -> String {
     let token = model.token.as_str();
     let plan = book_plan(model, facts, book, params);
-    if params.confirm && plan.row == 3 {
+    if params.confirm && plan.row == 3 && !model.net.offline() {
         let body = confirm_body(model, book, params);
         return document(model, params, None, "confirm", &body);
     }
@@ -1634,6 +1697,35 @@ pub fn render_waiting(model: &PageModel, params: &Params) -> String {
         "wait",
         body,
     )
+}
+
+/// A page of the catalog that was not seen before, without a network. In
+/// airplane mode Wi-Fi can be turned on from here; the page then refreshes
+/// itself until the catalog is there.
+pub fn render_offline(model: &PageModel, params: &Params) -> String {
+    let token = model.token.as_str();
+    if model.net.connecting {
+        let next = params.with_w(1).href(token);
+        let body = "<div class='pb2'><h1>Connecting\u{2026}</h1></div>\n";
+        return document(
+            model,
+            params,
+            Some((home_page::CONNECT_REFRESH_SECS, next.as_str())),
+            "wait",
+            body,
+        );
+    }
+    let button = if model.net.network == Network::Airplane {
+        form(token, "wifi", &hidden_screen(params), "<span class='cta'>Turn on Wi-Fi</span>")
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "<div class='pb2'><h1>The catalog needs a network.</h1>\
+         <p>The books on this Kindle are {}.</p>{button}</div>\n",
+        if home_page::has_library(model) { "in Library" } else { "on Home" }
+    );
+    document(model, params, None, "problem", &body)
 }
 
 /// `(heading, sentence, button)` of a problem page.
@@ -1786,6 +1878,7 @@ mod tests {
             undone: None,
             shelf: Shelf::Mine,
             sort: Sort::Recent,
+            net: home_page::Net::default(),
         }
     }
 
@@ -1804,6 +1897,7 @@ mod tests {
             downloading: 0,
             book_in_use: false,
             cover_ready: false,
+            kept: false,
         }
     }
 
@@ -1816,6 +1910,134 @@ mod tests {
 
     fn plan(body: &str, here: bool, facts: &Facts) -> Plan {
         plan_book(&book(body), here, facts, false, Some(3_100_000_000), 0)
+    }
+
+    // ---- without a network ----
+
+    /// A model without a network; a page from memory is ten minutes old.
+    fn without(network: Network, seen: bool) -> PageModel {
+        let mut model = model_with((0..9).map(|n| book_view(&format!("b{n}"), "Book")).collect());
+        model.net.network = network;
+        model.net.seen = seen.then_some(NOW - 600);
+        model
+    }
+
+    #[test]
+    fn a_catalog_page_that_was_never_seen_is_one_quiet_page_that_can_turn_wi_fi_on() {
+        let asked = params("k=author:0eee8d3054610f4d&p=2&b=authors:m&bp=3");
+        let page = render_offline(&without(Network::Airplane, false), &asked);
+        assert!(page.contains(
+            "<h1>The catalog needs a network.</h1><p>The books on this Kindle are in Library.</p>"
+        ));
+        // The button brings this very page back.
+        assert!(
+            page.contains(&format!(
+                "<form method='post' action='/{TOKEN}/wifi'><input type='hidden' name='k' value='author:0eee8d3054610f4d'><input type='hidden' name='p' value='2'><input type='hidden' name='b' value='authors:m'><input type='hidden' name='bp' value='3'><button type='submit'><span class='cta'>Turn on Wi-Fi</span></button></form>"
+            )),
+            "{page}"
+        );
+        assert!(!page.contains("http-equiv") && !page.contains("can&#39;t be reached"));
+        assert!(!page.contains("<script") && !page.contains('"'));
+
+        // With Wi-Fi on there is nothing to press; without a Library, Home.
+        let mut few = without(Network::Disconnected, false);
+        few.books.truncate(1);
+        let page = render_offline(&few, &asked);
+        assert!(page.contains("The books on this Kindle are on Home."));
+        assert!(!page.contains("<form"), "{page}");
+
+        // After the tap it looks again by itself.
+        let mut connecting = without(Network::Disconnected, false);
+        connecting.net.connecting = true;
+        let page = render_offline(&connecting, &params("k=new"));
+        assert!(page.contains("<h1>Connecting\u{2026}</h1>"));
+        assert!(page.contains(&format!(
+            "<meta http-equiv='refresh' content='10;url=/{TOKEN}/cat?k=new&amp;w=1'>"
+        )));
+    }
+
+    #[test]
+    fn a_page_from_memory_says_when_it_was_seen() {
+        let model = without(Network::Airplane, true);
+        let front = render_screen(&model, &facts(), &params(""), &screen(fixture!("front.json")));
+        let when = home_page::when_text(NOW - 600, &model).unwrap();
+        assert!(
+            front.contains(&format!(
+                "<p class='band gate'><span><b>Offline.</b> This page is as you saw it {when}.</span></p>"
+            )),
+            "{front}"
+        );
+        // The answer to a button comes first, and with a network there is no band.
+        let full = render_screen(&model, &facts(), &params("n=full"), &screen(fixture!("front.json")));
+        assert!(full.contains("already waiting") && !full.contains("as you saw it"));
+        let online = render_screen(
+            &without(Network::Online, false),
+            &facts(),
+            &params(""),
+            &screen(fixture!("front.json")),
+        );
+        assert!(!online.contains("as you saw it"));
+    }
+
+    #[test]
+    fn from_a_page_in_memory_a_book_can_be_sent_and_opened_and_nothing_else() {
+        let render = |body: &str, facts: &Facts, here: bool, query: &str| {
+            let mut model = without(Network::Disconnected, true);
+            let id = book(body).id;
+            if here {
+                model.books.push(book_view(&id, "Here"));
+            }
+            render_screen(&model, facts, &params(&format!("k=book:{id}{query}")), &screen(body))
+        };
+        let actions = |page: &str| -> Vec<String> {
+            page.split("<nav").next().unwrap()
+                .split(&format!("action='/{TOKEN}/"))
+                .skip(1)
+                .map(|rest| rest.split('\'').next().unwrap().to_string())
+                .collect()
+        };
+        let none = render(fixture!("book-none.json"), &facts(), false, "");
+        assert_eq!(actions(&none), ["send"]);
+        assert!(!none.contains("http-equiv"));
+
+        // Kept: what becomes of it, and no second button.
+        let mut waits = facts();
+        waits.kept = true;
+        let kept = render(fixture!("book-none.json"), &waits, false, "");
+        assert!(kept.contains("<p class='sb'>It will come when the Kindle is online.</p>"));
+        assert!(actions(&kept).is_empty() && !kept.contains("http-equiv"));
+
+        // On this Kindle: it opens, and it is not removed, also not by an
+        // address from before.
+        for query in ["", "&c=rm"] {
+            let here = render(fixture!("book-on-device.json"), &facts(), true, query);
+            assert_eq!(actions(&here), ["open"], "{query}");
+            assert!(!here.contains("Remove"), "{query}");
+        }
+        let removing = render(fixture!("book-removing.json"), &facts(), true, "");
+        assert!(actions(&removing).iter().all(|action| action != "keep"));
+        // On its way when the network went: no promise of a minute.
+        let queued = render(fixture!("book-queued.json"), &facts(), false, "");
+        assert!(queued.contains("On its way. It will come when the Kindle is online."));
+        assert!(!queued.contains("within a minute") && !queued.contains("http-equiv"));
+    }
+
+    #[test]
+    fn a_kept_book_says_so_until_folio_was_asked_also_with_a_network() {
+        let body = fixture!("book-none.json");
+        let mut waits = facts();
+        waits.kept = true;
+        let model = without(Network::Online, false);
+        let asked = params(&format!("k=book:{}", book(body).id));
+        let page = render_screen(&model, &waits, &asked, &screen(body));
+        assert!(page.contains("Folio is asked for the book in a moment."));
+        assert!(page.contains("http-equiv"), "it looks again");
+        assert!(!page.contains(&format!("action='/{TOKEN}/send'")));
+        // It has come meanwhile: the ordinary page.
+        let mut arrived = model;
+        arrived.books.push(book_view(&book(body).id, "Here"));
+        let page = render_screen(&arrived, &waits, &asked, &screen(body));
+        assert!(page.contains("On this Kindle.") && !page.contains("in a moment"));
     }
 
     // ---- parameters ----

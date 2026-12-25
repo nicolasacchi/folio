@@ -35,14 +35,29 @@ pub const MAX_REQUEST_LINE: usize = 2048;
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_HEADER_LINES: usize = 40;
 pub const MAX_BODY: usize = 1024;
+/// The body of a comment or a reply, the only forms with a text of the
+/// reader's own (kept_page.rs).
+pub const MAX_COMMENT_BODY: usize = 16 * 1024;
 /// The most key=value pairs a form or query may carry.
 const MAX_PAIRS: usize = 16;
 
 /// The Content-Security-Policy of every response: nothing loads from
 /// anywhere but this origin's own images, forms post back here, no framing.
-/// Only [`Response::framing`] adds to it.
+/// Only [`Response::framing`] adds to it. Without a network the pages have
+/// another one, which allows a script of ours (swap.rs).
 pub const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; \
                        form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/// How long the body of a POST to `path` may be. The token is not looked at:
+/// the size is known before the request is.
+fn max_body(path: &str) -> usize {
+    let segments: Vec<&str> = path.split('/').collect();
+    match segments.as_slice() {
+        ["", _, "kept", _, "k", _, "d", _, "comment"]
+        | ["", _, "kept", _, "k", _, "d", _, "comment", _, "reply"] => MAX_COMMENT_BODY,
+        _ => MAX_BODY,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -81,6 +96,10 @@ pub enum Reject {
     Malformed,
     /// The client was too slow.
     Timeout,
+    /// The client connected and said nothing. It gets no answer: a browser
+    /// keeps such a connection for the next thing it asks, and would take the
+    /// answer for the one to that.
+    Silent,
     /// The client went away before the request was complete.
     Closed,
 }
@@ -92,6 +111,7 @@ impl Reject {
             Reject::Limits => "limits",
             Reject::Malformed => "parse",
             Reject::Timeout => "timeout",
+            Reject::Silent => "silent",
             Reject::Closed => "closed",
         }
     }
@@ -143,8 +163,9 @@ pub fn read_request(
             }
         }
         let elapsed = started.elapsed();
+        let too_slow = if buf.is_empty() { Reject::Silent } else { Reject::Timeout };
         if elapsed >= total {
-            return Err(Reject::Timeout);
+            return Err(too_slow);
         }
         let remaining = total.saturating_sub(elapsed);
         let wait = if buf.is_empty() {
@@ -161,7 +182,7 @@ pub fn read_request(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err(Reject::Timeout)
+                return Err(too_slow)
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return Err(Reject::Closed),
@@ -275,7 +296,7 @@ fn parse_head(head: &[u8]) -> Result<Head, Reject> {
                 return Err(Reject::Malformed);
             }
             let length: usize = value.parse().map_err(|_| Reject::Malformed)?;
-            if length > MAX_BODY {
+            if length > max_body(&path) {
                 return Err(Reject::Limits);
             }
             Some(length)
@@ -431,6 +452,12 @@ pub struct Response {
     pub location: Option<String>,
     /// The one origin the page may show in a frame.
     pub frame_src: Option<String>,
+    /// The whole policy of the page, when it is not [`CSP`].
+    pub csp: Option<String>,
+    /// The page has the script of swap.rs, which hears of it here.
+    pub offline: bool,
+    /// Where the script is to go: a redirect that it can read.
+    pub to: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -441,7 +468,23 @@ impl Response {
             content_type: "text/html; charset=utf-8",
             location: None,
             frame_src: None,
+            csp: None,
+            offline: false,
+            to: None,
             body: page.into_bytes(),
+        }
+    }
+
+    /// A kept copy of a document of a site, or a page of ours between them. It
+    /// has no picture that is not in its own text.
+    pub fn kept(page: String) -> Response {
+        Response {
+            csp: Some(
+                "default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
+                 form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+                    .to_string(),
+            ),
+            ..Response::html(page)
         }
     }
 
@@ -462,6 +505,9 @@ impl Response {
             content_type: "image/jpeg",
             location: None,
             frame_src: None,
+            csp: None,
+            offline: false,
+            to: None,
             body: bytes,
         }
     }
@@ -474,6 +520,9 @@ impl Response {
             content_type: "text/html; charset=utf-8",
             location: Some(location),
             frame_src: None,
+            csp: None,
+            offline: false,
+            to: None,
             body: Vec::new(),
         }
     }
@@ -485,6 +534,9 @@ impl Response {
             content_type: "",
             location: None,
             frame_src: None,
+            csp: None,
+            offline: false,
+            to: None,
             body: Vec::new(),
         }
     }
@@ -498,6 +550,9 @@ impl Response {
             content_type: "text/html; charset=utf-8",
             location: None,
             frame_src: None,
+            csp: None,
+            offline: false,
+            to: None,
             body: b"<!doctype html><title>404</title>Not found".to_vec(),
         }
     }
@@ -513,7 +568,14 @@ impl Response {
         if let Some(location) = &self.location {
             head.push_str(&format!("Location: {location}\r\n"));
         }
-        head.push_str(&format!("Content-Security-Policy: {CSP}"));
+        if let Some(to) = &self.to {
+            head.push_str(&format!("X-Folio-To: {to}\r\n"));
+        }
+        if self.offline {
+            head.push_str("X-Folio-Offline: 1\r\n");
+        }
+        let policy = self.csp.as_deref().unwrap_or(CSP);
+        head.push_str(&format!("Content-Security-Policy: {policy}"));
         if let Some(origin) = &self.frame_src {
             head.push_str(&format!("; frame-src {origin}"));
         }
@@ -717,7 +779,7 @@ mod tests {
             Err(io::ErrorKind::WouldBlock.into())
         };
         let result = read_request(&mut read, Duration::from_secs(2), Duration::from_secs(5));
-        assert_eq!(result, Err(Reject::Timeout));
+        assert_eq!(result, Err(Reject::Silent));
         assert_eq!(calls, vec![Duration::from_secs(2)]);
 
         // A budget that is already spent never reads at all.
@@ -728,7 +790,7 @@ mod tests {
         };
         assert_eq!(
             read_request(&mut read, Duration::from_secs(2), Duration::ZERO),
-            Err(Reject::Timeout)
+            Err(Reject::Silent)
         );
         assert!(!touched);
 
@@ -860,6 +922,18 @@ mod tests {
         assert_eq!(Form::parse("&&").unwrap().get("id"), None);
         assert_eq!(Form::from_body(b"\xff"), None);
         assert_eq!(Form::from_body(b"id=1").unwrap().get("id"), Some("1"));
+    }
+
+    #[test]
+    fn only_a_comment_on_a_kept_copy_may_be_longer() {
+        let (full, over) = ("a".repeat(16 * 1024), "a".repeat(16 * 1024 + 1));
+        for path in ["/t/kept/1/k/books/d/f00/comment", "/t/kept/1/k/books/d/f00/comment/c7/reply"] {
+            assert_eq!(parse(&post(path, &full)).unwrap().body.len(), full.len(), "{path}");
+            assert_eq!(parse(&post(path, &over)), Err(Reject::Limits), "{path}");
+        }
+        for path in ["/t/kept/1/k/books/d/f00/turn", "/t/kept/1/comment", "/t/home/k/books/d/f00/comment"] {
+            assert_eq!(parse(&post(path, &full)), Err(Reject::Limits), "{path}");
+        }
     }
 
     #[test]

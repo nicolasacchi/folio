@@ -336,6 +336,12 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
                         Level::Warn,
                         format!("{name} not in PATH: no page will fill the screen, and auto-return will not work"),
                     )
+                } else if config.home && config.offline {
+                    Check::new(
+                        "lipc",
+                        Level::Warn,
+                        format!("{name} not in PATH: a sync starts up to {} s after Wi-Fi is back, and auto-return will not work", config.fast_poll_secs),
+                    )
                 } else if config.home && config.home_return {
                     Check::new(
                         "lipc",
@@ -346,7 +352,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
                     Check::new(
                         "lipc",
                         Level::Ok,
-                        format!("{name} not in PATH (only auto-return and full screen need it)"),
+                        format!("{name} not in PATH (only auto-return, full screen and OFFLINE=1 need it)"),
                     )
                 }
             }
@@ -376,6 +382,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
         ("POSITIONS", config.positions),
         ("RESUME", config.resume),
         ("FULLSCREEN", config.fullscreen),
+        ("OFFLINE", config.offline),
     ] {
         out.push(Check::new("switch", Level::Ok, format!("{name}={}", u8::from(on))));
     }
@@ -523,6 +530,9 @@ fn home_checks(config: &Config, env: &Env) -> Vec<Check> {
         if screen_warn { Level::Warn } else { Level::Ok },
         screen,
     ));
+    // Without a network: what it needs. The Kindle is not asked for its state.
+    let (offline_warn, offline) = crate::home::offline_text(config);
+    out.push(Check::new("offline", if offline_warn { Level::Warn } else { Level::Ok }, offline));
     // HOME=0: no stat of the launcher file either.
     if config.home {
         out.push(match launcher::state_at(&launcher::target(None)) {
@@ -1272,6 +1282,28 @@ mod tests {
         let found = checks(&config, &machine, None);
         assert_eq!(level(&found, "fullscreen", "on: the X socket is there"), Level::Ok);
         assert_eq!(x.connections(), 0, "doctor only looks at the socket");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn offline_names_the_switch_it_lacks_and_asks_the_kindle_nothing() {
+        let (root, mut config) = fixture("offline");
+        let machine = env(&root, true);
+        let before = crate::lipc::SPAWNS.with(|n| n.get());
+        let found = checks(&config, &machine, None);
+        assert_eq!(level(&found, "switch", "OFFLINE=0"), Level::Ok);
+        assert_eq!(level(&found, "offline", "off (OFFLINE=0)"), Level::Ok);
+        config.offline = true;
+        (config.home, config.lipc) = (true, false);
+        let found = checks(&config, &machine, None);
+        assert_eq!(level(&found, "offline", "on: needs LIPC=1"), Level::Warn);
+        config.lipc = true;
+        config.x_socket = root.join("no-such-socket");
+        let found = checks(&config, &machine, None);
+        assert_eq!(level(&found, "switch", "OFFLINE=1"), Level::Ok);
+        assert_eq!(level(&found, "offline", "no X socket at "), Level::Warn);
+        assert_eq!(level(&found, "lipc", "after Wi-Fi is back"), Level::Warn);
+        assert_eq!(crate::lipc::SPAWNS.with(|n| n.get()), before);
         fs::remove_dir_all(&root).unwrap();
     }
 

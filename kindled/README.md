@@ -13,7 +13,9 @@ Kindle. It
 - on a Kindle several people share, gives every reader their own Home and, in
   the same book, their own bookmark, highlights and notes, and shows a child only
   the books that suit them;
-- can open a book where its reader left it on Folio's website.
+- can open a book where its reader left it on Folio's website;
+- without a network says so, goes on working with what is on the Kindle, and
+  sends by itself later what was done meanwhile.
 
 Books open in the stock reader. kindled is one static ARMv7 binary of less
 than 2 MB with no runtime; it speaks HTTPS through rustls with Mozilla's root
@@ -23,9 +25,10 @@ Three rules shape everything below:
 
 1. **It stays in the userstore.** kindled works inside `/mnt/us`. Outside it
    there are a few lock files on tmpfs, some read-only looks at the system and,
-   with [full screen](#full-screen) on, the title of the browser's window, all
-   of them [listed](#touched-outside-the-userstore). Nothing on the root
-   filesystem is written.
+   with [full screen](#full-screen) or [`OFFLINE=1`](#without-a-network) on, a look
+   at the windows on the screen and the title of the browser's, all of them
+   [listed](#touched-outside-the-userstore). Nothing on the root filesystem is
+   written.
 2. **What can lose something is off until you switch it on.** Deleting books,
    writing reading state, touching the firmware's cover cache and running
    `lipc` each have a switch, and each switch starts at `0`.
@@ -47,6 +50,7 @@ Three rules shape everything below:
 - [Readers](#readers): [children](#children)
 - [Reader positions](#reader-positions)
 - [The page from the website](#the-page-from-the-website)
+- [Without a network](#without-a-network)
 - [Pausing](#pausing)
 - [Firmware fingerprint](#firmware-fingerprint)
 - [Orphans](#orphans)
@@ -164,7 +168,7 @@ kindled list                    # print the manifest
 kindled status                  # config, switches, pause, books, the last pass
 kindled doctor [--online]       # read-only checks; exit 1 on any BLOCK line
 kindled accept-firmware         # trust the current firmware string
-kindled home [status]           # Folio Home: switches, port, links, readers, positions, resume, full screen, cache, launchers
+kindled home [status]           # Folio Home: switches, port, links, readers, positions, resume, full screen, offline, cache, launchers
 kindled home open [n]           # show Folio Home in the browser, or the site of HOME_LINK_n
 kindled home install-launcher [n]  # write /mnt/us/documents/Folio.sh, or Folio-link-n.sh for that site
 kindled home remove-launcher [n]   # delete it again
@@ -182,7 +186,9 @@ kindled help                    # version and usage; touches nothing
 - `home open` needs `HOME=1` and `LIPC=1`, and refuses while kindled is paused
   or the firmware is not accepted. When no daemon is running it starts one,
   detached and logging to `kindled.log`, and waits up to 20 seconds for the
-  page. It never prints the address: that holds the page's secret.
+  page. It never prints the address: that holds the page's secret. In airplane
+  mode with [`OFFLINE=1`](#without-a-network) it stays some 12 seconds longer, to
+  answer the Kindle's question over the page.
 - `home install-launcher` never overwrites a file at that name that kindled did
   not write, and `remove-launcher` never deletes one.
 - The number of `home open`, `install-launcher` and `remove-launcher` is the one of
@@ -227,6 +233,7 @@ The daemon reads it when it starts, so restart it after a change.
 | `RESUME` | `0` | a book opens [where its reader left it on the website](#the-page-from-the-website) (needs reader positions in force), and a book that is delivered again gets its page, highlights and notes back |
 | `FULLSCREEN` | `0` | Folio's pages on the [whole screen](#full-screen), without the browser's bars (needs `HOME=1` and `LIPC=1`) |
 | `FULLSCREEN_LINKS` | none | numbers of `HOME_LINK_` entries, separated by commas, as in `1` or `1,3`: their [sites open in full screen](#sites-in-full-screen), inside a page of kindled's (needs `FULLSCREEN=1`). A number that cannot be used is left out and named by `doctor`; its link stays an ordinary one |
+| `OFFLINE` | `0` | [without a network](#without-a-network) the pages say so, what is done meanwhile is kept and sent later, and the Kindle's airplane mode question does not block the browser (needs `HOME=1` and `LIPC=1`) |
 | `POLL_INTERVAL` | `300` | seconds between passes |
 | `FAST_POLL` | `30` | while awake: seconds between looks at the local reading state, and the first gap between questions to the server. `0` switches the fast path off. Needs `LIPC=1` |
 | `PROBE_MAX` | `300` | the longest gap between questions to the server. `0` keeps it at `FAST_POLL` |
@@ -262,6 +269,11 @@ one per look.
 
 A pass that a pause, a frozen firmware or a busy lock stopped is quiet: one
 plain wait, no requests in between.
+
+With [`OFFLINE=1`](#without-a-network) kindled knows whether there is a network at
+all. Without one no pass runs and no question is sent, for as long as it lasts,
+and none counts as failed; the network's return starts the pass that was left
+out within seconds.
 
 ## What a pass does
 
@@ -385,8 +397,9 @@ about once per MiB of a download.
 The stock Home and Library of a Kindle that is not registered show an error or
 nothing. Folio Home takes their place without replacing them: it is a page in
 the Kindle's own browser, served by kindled on `127.0.0.1`. A tap on a book
-opens it in the stock reader. It has no script and nothing from outside, works
-offline, and is sized for the Paperwhite 12's browser (636 x 740 CSS pixels, or
+opens it in the stock reader. It has nothing from outside and no script, except
+for a small one while there is [no network](#without-a-network). It works
+offline and is sized for the Paperwhite 12's browser (636 x 740 CSS pixels, or
 636 x 848 in [full screen](#full-screen)) so that nothing scrolls.
 
 `HOME=1` serves it. Opening books and the browser goes through `lipc`, so it
@@ -524,7 +537,8 @@ started, or ends before the daemon, there is no full screen until the next start
 and the log says so.
 
 In daily use the daemon has about 1.9 MB resident, the guard 0.5 MB and the
-`lipc-wait-event` process 1.4 MB.
+`lipc-wait-event` process 1.4 MB. [`OFFLINE=1`](#without-a-network) adds one more of
+the last.
 
 **What is not covered.**
 
@@ -645,8 +659,10 @@ One thread talks to Folio for all of this: one request at a time, none
 repeated, at most 30 a minute, and it waits when Folio says so. When the answer
 takes more than two and a half seconds the page says *Asking Folio* and tries
 again by itself. A few screens and covers stay in memory, a screen for two
-minutes at most; nothing is written to the userstore. Offline it says so, and
-the books on the Kindle still open from Home.
+minutes at most; nothing is written to the userstore. When Folio cannot be
+reached it says so, and the books on the Kindle still open from Home. With
+[`OFFLINE=1`](#without-a-network) the screens seen before can still be opened
+without a network, and a book can be sent from them.
 
 ## Readers
 
@@ -674,10 +690,10 @@ described above.
   *Make it mine* takes over a book of somebody else.
 
 The choice of reader is kept in memory and written down by the next pass of the
-daemon; after a restart the last one written is active. A pass started by hand
-beside the daemon does not know the choice and leaves the stored one alone.
-Ownership comes with the manifest, so *Make it mine* and a book just sent show
-on Home and in the Library after the next sync.
+daemon, or at once without a network when `OFFLINE=1`; after a restart the last
+one written is active. A pass started by hand beside the daemon does not know the
+choice and leaves the stored one alone. Ownership comes with the manifest, so *Make
+it mine* and a book just sent show on Home and in the Library after the next sync.
 
 ### Children
 
@@ -710,10 +726,11 @@ next full pass, or with *Sync now*.
 
 - **Nothing switches by itself**: whoever hands the Kindle to a child chooses the
   child first.
-- **After a restart** the reader is the last one a pass has written down. A switch
-  to the child made without a network, or while kindled is paused, is only in
-  memory: when the Kindle restarts before the next sync, the reader from before is
-  back.
+- **After a restart** the reader is the last one that was written down. A switch
+  to the child made without a network and with `OFFLINE=0`, or while kindled is
+  paused, is only in memory: when the Kindle restarts before the next sync, the
+  reader from before is back. With `OFFLINE=1` a switch without a network is
+  written down at once.
 - A child beyond the sixth reader is not on the Kindle, like any other reader.
 - A kindled older than 0.10.0 shows a child the filtered catalog, but every book on
   the Kindle, and lets them switch with one tap. Folio's page of the Kindle says
@@ -878,6 +895,93 @@ book where the Kindle has it.
 **Switching it off**: `RESUME=0` and a restart. Pages that were set stay as they
 are.
 
+## Without a network
+
+With `OFFLINE=1` (it needs `HOME=1` and `LIPC=1`) one sentence is the whole of it:
+**what you have started is on the Kindle and works without a network; whatever you
+do meanwhile is kept and sent by itself when the network is back.** There is nothing
+to press, before or after.
+
+**How it knows.** kindled asks the Kindle whether Wi-Fi is switched on and
+connected, and one `lipc-wait-event` process tells it when that changes. It never
+concludes it from a request that failed: with Wi-Fi connected and the line down it
+behaves as with `OFFLINE=0`.
+
+**The bar** says `Offline · synced 10:55`, the time of the last sync that worked, or
+`Offline · 3 to send` while something waits. Where the bar is narrow only one half of
+it is there. In airplane mode the button beside it is **Turn on Wi-Fi**: it ends
+airplane mode, the page looks again every ten seconds, and the sync runs by itself
+once the Kindle is connected. With Wi-Fi on but no network there is no button,
+because the Kindle connects without one.
+
+**The Kindle's own question.** Without a network the browser asks the system for a
+connection at every page load, whatever the address. In airplane mode the Kindle then
+lays *Do you want to turn Airplane Mode off?* over the page, and no link works until it
+is answered; with Wi-Fi on but no network it shows that it is connecting, for up to two
+minutes, and then a list of networks. Two things keep that away:
+
+- While there is no network, and only then, every page of Folio has a small script. It
+  fetches the next page and puts it in the place of the old one, which is no page load
+  for the browser. It does so for links, for buttons and for a page that looks again by
+  itself. Once the network is back, the next tap is a page load again and the
+  script is gone.
+- The first page is still loaded: after the browser was started, or when you switch to
+  airplane mode with Folio open. In airplane mode kindled looks for the question for
+  about 12 seconds then, takes it away and tells the browser to go on without a network.
+  You may see it for a moment. kindled answers three times at most, and only a question
+  it has seen on the screen. Without a network but not in airplane mode the Kindle may
+  show once that it is connecting. When you follow a link to a site outside, the question
+  is yours.
+
+**Books.** Everything on Home and in the Library opens as always. Where you left a
+book, highlights and notes are sent with the next sync.
+
+**The catalog.** The screens you have seen since the daemon started, 24 at most, open
+again under the line *This page is as you saw it* with its time. Any other one says
+*The catalog needs a network.* From a book's page seen before you can send the book
+to this Kindle: it is written down, 20 books at most, stands under *On the way*, and
+Folio is asked for it when the network is back, in the order they were sent, also after
+a restart. When Folio then says no, because the book has been deleted for example,
+Home says so once and leads to the reason. *Remove*, *Keep it* and *Make it mine* need
+the network.
+
+**kb.** For a site of [`FULLSCREEN_LINKS`](#sites-in-full-screen) that offers it (kb
+does), kindled keeps copies of the documents you have started and of a few new ones:
+20 MB in all, looked after at most every ten minutes while the Kindle is awake and
+online. Without a network they stand in the place of the site, each a whole page
+under the same header. *Next*, *Finished* and *Mark as read*
+work, and you can write a comment or a reply; it stands under the page as waiting. Search,
+other documents and the comments of others need the network. When it is back, what you
+did is sent first, with the time you did it, and the next tap leads to the same page on
+the site. When the link was revoked or has expired, its copies are deleted and its page
+says so. A child gets none of this, like the site itself.
+
+The copies are the site's own pages, served by kindled itself: they run no script of
+their own and load nothing, and their forms reach nothing of Folio but the things
+above and the buttons of the header. They are not in a frame, because every new frame makes the
+browser ask for a network. Of the pages you turn in a document only the furthest and the
+last are sent, of the marks you set only the last; up to 140 comments and replies can
+wait for each site. The address of the link, which is a secret, is in none of the files
+and in no log line. New copies are written only while `MIN_FREE_MB` stays free. A
+document that does not arrive within a minute is tried again after 15 minutes, then
+ever later, and does not hold up the others. While kindled is
+[paused](#pausing) nothing is sent to the site or fetched from it. When the site does not answer although Wi-Fi is connected, the
+copies stay for another half minute before a tap tries the site again.
+
+**The files**, all in `/mnt/us/privatecloud`:
+
+```text
+outbox.json   books sent from the catalog that wait for Folio
+kept/         the copies of kb's documents, and what waits to be sent to the site
+```
+
+They are as readable as everything else on the userstore to whoever plugs the Kindle
+into a computer: the copies hold the text of your documents.
+
+**Switching it off**: `OFFLINE=0` and a restart. What still waits stays in the two
+places above and is sent when it is switched on again; to forget it, stop the daemon and
+delete them.
+
 ## Pausing
 
 Three independent ways, each leaving the books as they are:
@@ -892,7 +996,8 @@ Three independent ways, each leaving the books as they are:
 Folio Home only reads while kindled is paused, and is gone when it is stopped.
 With [full screen](#full-screen) on, the browser has its bars in both cases.
 `HOME_RETURN=0` switches off only the way back from a book, `FULLSCREEN=0` only
-full screen, `HOME=0` all of Folio Home.
+full screen, `OFFLINE=0` only what is done [without a network](#without-a-network),
+`HOME=0` all of Folio Home.
 
 ## Firmware fingerprint
 
@@ -943,7 +1048,11 @@ source gains an absolute path or a program that is not accounted for.
 | `lipc-get-prop com.lab126.appmgrd activeApp` | run | while a book opened from Home is watched, and before a sidecar is swapped |
 | `lipc-wait-event com.lab126.appmgrd` | one process, while a book opened from Home is being read | `HOME_RETURN=1` |
 | the same, once more | one process, while the daemon runs | `FULLSCREEN=1`: which application is in front |
-| `/tmp/.X11-unix/X0` | connect: read the titles and sizes of the windows, rewrite the title of the browser's | `FULLSCREEN=1`: when a Folio page is drawn and in the seconds after, when something else comes to the front, and when the daemon starts, stops or dies. `doctor` only looks whether it is there |
+| the same for `com.lab126.wifid` | one process, while the daemon runs | `OFFLINE=1`: Wi-Fi connects, disconnects or is switched off |
+| `lipc-get-prop com.lab126.cmd wirelessEnable` and `com.lab126.wifid cmState` | run | `OFFLINE=1`: is there a network? With a page or a look of the sync loop, at most every 3 seconds |
+| `lipc-set-prop com.lab126.cmd wirelessEnable 1` | run | `OFFLINE=1`: *Turn on Wi-Fi* |
+| `lipc-set-prop com.lab126.pillow pillowAlert …`, then `com.lab126.browserConnectionUtils wirelessOn cancel` | run | `OFFLINE=1`, in airplane mode: the answer to the Kindle's question over a browser kindled has just started |
+| `/tmp/.X11-unix/X0` | connect: read the titles and sizes of the windows, rewrite the title of the browser's | `FULLSCREEN=1`: when a Folio page is drawn and in the seconds after, when something else comes to the front, and when the daemon starts, stops or dies. `OFFLINE=1`: only read, for the seconds after a start of the browser in airplane mode. `doctor` only looks whether it is there |
 | `screen-guard`, a copy of the binary in memory (`/proc/self/exe` read, `/proc/self/fd/<n>` run; the binary itself where no copy can be made) | one process, waiting | `FULLSCREEN=1`, while the daemon runs |
 | `lipc-set-prop com.lab126.appmgrd saveContextToView …` | run | `FULLSCREEN=1` and `HOME_RETURN=1`: Folio Home, just before a book opens; the Kindle's library instead, when the Kindle refuses the book or the daemon stops while it is being read (not while kindled is paused or the firmware is not accepted) |
 | `lipc-set-prop com.lab126.appmgrd startView …` | run | `FULLSCREEN=1`: *Close* shows the Kindle's home screen |
@@ -951,8 +1060,9 @@ source gains an absolute path or a program that is not accounted for.
 
 The files under `/var/run` are on tmpfs; where that cannot be written they are
 in `/tmp`. Programs are found through `PATH`. The only machine kindled talks to
-is the one in `SERVER_URL`; `kindled doctor --online` also asks the sites of
-`FULLSCREEN_LINKS`, once each.
+is the one in `SERVER_URL`. `kindled doctor --online` also asks the sites of
+`FULLSCREEN_LINKS`, once each, and with `OFFLINE=1` the daemon asks them for the
+copies it keeps. The device token never goes there.
 
 Inside `/mnt/us`, outside its own directory, kindled writes to `DOCUMENT_DIR`,
 to `THUMBNAIL_DIR` (only with `THUMBNAILS=1`) and to
@@ -1009,7 +1119,11 @@ same browser, or another process, that tries to read it or press its buttons:
    page's own. `null` and foreign ones are refused.
 4. The page allows itself no script and nothing external
    (`Content-Security-Policy: default-src 'none'`), and escapes everything it
-   shows.
+   shows. [Without a network](#without-a-network) it allows one script, by the
+   hash of its text (`script-src 'sha256-…'`), and that script may talk to
+   kindled only (`connect-src 'self'`). Any other script stays forbidden, in the
+   copies of kb's pages too. The script marks its requests with a header, which
+   another web page cannot send; no check is left out for it.
 5. A book is named by its id and looked up in kindled's own state; a path is
    never taken from a request. Requests are small, one at a time and limited in
    time.
@@ -1117,6 +1231,9 @@ Tests do not say what a Kindle does. This does.
 | a site in full screen: Wi-Fi off, a real finger | stage 15, L4 and L7 |
 | `RESUME=1` without Wi-Fi | stage 16, R6 |
 | a child's profile without a network, and a restart then | stage 17, K4 |
+| `OFFLINE=1`: the bar and *Turn on Wi-Fi*; the sync within seconds of the network's return; the answer to the airplane mode question by kindled itself; hours without a network, asleep and awake | stage 18, N1 to N5 |
+| `OFFLINE=1`: a book sent without a network, over a restart of the Kindle; the chosen reader after one | stage 18, N6 and N7 |
+| `OFFLINE=1`: kb's copies, a page turned and a comment written without a network | stage 18, N8 and N9 |
 | battery use over weeks | R11, C12, P9, S10 |
 
 **What the design rests on**, measured by hand on the same device:
@@ -1151,6 +1268,12 @@ Tests do not say what a Kindle does. This does.
   seconds sooner than through the Kindle's library. One return uses it up.
 - `startView` shows the Kindle's home screen; the browser and its title stay as
   they are behind it.
+- On the same Kindle with firmware 5.19: `wirelessEnable` is `0` in airplane mode and
+  `1` otherwise, and `cmState` is `CONNECTED` only with a network. A page from
+  `127.0.0.1` loads without one, but a browser started in airplane mode asks for a
+  connection, and its links are dead until the question is answered. Two calls by hand
+  do that: `pillowAlert` takes it away, and `wirelessOn cancel` lets the browser go on;
+  the first alone leaves it stuck.
 - A sidecar is `<name>.azw3f` (the page) and `<name>.azw3r` (highlights and
   notes). The reader honours one that was swapped while the book was closed. It
   writes the sidecar in the second the book is closed, and nothing in the
@@ -1179,7 +1302,8 @@ Folio Home and nothing built on it.
 #   mntroot rw && rm /etc/upstart/kindled.conf; mntroot ro
 rm -r /mnt/us/extensions/folio                      # the KUAL menu
 rm -r /mnt/us/privatecloud                          # binary, config, state, log, Folio Home's cache,
-                                                    # and the bookmarks put aside for other readers
+                                                    # the bookmarks put aside for other readers, and
+                                                    # what was kept for the time without a network
 ```
 
 What stays is yours to keep or delete: the books in `DOCUMENT_DIR` with their

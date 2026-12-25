@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -710,6 +711,135 @@ fn is_offline(error: &minreq::Error) -> bool {
     }
 }
 
+/// An answer of a site of the owner's that is not Folio.
+pub struct SiteReply<'a> {
+    pub status: i32,
+    /// The `Retry-After` header in seconds, when it is a number.
+    pub retry_after: Option<u64>,
+    pub body: SiteBody<'a>,
+}
+
+/// The body of such an answer, read as it comes, and never past the cap of the
+/// request. Reading it ends with an error soon after `stop` says so.
+pub struct SiteBody<'a> {
+    parts: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    part: std::io::Cursor<Vec<u8>>,
+    /// How much of the cap is left.
+    left: u64,
+    stop: &'a dyn Fn() -> bool,
+}
+
+/// What `SiteBody` holds in memory is a few of these.
+const SITE_PART_BYTES: usize = 16 * 1024;
+/// How often somebody who waits for a site asks whether to go on.
+const SITE_STEP: Duration = Duration::from_millis(200);
+
+/// One request to a site of the owner's: a GET, or a POST of `form`, which is
+/// urlencoded already. Neither the device token nor anything else of ours goes
+/// with it, a redirect is an answer like any other, and the whole exchange is
+/// limited to `timeout_secs` and `cap` bytes. `None` without an answer, or
+/// when `stop` ended the wait: the reason is not passed on, because an error
+/// text may repeat the address, and the address of a site can be a secret.
+///
+/// The request runs on a thread of its own: a read that waits for the network
+/// cannot be told to stop, but whoever waits for it can leave. The thread then
+/// ends at the next part that comes, or with the time limit, and does nothing
+/// with what it read.
+pub fn ask_a_site<'a>(
+    url: &str,
+    form: Option<String>,
+    timeout_secs: u64,
+    cap: u64,
+    stop: &'a dyn Fn() -> bool,
+) -> Option<SiteReply<'a>> {
+    let request = match form {
+        None => minreq::get(url),
+        Some(form) => minreq::post(url)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")
+            .with_body(form),
+    }
+    .with_follow_redirects(false)
+    .with_timeout(timeout_secs);
+    let (say, heard) = mpsc::sync_channel(1);
+    let (hand, parts) = mpsc::sync_channel(2);
+    thread::Builder::new()
+        .name("site".into())
+        .spawn(move || {
+            let Ok(mut response) = request.send_lazy() else {
+                return;
+            };
+            // minreq makes this answer up when the line went dead before the
+            // first one.
+            if response.reason_phrase == "Server did not provide a status line"
+                || say.send((response.status_code, retry_after(&response))).is_err()
+            {
+                return;
+            }
+            loop {
+                let mut part = vec![0u8; SITE_PART_BYTES];
+                let read = response.read(&mut part);
+                let last = !matches!(read, Ok(1..));
+                let part = read.map(|length| {
+                    part.truncate(length);
+                    part
+                });
+                if hand.send(part).is_err() || last {
+                    return;
+                }
+            }
+        })
+        .ok()?;
+    let (status, retry_after) = wait_for(&heard, stop).ok().flatten()?;
+    let part = std::io::Cursor::new(Vec::new());
+    let body = SiteBody { parts, part, left: cap, stop };
+    Some(SiteReply { status, retry_after, body })
+}
+
+/// The next thing from the thread that talks to the site; `None`: it has
+/// ended. An error when `stop` ended the wait.
+fn wait_for<T>(parts: &mpsc::Receiver<T>, stop: &dyn Fn() -> bool) -> std::io::Result<Option<T>> {
+    loop {
+        if stop() {
+            return Err(std::io::Error::other("stopped"));
+        }
+        match parts.recv_timeout(SITE_STEP) {
+            Ok(part) => return Ok(Some(part)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+impl SiteBody<'_> {
+    /// Was it as long as its cap, so that there may be more?
+    pub fn is_full(&self) -> bool {
+        self.left == 0
+    }
+}
+
+impl Read for SiteBody<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let read = Read::take(&mut self.part, self.left).read(buffer)?;
+            if read > 0 || buffer.is_empty() || self.is_full() {
+                self.left = self.left.saturating_sub(read as u64);
+                return Ok(read);
+            }
+            match wait_for(&self.parts, self.stop)? {
+                None => return Ok(0),
+                Some(part) => self.part = std::io::Cursor::new(part?),
+            }
+        }
+    }
+}
+
+fn retry_after(response: &minreq::ResponseLazy) -> Option<u64> {
+    response
+        .headers
+        .get("retry-after")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
 /// Download tuning. Production uses `Tuning::default()`; tests shrink it.
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning {
@@ -1135,10 +1265,7 @@ impl<'a> Client<'a> {
                 }
             })?;
         let status = response.status_code;
-        let retry_after = response
-            .headers
-            .get("retry-after")
-            .and_then(|value| value.trim().parse::<u64>().ok());
+        let retry_after = retry_after(&response);
         let mut body = Vec::new();
         Read::take(response, cap as u64 + 1)
             .read_to_end(&mut body)

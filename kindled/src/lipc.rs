@@ -32,6 +32,12 @@
 //! Reader positions (POSITIONS=1) ask `activeApp` once more, before the
 //! sidecar of a book is swapped: not while the reader application is in front.
 //! So does the website's page (RESUME=1), before it is written into one.
+//! Without a network (OFFLINE=1, network.rs) it asks and tells three more:
+//!   com.lab126.cmd   wirelessEnable    (0 in airplane mode; set to 1 to end it)
+//!   com.lab126.wifid cmState           (CONNECTED, or what else)
+//!   com.lab126.pillow pillowAlert, then com.lab126.browserConnectionUtils
+//!     wirelessOn                       (answers the airplane mode question)
+//! and keeps one reader of wifid's events for as long as the daemon runs.
 //! Verified on a Paperwhite 12 (firmware 5.18.5.0.1) by hand on 2026-12-20,
 //! NOT yet from kindled: the staged rollout in the runbook confirms them.
 //!
@@ -54,6 +60,9 @@ thread_local! {
     pub static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The property the Kindle refuses to set (a test's choice).
     pub static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// What `wirelessEnable` and `cmState` say (a test's choice).
+    pub static NETWORK: std::cell::Cell<(Option<&'static str>, Option<&'static str>)> =
+        const { std::cell::Cell::new((None, None)) };
 }
 #[cfg(not(test))]
 thread_local! {
@@ -154,16 +163,77 @@ pub fn open_browser(config: &Config, url: &str) -> bool {
 }
 
 /// `lipc-set-prop com.lab126.appmgrd start app://com.lab126.browser?url=<url>`,
-/// and nothing else.
+/// the one place where the browser is started. In airplane mode the system
+/// then asks its question over the page, so it is looked for (network.rs).
 pub fn start_browser(config: &Config, url: &str) -> bool {
     if !config.lipc {
         return false;
     }
-    set_prop_checked(&[
+    let started = set_prop_checked(&[
         "com.lab126.appmgrd",
         "start",
         &format!("app://{APP_BROWSER}?url={url}"),
-    ])
+    ]);
+    if started {
+        crate::network::watch_alert(config);
+    }
+    started
+}
+
+/// The longest wait for one of the two answers about the network: a page may
+/// be waiting for them.
+const NETWORK_BOUND: Duration = Duration::from_secs(2);
+
+/// `lipc-get-prop com.lab126.cmd wirelessEnable`: `0` in airplane mode.
+pub fn wireless_enable(config: &Config) -> Option<String> {
+    #[cfg(test)]
+    if config.lipc {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return NETWORK.with(|network| network.get()).0.map(String::from);
+    }
+    ask_network(config, "com.lab126.cmd", "wirelessEnable")
+}
+
+/// `lipc-get-prop com.lab126.wifid cmState`: `CONNECTED` with a network.
+pub fn connection_state(config: &Config) -> Option<String> {
+    #[cfg(test)]
+    if config.lipc {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return NETWORK.with(|network| network.get()).1.map(String::from);
+    }
+    ask_network(config, "com.lab126.wifid", "cmState")
+}
+
+fn ask_network(config: &Config, service: &str, property: &str) -> Option<String> {
+    if !config.lipc || cfg!(test) {
+        return None;
+    }
+    run_bounded("lipc-get-prop", &[service, property], NETWORK_BOUND, true)
+        .1
+        .map(|text| text.trim().trim_matches('"').to_string())
+        .filter(|text| !text.is_empty())
+}
+
+/// `lipc-set-prop com.lab126.cmd wirelessEnable 1`: ends airplane mode.
+pub fn turn_wireless_on(config: &Config) -> bool {
+    config.lipc && set_prop_checked(&["com.lab126.cmd", "wirelessEnable", "1"])
+}
+
+/// Answers the question about airplane mode the system has laid over the
+/// browser. Two calls, in this order: the first takes the alert away, the
+/// second tells the browser, which waits for the answer, to go on without a
+/// network. The first alone leaves the browser stuck. The second is sent only
+/// once `gone` says that the alert has left the screen: then it was this one.
+/// False: there was nothing to answer, or the Kindle did not take it.
+pub fn answer_airplane_alert(config: &Config, gone: &dyn Fn() -> bool) -> bool {
+    config.lipc
+        && set_prop_checked(&[
+            "com.lab126.pillow",
+            "pillowAlert",
+            r#"{"clientParams":{"alertId":"turnWirelessOnAlert","dismiss":true}}"#,
+        ])
+        && gone()
+        && set_prop_checked(&["com.lab126.browserConnectionUtils", "wirelessOn", "cancel"])
 }
 
 /// `lipc-set-prop -s com.lab126.appmgrd saveContextToView FOLIO:0:app://com.lab126.browser?url=<home_url>`:
@@ -267,19 +337,38 @@ pub fn wait_browser_events(config: &Config, max_secs: u64) -> Option<Child> {
     spawn_events(
         "lipc-wait-event",
         max_secs,
+        "com.lab126.appmgrd",
         "appActivating,appStateChange,processExited",
+    )
+}
+
+/// The same for Wi-Fi: a line whenever the Kindle connects, disconnects or
+/// enters or leaves airplane mode, which takes Wi-Fi's interface away.
+pub fn wait_network_events(config: &Config, max_secs: u64) -> Option<Child> {
+    if !config.lipc {
+        return None;
+    }
+    if cfg!(test) {
+        SPAWNS.with(|n| n.set(n.get() + 1));
+        return None;
+    }
+    spawn_events(
+        "lipc-wait-event",
+        max_secs,
+        "com.lab126.wifid",
+        "cmStateChange,cmConnected,cmDisconnected,cmIntfNotAvailable",
     )
 }
 
 /// The spawn of `wait_app_events`, with the program injectable so tests can
 /// run a script that stands in for `lipc-wait-event`.
 pub fn spawn_wait_event(program: &str, max_secs: u64) -> Option<Child> {
-    spawn_events(program, max_secs, "appActivating,appStateChange")
+    spawn_events(program, max_secs, "com.lab126.appmgrd", "appActivating,appStateChange")
 }
 
-/// A child that prints these events of appmgrd's and ends with the thread
+/// A child that prints these events of `publisher` and ends with the thread
 /// that starts it here, so with the daemon too, however the daemon ends.
-fn spawn_events(program: &str, max_secs: u64, events: &str) -> Option<Child> {
+fn spawn_events(program: &str, max_secs: u64, publisher: &str, events: &str) -> Option<Child> {
     use std::os::unix::process::CommandExt;
     let daemon = std::process::id();
     let mut command = Command::new(program);
@@ -288,7 +377,7 @@ fn spawn_events(program: &str, max_secs: u64, events: &str) -> Option<Child> {
             "-m",
             "-s",
             &max_secs.to_string(),
-            "com.lab126.appmgrd",
+            publisher,
             events,
         ])
         .stdin(Stdio::null())
@@ -459,6 +548,61 @@ mod tests {
                 "-s com.lab126.appmgrd saveContextToView \
                  KPP_LIBRARY:0:app://com.lab126.KPPMainApp?view=KPP_LIBRARY",
             ]
+        );
+    }
+
+    #[test]
+    fn the_calls_about_the_network_spawn_nothing_when_lipc_is_off_and_count_when_it_is_on() {
+        for (lipc, each) in [(false, 0), (true, 1)] {
+            let config = config(lipc);
+            let before = spawns();
+            assert_eq!(wireless_enable(&config), None);
+            assert_eq!(connection_state(&config), None);
+            assert!(wait_network_events(&config, 60).is_none());
+            assert_eq!(turn_wireless_on(&config), lipc);
+            assert_eq!(spawns(), before + 4 * each);
+        }
+        assert!(!answer_airplane_alert(&config(false), &|| panic!("nothing was dismissed")));
+    }
+
+    #[test]
+    fn the_airplane_question_is_dismissed_first_and_the_browser_told_once_it_is_gone() {
+        const DISMISS: &str = "com.lab126.pillow pillowAlert \
+            {\"clientParams\":{\"alertId\":\"turnWirelessOnAlert\",\"dismiss\":true}}";
+        const GO_ON: &str = "com.lab126.browserConnectionUtils wirelessOn cancel";
+        let on = config(true);
+        let calls = || CALLS.with(|calls| calls.borrow().clone());
+        let forget = || CALLS.with(|calls| calls.borrow_mut().clear());
+
+        forget();
+        // Asked between the two calls, not before the first one.
+        let gone = || {
+            assert_eq!(calls(), [DISMISS]);
+            true
+        };
+        assert!(answer_airplane_alert(&on, &gone));
+        assert_eq!(calls(), [DISMISS, GO_ON]);
+
+        // An alert that stays is another one: the browser is told nothing.
+        forget();
+        assert!(!answer_airplane_alert(&on, &|| false));
+        assert_eq!(calls(), [DISMISS]);
+
+        // A Kindle that refuses the first call does not get the second.
+        forget();
+        REFUSED.with(|refused| refused.set(Some("pillowAlert")));
+        assert!(!answer_airplane_alert(&on, &|| true));
+        REFUSED.with(|refused| refused.set(None));
+        assert_eq!(calls(), [DISMISS]);
+    }
+
+    #[test]
+    fn turning_wi_fi_on_sets_the_one_property() {
+        CALLS.with(|calls| calls.borrow_mut().clear());
+        assert!(turn_wireless_on(&config(true)));
+        assert_eq!(
+            CALLS.with(|calls| calls.borrow().clone()),
+            ["com.lab126.cmd wirelessEnable 1"]
         );
     }
 

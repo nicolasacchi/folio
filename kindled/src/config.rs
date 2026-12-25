@@ -111,6 +111,13 @@ pub struct Config {
     /// The socket of the Kindle's X server. Not a config key: only tests
     /// point it anywhere else.
     pub x_socket: PathBuf,
+
+    // ---- Without a network (0.11.0) --------------------------------------
+    /// The pages say when there is no network, what is done meanwhile is kept
+    /// and sent later, and the airplane mode question does not stay over the
+    /// browser (`OFFLINE`, default off; needs `HOME=1` and `LIPC=1`). See
+    /// network.rs.
+    pub offline: bool,
 }
 
 pub const DEFAULT_MIN_FREE_MB: u64 = 200;
@@ -301,6 +308,7 @@ impl Config {
             resume: false,
             fullscreen: false,
             x_socket: PathBuf::from(crate::screen::SOCKET),
+            offline: false,
         }
     }
 
@@ -389,6 +397,7 @@ impl Config {
         config.positions = values.get("POSITIONS").is_some_and(|s| is_enabled(s));
         config.resume = values.get("RESUME").is_some_and(|s| is_enabled(s));
         config.fullscreen = values.get("FULLSCREEN").is_some_and(|s| is_enabled(s));
+        config.offline = values.get("OFFLINE").is_some_and(|s| is_enabled(s));
         if let Some(value) = values.get("HOME_PORT") {
             match parse_home_port(value) {
                 Some(port) => config.home_port = port,
@@ -485,7 +494,11 @@ fn initial_body(server_url: &str, api_token: &str) -> String {
          # FULLSCREEN=0\n\
          # The numbers of the links above (1,2) that are shown in full screen too, under a header of Folio's\n\
          # (needs FULLSCREEN=1, and a site that allows it; see README).\n\
-         # FULLSCREEN_LINKS=\n",
+         # FULLSCREEN_LINKS=\n\
+         # Offline: without a network the pages say so, what you do meanwhile is kept and sent by itself when\n\
+         # the network is back, and the Kindle's airplane mode question does not block the browser (needs\n\
+         # HOME=1 and LIPC=1; see README).\n\
+         # OFFLINE=0\n",
         server_url.trim_end_matches('/'),
         api_token,
         DEFAULT_DOCUMENT_DIR,
@@ -1193,6 +1206,20 @@ mod tests {
         let body = initial_body("http://h:1", "tok");
         assert!(body.lines().any(|l| l == "# RESUME=0"));
         assert!(!body.lines().any(|l| l.starts_with("RESUME=")));
+    }
+
+    #[test]
+    fn offline_is_off_by_default_and_reads_like_the_other_switches() {
+        assert!(!load_text("offline-default", "HOME=1\nLIPC=1").offline);
+        for on in ["1", "true", "yes", "on"] {
+            assert!(load_text("offline-on", &format!("OFFLINE={on}")).offline, "{on}");
+        }
+        for off in ["0", "false", "no", "off", "", "2"] {
+            assert!(!load_text("offline-off", &format!("OFFLINE={off}")).offline, "{off}");
+        }
+        let body = initial_body("http://h:1", "tok");
+        assert!(body.lines().any(|l| l == "# OFFLINE=0"));
+        assert!(!body.lines().any(|l| l.starts_with("OFFLINE=")));
     }
 
     #[test]

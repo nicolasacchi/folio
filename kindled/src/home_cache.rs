@@ -11,7 +11,9 @@
 //! a missing cover must not turn passes into retries or show up as a sync
 //! error on the device page. The HTTP thread only ever calls `load` and
 //! `read_cover`, and `choose_reader`, which keeps the reader chosen on the
-//! People screen in memory until the next pass stores it.
+//! People screen in memory until the next pass stores it. With `OFFLINE=1` it
+//! stores the choice itself while there is no network, and so no pass
+//! (`store_choice`).
 //!
 //! Reader profiles (0.6.0) ride in the same file: the readers the server
 //! announced, the default one, the owner of each book and the stored choice.
@@ -186,9 +188,9 @@ impl Default for Library {
 }
 
 /// The reader chosen on the People screen since this daemon started. RAM
-/// only: the HTTP thread sets it and never writes a file; the next Normal
-/// pass stores it in `library.json` (see `refresh`), from where it is read
-/// again after a restart.
+/// only: the next Normal pass stores it in `library.json` (see `refresh`), or
+/// `store_choice` does without a network, and from there it is read again
+/// after a restart.
 static CHOSEN_READER: Mutex<Option<String>> = Mutex::new(None);
 
 fn chosen_slot() -> MutexGuard<'static, Option<String>> {
@@ -759,6 +761,23 @@ fn write_library_if_changed(config: &Config, library: &Library) -> std::io::Resu
     drop(file);
     fs::rename(&tmp, &target)?;
     Ok(true)
+}
+
+/// Writes the reader chosen on this Kindle into `library.json` right away, for
+/// a choice made while no pass can store it (there is no network). Only an id
+/// the file has a reader for. The caller makes sure that no pass is running:
+/// that one writes the whole file anew.
+pub fn store_choice(config: &Config, id: &str) {
+    let Some(mut library) = read_library(&library_file(config)) else {
+        return;
+    };
+    if !library.has_reader(id) {
+        return;
+    }
+    library.chosen_reader = Some(id.to_string());
+    if let Err(error) = write_library_if_changed(config, &library) {
+        logln!("home: the chosen reader is not stored ({error}); a restart forgets the choice");
+    }
 }
 
 /// Counts for `kindled home status` / doctor: `(titles, covers, cover bytes)`;
@@ -2233,6 +2252,33 @@ mod tests {
         pass();
         assert_eq!(load(&config).chosen_reader.as_deref(), Some("2"));
         forget_chosen_reader();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_choice_made_without_a_network_survives_a_restart_and_changes_nothing_else() {
+        let (root, config) = fixture("store-choice");
+        // No library yet: nothing is made up.
+        store_choice(&config, "2");
+        assert!(!library_file(&config).exists());
+
+        let mut library = Library {
+            readers: serde_json::from_value(serde_json::json!([
+                { "id": "1", "name": "Elmer" },
+                { "id": "2", "name": "Serena" },
+            ]))
+            .unwrap(),
+            ..Library::default()
+        };
+        library.books.insert("b".into(), entry_of("Il faro", Some("1")));
+        fs::create_dir_all(dir(&config)).unwrap();
+        write_library_if_changed(&config, &library).unwrap();
+        store_choice(&config, "2");
+        library.chosen_reader = Some("2".into());
+        assert_eq!(load(&config), library);
+        // Nobody Folio knows: the stored one stays.
+        store_choice(&config, "9");
+        assert_eq!(load(&config), library);
         fs::remove_dir_all(&root).unwrap();
     }
 
