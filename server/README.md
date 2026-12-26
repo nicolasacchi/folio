@@ -65,9 +65,39 @@ with `LIBRARY_ROOT`).
   again. The book itself stays, with its reading places, notes and
   deliveries, and so does each title, author or other field that was changed
   in Folio since. `?category=fiction/sf` names the shelf of a book that has
-  none, and `kindle=1` also sends the book to the reader's preferred Kindle,
-  or to the only one there is. Deleting the book in Folio and sending it
+  none, and `kindle=1` also sends the book to the reader's Kindle: the one
+  they set as preferred on the Devices page, else the only one seen in the
+  last 30 days, else the only one there is. The website uses the same one
+  where nobody names a Kindle. Deleting the book in Folio and sending it
   again makes a new one.
+- **A book that leaves the Kindle by itself** (`Deliveries::Expiry`): with
+  `kindle=1`, a program can add `keep_days=14` (1 to 365). When that many
+  days have passed since the book arrived on the Kindle or was last sent,
+  Folio asks the Kindle to remove it, on the day after the one the book's
+  page names; it stays in the library. A highlight or a note of any reader,
+  made on a Kindle or on the website, keeps it there for good. So does
+  sending it by hand, or "Keep it" on its page. A reader in the middle of it,
+  who opened it in the last 14 days, only puts it off. Both still count after
+  Folio has asked, until the Kindle deletes the book: it sends what was read
+  and noted first, and Folio's answer stops it. The answer to the program
+  repeats `keep_days` when it was taken. The Kindle needs `REMOVALS=1` and
+  `SDR_PUSH=1`; without them the book stays, and Folio asks only after a sync
+  without errors. The latest send says how long: one without `keep_days` is
+  for good.
+- **From a web page to a book** (`Library::WebBook`, "From the web" under
+  Upload): give an address, and the article on that page becomes an EPUB with
+  its pictures and goes to the Kindle chosen there, or only to the library.
+  Folio fetches the page itself (`Library::Fetcher`: public addresses only, 5
+  MB, one minute for the page and up to 40 pictures; it goes there directly,
+  also when `http_proxy` is set, because a proxy would look the address up once
+  more), so a page that needs a login or builds its text with JavaScript does
+  not work; "Your pages" (`/web_articles`) says so, and lets you try again.
+  `/web_articles/new?url=…` fills in the address: the page has a bookmark
+  button that uses it, and Folio installed on an Android phone is in the share
+  menu. The article is found by Readability, the reader view of Firefox, in a
+  process of its own with limits on its memory and its time
+  (`Library::ArticleProcess`): a page made to break the parser breaks only
+  that. Not for a child's profile.
 - **Notes for that program** (`Library::Notes`): with the same token,
   `GET /api/v1/library` lists the books that were sent this way, and
   `GET /api/v1/library/<key>/notes` gives the highlights and notes the
@@ -149,6 +179,19 @@ with `LIBRARY_ROOT`).
   reading-state summaries, file download by format, `.sdr` bundle
   GET/PUT with latest-mtime-wins. Consumed by `../kindled`. Only
   available (non-missing) files are offered.
+- **Words looked up on a Kindle** (`Library::Vocabulary`): the manifest's
+  `vocabulary_url` takes the Kindle's `vocab.db` as it is
+  (`PUT /api/v1/vocabulary`, at most 10 MB) and answers
+  `{"new": 3, "waiting": 4}`: the lookups that were not known, and all that have
+  no reader yet, the new ones among them. `SettleKindleLookupsJob` puts them into
+  the notebooks, after an upload and after every pass of the Kindle; one that
+  still waits 60 days after it came is given up. The file is opened read-only,
+  believed in nothing (`Library::VocabularyFile`; 422 for any other file), and
+  deleted afterwards. Of a longer list the newest 20,000 lookups are read. Each lookup is one row of `kindle_lookups` for good,
+  so a word its reader removed does not come back; an id is a place in a book, and
+  the same one with a later time is a new lookup. Words are looked up in the
+  local dictionary (`script/build_dictionary.rb`); one it does not know is kept
+  without a gloss, and a language other than English and Italian is left out.
 - **Notes export** (`Annotations::Export`, `/notes/export.md` or `.csv`):
   the Notes page's scope (`kind`, `reader`, `q`), or one book's with
   `book_id`, as a file for anyone signed in, like the pages that show them.

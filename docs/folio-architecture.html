@@ -43,7 +43,7 @@ storage management ride the same device-initiated channel.</p>
 <ul>
   <li><strong>books</strong> — one row per logical work (<code>public_id</code> is the external id everywhere).</li>
   <li><strong>book_files</strong> — one row per format; <code>source</code> ∈ upload/converted/scan. Scan rows reference files in place (read-only mounts, e.g. the Komga library). Carries the <em>prepared delivery copy</em> columns (<code>prepared_path/sha256/size/at/source_sha256</code>) and the cached EXTH identity (<code>asin</code>, <code>cde_type</code>).</li>
-  <li><strong>devices</strong> — token-authenticated Kindles; telemetry columns (free/total bytes, battery, firmware, serial, kindled version) plus storage policy (<code>low_space_threshold_mb</code>, <code>auto_evict</code>) and the optional four digits that leave a child's profile there (<code>leave_code</code>).</li>
+  <li><strong>devices</strong> — token-authenticated Kindles; telemetry columns (free/total bytes, battery, firmware, serial, kindled version, address at home) plus storage policy (<code>low_space_threshold_mb</code>, <code>auto_evict</code>) and the optional four digits that leave a child's profile there (<code>leave_code</code>).</li>
   <li><strong>users</strong> — the people who sign in, and the <em>readers</em> of the Kindle's People screen: <code>name</code> (1 to 24 characters, what a person is called everywhere) beside the email used to sign in. Once signed in, anyone switches to any other reader from the header menu with no password (<code>PATCH /session?user_id=</code> points the session row at that user). A session therefore says nothing about who signed in: removing a user or an admin changing a password ends every session but the admin's own, and a self-service password reset ends them all.</li>
   <li><strong>child_books</strong> — a parent's word on one book for one child (<code>users.child</code>): <code>allowed</code> true adds it to the child's catalog, false hides it. A child's catalog (<code>ChildCatalog</code>) is the books whose category is in <code>users.child_categories</code> (JSON, at first <code>["fiction/kids_ya"]</code>), the added ones and every book with a delivery that is or was theirs, without the hidden ones. Every change touches the child's row.</li>
   <li><strong>reader_positions</strong> — where a reader left a book in the web reader: CFI, fraction, percent and the words at the top of the page, one row per book, user and variant. The <code>kindle_*</code> columns hold the same place as an offset into the Kindle's file, with the file and the save it was made from (<code>Reader::WebPlace</code>).</li>
@@ -52,6 +52,7 @@ storage management ride the same device-initiated channel.</p>
   <li><strong>reading_states</strong> — one <code>.sdr</code> bundle per book, device and reader (<code>user_id</code>; NULL is nobody's: a shared book no named reader has opened, and everything a Kindle uploads without naming a reader for a book with no owner). One file per row: <code>device-&lt;id&gt;.tar.gz</code> for nobody's, <code>device-&lt;id&gt;-user-&lt;uid&gt;.tar.gz</code> for a reader's. Parsed best-effort into <code>progress_percent</code>/<code>last_position</code> (MBP) with <code>content_mtime</code> as the reliable recency signal. Giving a book to a reader gives them nobody's state of it on that Kindle when they have none of their own, and so does a send that gives the delivery an owner (a new one, or a removed one sent again: a shared book comes back with its bookmark); a reader who is deleted leaves their Kindle states behind as nobody's (or, where nobody's exists already, they go).</li>
   <li><strong>device_syncs</strong> — one row per daemon pass (downloaded/removed/pushed/applied/errors, duration, free bytes) for the device-page history.</li>
   <li><strong>annotations</strong> — highlights/notes/bookmarks parsed from My&nbsp;Clippings.txt, deduped by SHA-256 fingerprint per device, matched to books by title + author word-set. <code>user_id</code> is who made it (NULL is nobody's): the reader whose sidecar holds it on a Kindle, the signed-in user in the web reader. See "Whose a highlight is" below.</li>
+  <li><strong>kindle_lookups</strong> — every word looked up on a Kindle, under the id its <code>vocab.db</code> gives it, which is its place in the book; the same place with a later time starts the row anew. <code>outcome</code> is <code>waiting</code> (nobody can say yet whose it is), <code>kept</code> (in that reader's <code>vocab_entries</code>) or <code>skipped</code> (a language without a notebook, or 60 days of waiting). The row stays when the word is removed from the notebook or its reader is deleted; the sentence is cleared once the lookup no longer waits.</li>
 </ul>
 
 <h2 id="device-api">Device API (manifest v4)</h2>
@@ -59,7 +60,7 @@ storage management ride the same device-initiated channel.</p>
 per-device <code>X-Api-Token</code>. The daemon is the only client; the
 contract is additive so old daemons keep working.</p>
 <pre>GET  /manifest                      → { version: 4, items: [...], removals: [...],
-                                        status_url, clippings_url,
+                                        status_url, clippings_url, vocabulary_url,
                                         readers: [...], default_reader, leave_code }
                                         items[].home = { progress_percent,
                                         last_read_at, cover: { url, sha256, size },
@@ -78,13 +79,16 @@ PUT  /books/:id/reading_state       → upload bundle (X-Sdr-Mtime, X-Reader-Id)
 GET  /books/:id/resume              → { ok, v, resume } where one reader is on the website (X-Reader-Id)
 POST /device/status                 → telemetry + sync report + on-disk book list
 POST /removals/:delivery_id/ack     → closes an eviction
-PUT  /clippings                     → whole My Clippings.txt</pre>
+PUT  /clippings                     → whole My Clippings.txt
+PUT  /vocabulary                    → whole vocab.db; { new, waiting }</pre>
 <p>Manifest <code>items[]</code> serve the <em>prepared</em> file's
 sha/size/filename (see <a href="#delivery-prep">delivery preparation</a>);
 <code>removals[]</code> list evict-requested deliveries with an ack URL.
 The status POST reconciles reality: books the daemon no longer has are
 closed out (<code>removed_at</code>, reason "missing on device"), pending
-deliveries found on disk get their <code>delivered_at</code> backfilled.</p>
+deliveries found on disk get their <code>delivered_at</code> backfilled.
+Its <code>lan_address</code> is the Kindle's IPv4 address at home: absent, the last one
+stays; <code>null</code> or anything else, there is none.</p>
 <p><strong>Folio Home fields.</strong> Each item also carries an optional
 <code>home</code> object (always present on this server, each member
 nullable): <code>progress_percent</code> and <code>last_read_at</code> are the
@@ -394,7 +398,18 @@ opened (delivered ≥ 7 days), dormant
 (untouched ≥ 45 days) — sized to clear the shortfall, never touching
 recently-active books. Suggestions surface on the device page
 (one-tap "remove all"); with <code>auto_evict</code> the status endpoint
-applies the plan automatically. Removals ride the manifest and the row
+applies the plan automatically. A delivery with <code>keep_days</code> (sent by a program,
+<code>PUT /library/:key?kindle=1&amp;keep_days=14</code>) is due on the day after
+<code>delivered_at</code> plus that many days (a new send moves <code>delivered_at</code>): at the next
+report of a pass that ran to its end without errors,
+<code>Deliveries::Expiry</code> asks for its removal with the reason <code>expired</code>. A highlight or
+note of any reader clears <code>keep_days</code> instead; a reader who opened the unfinished
+book in the last 14 days puts it off; a daemon with <code>removals</code> or <code>sdr_push</code>
+off is not asked. A pending <code>expired</code> removal is looked at again at every report, before
+every manifest and when a reading state or a note of the website comes in. The reading state the
+daemon uploads right before it deletes the book is stored and, when the book is to stay, answered
+409: the daemon then deletes nothing. An acknowledgement for a book that was sent again or kept in
+the meantime queues it again. Removals ride the manifest and the row
 survives as history. A device whose daemon reports <code>removals: false</code>
 is asked for none: the website says so instead of offering the button, and a
 removal still pending when that report arrives is taken back, because a book

@@ -28,8 +28,10 @@ module CatalogHelper
     "PrepareKindleFileJob" => "Copy for a Kindle",
     "RefreshReaderPicksJob" => "Picks for a reader on the Kindle",
     "ScanLibraryJob" => "Library scan",
+    "SettleKindleLookupsJob" => "Words looked up on a Kindle",
     "SolidQueue::RecurringJob" => "Clean-up of the job queue",
-    "TextCompanionJob" => "Text version of a PDF"
+    "TextCompanionJob" => "Text version of a PDF",
+    "WebArticleJob" => "Book from a web page"
   }.freeze
 
   def job_label(job_class)

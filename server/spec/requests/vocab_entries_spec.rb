@@ -89,6 +89,17 @@ RSpec.describe "Vocab notebook", type: :request do
         expect(response.body).not_to include("theirs")
       end
 
+      it "lists the word looked up last first, not the one that came in last" do
+        create(:vocab_entry, user: user, book: book, word: "website", looked_up_at: 1.day.ago)
+        create(:vocab_entry, user: user, book: book, word: "before", updated_at: 2.days.ago)
+        create(:vocab_entry, user: user, book: book, word: "kindle", looked_up_at: 3.days.ago)
+
+        get vocab_entries_path
+
+        expect(response.body.scan(/<b>(\w+)<\/b>/).flatten).to eq(%w[website before kindle])
+        expect(response.body).to include(I18n.l(3.days.ago.to_date, format: :long))
+      end
+
       it "filters by book" do
         other_book = create(:book, title: "Other Book")
         create(:vocab_entry, user: user, book: book, word: "inbook", lemma: "inbook")

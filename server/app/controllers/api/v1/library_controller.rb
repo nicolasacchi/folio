@@ -14,6 +14,7 @@ class Api::V1::LibraryController < ActionController::API
 
   MAX_BYTES = 200.megabytes
   KEY = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+  KEEP_DAYS = 1..365
 
   before_action :authenticate_import!
 
@@ -37,19 +38,28 @@ class Api::V1::LibraryController < ActionController::API
   end
 
   # category: a shelf of the taxonomy, for a book that has none. kindle=1: send
-  # the book on to the reader's Kindle too.
+  # the book on to the reader's Kindle too. keep_days, only with kindle=1: how many
+  # days after it arrived there, or was last sent, it leaves by itself.
   def update
     return render_error("the key is not a lower-case uuid", :unprocessable_content) unless KEY.match?(params[:key])
 
     category = params[:category].to_s.presence
     return render_error("unknown category", :unprocessable_content) unless category.nil? || shelf?(category)
 
+    kindle = ActiveModel::Type::Boolean.new.cast(params[:kindle])
+    if kindle && params.key?(:keep_days)
+      keep_days = params[:keep_days].to_s[/\A\d+\z/].to_i
+      unless KEEP_DAYS.cover?(keep_days)
+        return render_error("keep_days is not a whole number from 1 to 365", :unprocessable_content)
+      end
+    end
+
     path = UploadsController::STASH_ROOT.join("#{SecureRandom.uuid}.epub")
     return render_error("the book is over 200 MB", :content_too_large) unless receive(path)
     return render_error("the body is not an EPUB", :unsupported_media_type) unless Library::Import.epub?(path)
 
     render_result Library::Import.call(path, key: params[:key], token: @token, category: category,
-                                             kindle: ActiveModel::Type::Boolean.new.cast(params[:kindle]))
+                                             kindle: kindle, keep_days: keep_days)
   ensure
     FileUtils.rm_f(path) if path
   end

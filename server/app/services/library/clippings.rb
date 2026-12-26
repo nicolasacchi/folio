@@ -177,11 +177,18 @@ module Library
     # Kindle titles usually match our catalog title exactly (both come from
     # the same file metadata). Tie-break multiple matches by author.
     def match_book(raw_title, raw_author)
-      candidates = Book.where("LOWER(title) = ?", raw_title.downcase.strip).limit(10).to_a
+      candidates = titled(raw_title).limit(10).to_a
       return candidates.first if candidates.size <= 1 || raw_author.blank?
 
       wanted = normalize_author(raw_author)
       candidates.find { |book| author_matches?(book.author, wanted) } || candidates.first
+    end
+
+    # SQLite's LOWER leaves an accented capital as it is, hence the title in both
+    # ways.
+    def titled(raw_title)
+      title = raw_title.strip
+      Book.where("LOWER(title) IN (?)", [ title.downcase, title.downcase(:ascii) ])
     end
 
     def rematch_unmatched(device)

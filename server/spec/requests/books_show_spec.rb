@@ -17,6 +17,79 @@ RSpec.describe "Book detail page", type: :request do
     expect(response.body).not_to include("sent by another program")
   end
 
+  describe "the Kindles to send it to" do
+    let!(:book) { create(:book).tap { |book| create(:book_file, book: book, format: "azw3") } }
+
+    before { create(:device, name: "kindle-attic") }
+
+    it "has the only Kindle in use first, with the star, for a reader who chose none" do
+      create(:device, name: "kindle-kitchen", last_seen_at: 1.day.ago)
+
+      get book_path(book)
+
+      buttons = Nokogiri::HTML(response.body).css("form[action^='/deliveries'] button").map { |button| button.text.squish }
+      expect(buttons).to eq([ "Send to kindle-kitchen (your default)", "Send to kindle-attic" ])
+    end
+  end
+
+  describe "a book that leaves a Kindle by itself" do
+    let!(:book) { create(:book).tap { |book| create(:book_file, book: book, format: "azw3") } }
+    let!(:kindle) { create(:device, name: "kindle-kitchen") }
+    let!(:delivery) { create(:delivery, book: book, device: kindle, delivered_at: 3.days.ago, keep_days: 14) }
+
+    it "says after which day, also on that day" do
+      [ 3, 14 ].each do |days|
+        delivery.update!(delivered_at: days.days.ago)
+        last_day = ReadingSample.local_date(delivery.delivered_at + 14.days).strftime("%-d %B")
+
+        get book_path(book)
+        expect(response.body).to include("Leaves this Kindle after #{last_day}, unless somebody makes a note in it.")
+      end
+    end
+
+    it "names no day that has passed: it says that somebody is reading it, or that it leaves soon" do
+      delivery.update!(delivered_at: 20.days.ago)
+      get book_path(book)
+      expect(response.body).to include("Leaves this Kindle soon, unless somebody makes a note in it.")
+
+      create(:reading_state, book: book, device: kindle, content_mtime: 1.day.ago, progress_percent: 40)
+      get book_path(book)
+      expect(response.body).to include("Stays while somebody is reading it.")
+      expect(response.body).not_to include("Leaves this Kindle")
+    end
+
+    it "has a button that keeps it for good" do
+      get book_path(book)
+      button = Nokogiri::HTML(response.body).css("form button").find { |node| node.text.squish == "Keep it" }
+      expect(button).to be_present
+
+      delete button.parent["action"], headers: { "HTTP_REFERER" => book_url(book) }
+
+      expect(flash[:notice]).to eq("#{book.title} stays on kindle-kitchen.")
+      expect(delivery.reload).to have_attributes(keep_days: nil, status: "on device")
+      follow_redirect!
+      expect(response.body).not_to include("Leaves this Kindle")
+      expect(response.body).not_to include("Keep it")
+    end
+
+    it "says nothing of a book that stays" do
+      delivery.update!(keep_days: nil)
+      get book_path(book)
+      expect(response.body).not_to include("Leaves this Kindle")
+    end
+
+    it "says nothing once somebody made a note, or where the Kindle does not send what is read on it" do
+      note = create(:annotation, book: book, device: kindle)
+      get book_path(book)
+      expect(response.body).not_to include("Leaves this Kindle")
+
+      note.destroy!
+      kindle.update!(daemon_features: { "removals" => true, "sdr_push" => false })
+      get book_path(book)
+      expect(response.body).not_to include("Leaves this Kindle")
+    end
+  end
+
   describe "Reading section" do
     let!(:book) { create(:book) }
     let!(:kindle) { create(:device, name: "kindle-pw12") }

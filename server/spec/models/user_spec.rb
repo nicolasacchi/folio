@@ -174,4 +174,44 @@ RSpec.describe User, type: :model do
       expect(user.reload.preferred_kindle).to be_nil
     end
   end
+
+  describe "#default_kindle" do
+    def kindle(seen: nil) = create(:device, last_seen_at: seen)
+
+    it "is the chosen one, whatever else is in use" do
+      chosen = kindle(seen: 1.year.ago)
+      kindle(seen: 1.minute.ago)
+      user.update!(preferred_device: chosen)
+
+      expect(user.default_kindle).to eq(chosen)
+    end
+
+    it "is the only one seen in the last 30 days when none is chosen" do
+      kindle
+      kindle(seen: 31.days.ago)
+      in_use = kindle(seen: 29.days.ago)
+
+      expect(user.default_kindle).to eq(in_use)
+      expect(user.preferred_kindle).to be_nil
+    end
+
+    it "is the only one there is when none was seen in that time" do
+      expect(user.default_kindle).to be_nil
+
+      Device.web_reader!.update!(last_seen_at: 1.minute.ago)
+      only = kindle(seen: 1.year.ago)
+      expect(user.default_kindle).to eq(only)
+
+      only.update!(last_seen_at: nil)
+      expect(user.default_kindle).to eq(only)
+    end
+
+    it "is none when it could be one of several" do
+      asleep = Array.new(2) { kindle }
+      expect(user.default_kindle).to be_nil
+
+      asleep.each { |device| device.update!(last_seen_at: 1.day.ago) }
+      expect(user.default_kindle).to be_nil
+    end
+  end
 end

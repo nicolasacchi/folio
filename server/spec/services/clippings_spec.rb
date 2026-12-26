@@ -180,6 +180,17 @@ RSpec.describe Library::Clippings do
       expect(device.annotations.matched.count).to eq(3)
     end
 
+    it "finds a book whose title has an accented capital" do
+      ombra = create(:book, title: "Élégie à l'Ombre", author: "Serena Autrice")
+      entry = "Élégie à l'Ombre (Serena Autrice)\r\n" \
+              "- Your Highlight on page 3 | location 40-42 | Added on Monday, July 6, 2026 9:13:22 PM\r\n\r\n" \
+              "A line.\r\n==========\r\n"
+
+      described_class.import(device, entry)
+
+      expect(device.annotations.sole.book).to eq(ombra)
+    end
+
     it "keeps unmatched entries and rematches them later" do
       book.update!(title: "Different Title")
 

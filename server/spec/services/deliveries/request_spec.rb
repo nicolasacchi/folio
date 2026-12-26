@@ -3,6 +3,8 @@ require "rails_helper"
 # The one body behind the web button and the Kindle's catalog. The web
 # controller's wording and behaviour are pinned by spec/requests/deliveries_spec.rb.
 RSpec.describe Deliveries::Request do
+  include ActiveSupport::Testing::TimeHelpers
+
   let(:device) { create(:device) }
   let(:book) { create(:book) }
 
@@ -84,10 +86,74 @@ RSpec.describe Deliveries::Request do
       expect(row.reload).to have_attributes(delivered_at: nil, evict_requested_at: nil)
     end
 
+    it "takes the days of the latest send without starting the clocks of a book on its way again" do
+      row.update_columns(keep_days: 14, updated_at: 2.hours.ago)
+
+      expect { call }.not_to(change { row.reload.updated_at })
+
+      expect(row.keep_days).to be_nil
+    end
+
+    describe "with days" do
+      def leaves?
+        Deliveries::Expiry.call(device)
+        row.reload.evict_requested?
+      end
+
+      it "starts them again, for a book sent for good before, for days, and for one somebody kept" do
+        [ nil, 14 ].each do |before|
+          row.update!(delivered_at: 20.days.ago, keep_days: before)
+          expect(call(keep_days: 14).outcome).to eq(:already)
+          expect(leaves?).to be(false), before.inspect
+        end
+
+        row.update!(delivered_at: 20.days.ago)
+        row.request_eviction!("expired")
+        row.cancel_eviction!
+        call(keep_days: 14)
+        expect(leaves?).to be(false)
+
+        travel_to(15.days.from_now) { expect(leaves?).to be(true) }
+      end
+
+      it "does not take a book for arrived that is still on its way" do
+        call(keep_days: 14)
+
+        expect(row.reload.delivered_at).to be_nil
+      end
+    end
+
     it "does not call a variant chosen while re-arming a switch" do
       row.update!(removed_at: 1.day.ago, delivered_at: 2.days.ago)
 
       expect(call(variant: "original").variant_switched).to be(false)
+    end
+  end
+
+  # Two connections, as in two requests: this one is not in a transaction of the
+  # example's.
+  describe "a send while a report of the Kindle is taken in" do
+    self.use_transactional_tests = false
+
+    after { [ Delivery, Book, Device ].each(&:delete_all) }
+
+    it "is not lost to a removal asked for in between" do
+      row = create(:delivery, book: book, device: device, delivered_at: 20.days.ago, keep_days: 14)
+      report = nil
+      allow_any_instance_of(Delivery).to receive(:keep_for!).and_wrap_original do |original, *days|
+        report = Thread.new do
+          ActiveRecord::Base.connection_pool.with_connection do
+            Delivery.transaction { Deliveries::Expiry.call(Device.find(device.id)) }
+          end
+        end
+        report.join(1)
+        original.call(*days)
+      end
+
+      call
+      report.join
+
+      expect(row.reload).to have_attributes(evict_requested_at: nil, keep_days: nil)
     end
   end
 

@@ -29,6 +29,11 @@ deliveries and reading progress update live.
   queued, a scanned one is converted per book or in a batch from the
   Catalog page. Blank descriptions, years and covers can be filled from
   Open Library and Google Books on request.
+- **From the web.** Give the address of an article and it becomes a book,
+  with its pictures and without the menus and the advertising, and goes to
+  the Kindle you choose. A bookmark or a phone's share menu can fill in the
+  address. Pages that need a login or JavaScript to show their text do not
+  work.
 - **Browse.** A paginated grid sorted by date, title or author and
   filtered by format, author, series, category, year and language;
   category shelves taken from the folder taxonomy; a Series index; a
@@ -50,6 +55,10 @@ deliveries and reading progress update live.
   `server/script/build_dictionary.rb`), a Wikipedia card, and a vocab
   notebook with export. Each reader has their own position and their own
   settings.
+- **The vocab notebook** also takes in the words looked up in the stock
+  reader's dictionary on the Kindle, with the sentence and the book, when
+  kindled's `VOCABULARY` switch is on. See
+  [Words looked up on the Kindle](#words-looked-up-on-the-kindle).
 - **Scanned PDFs.** A scan can get an OCR text layer (`ocrmypdf`) and a
   text-only companion that reflows on a small screen; the source file is
   never modified.
@@ -83,8 +92,8 @@ deliveries and reading progress update live.
   A scanned PDF can be sent as it is, with its OCR layer, or as its text
   version, chosen per device.
 - **Per-device state.** Each device page shows when the Kindle was last
-  seen and last synced, battery, firmware, the daemon's version and
-  switches, what is on the device, what is queued, a history of sync
+  seen and last synced, battery, firmware, its address at home, the daemon's
+  version and switches, what is on the device, what is queued, a history of sync
   passes with their errors and skipped items, and the books on the Kindle
   that Folio does not know. A device can be paused from there, and its
   token replaced.
@@ -98,6 +107,13 @@ deliveries and reading progress update live.
   last reading state, deletes the file and its sidecar, and confirms; the
   delivery stays in Folio as history. For a Kindle whose daemon reports
   the switch off, Folio offers no removal and says why.
+- **Which Kindle.** Each reader can set a preferred Kindle on the Devices
+  page. For one who has not, Folio uses the only Kindle seen in the last 30
+  days, or the only one there is.
+- **Books for some days.** A program that sends books can say how many days
+  one stays on the Kindle. After that it leaves by itself, unless somebody
+  made a highlight or a note in it, and stays in the library
+  ([server/README.md](server/README.md)).
 
 ### On the Kindle
 
@@ -203,6 +219,27 @@ what was not, are in
 and in stage 13 of the
 [runbook](docs/kindled-operations-runbook.html).
 
+### Words looked up on the Kindle
+
+The Kindle keeps every word looked up in its dictionary in a list, with the
+sentence and the book. With `VOCABULARY=1` kindled uploads that list when it
+has grown, and Folio puts each English or Italian word once into the vocab
+notebook of the reader who looked it up, under its dictionary form and with
+the meaning when Folio's dictionary knows the word.
+
+The list names no reader. Folio takes the one whose bookmark in that book moved
+next on that Kindle, within a day. When that was more than an hour later and
+somebody else had the book on the same day too, nobody can say who it was. When
+a whole day has passed without a bookmark, Folio takes the only reader who has
+one in that book there; not for words from before the first bookmark it knows,
+when somebody else may have had the book. A word without a reader waits, and so
+does one from a book Folio did not send to that Kindle. Folio looks again after
+every sync, for 60 days, and then leaves it out.
+
+A word taken out of the notebook stays out until it is looked up again. The
+uploaded list itself is not kept, and a sentence only as long as its word waits,
+or in the notebook.
+
 ### Highlights and notes
 
 Highlights and notes reach Folio from the Kindle (kindled uploads
@@ -300,7 +337,7 @@ flowchart LR
   `X-Api-Token`) is everything the daemon uses: the manifest of queued
   books and removals, file downloads, covers, reading-state bundles up and
   down, the status report, the removal acknowledgement, the clippings
-  upload, a small queue-version probe, and the catalog screens and buttons
+  upload, the upload of the looked-up words, a small queue-version probe, and the catalog screens and buttons
   for the Kindle's catalog. Its shape is described in
   [docs/folio-architecture.html](docs/folio-architecture.html).
 
@@ -483,10 +520,15 @@ Folio is made for a trusted private network, not for the public internet.
   in
   [kindled/README.md, "Touched outside the userstore"](kindled/README.md#touched-outside-the-userstore).
   Run it only against a server you control.
-- **Calls to other hosts.** Metadata enrichment queries Open Library and
-  Google Books, and runs only when started from the Catalog page. The
-  in-browser reader's Wikipedia card is fetched by the browser from
-  Wikipedia.
+- **Calls to other hosts.** Metadata enrichment queries Open Library and Google
+  Books, and runs only when started from the Catalog page. "From the web"
+  fetches the page a reader names and its pictures. Folio refuses private
+  addresses, also behind a redirect, and the public ones of the network it sees
+  itself in. In a container that is the container's network: devices at home
+  that can be reached under a public address of their own, as is usual with
+  IPv6, are then not told apart from the internet. Enrichment and this go out
+  directly, also when `http_proxy` is set. The in-browser reader's Wikipedia
+  card is fetched by the browser from Wikipedia.
 - **Local captures stay local.** Capture output, temporary directories,
   database files and key material taken from a Kindle are ignored by git:
   they may contain account or device information or proprietary Amazon

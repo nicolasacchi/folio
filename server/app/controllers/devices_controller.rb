@@ -8,6 +8,7 @@ class DevicesController < ApplicationController
     @devices = Device.physical.includes(:main_user).order(:name)
     @device = Device.new
     @preferred_device_id = Current.user.preferred_device_id
+    @default_kindle = Current.user.default_kindle
   end
 
   def show

@@ -74,15 +74,15 @@ module Reader
     end
 
     # The state on a Kindle that is +user+'s to continue from: their own
-    # (on their preferred Kindle when it has one for this book, otherwise
+    # (on their default Kindle when it has one for this book, otherwise
     # their newest), and when they have none, nobody's, picked the same way.
     # Never another reader's. Without a user: nobody's.
     def latest_physical_state(book, user: nil)
       physical = book.reading_states.joins(:device).merge(Device.physical)
-      preferred = user&.preferred_kindle
+      default = user&.default_kindle
       [ user&.id, nil ].uniq.each do |reader_id|
         states = physical.where(user_id: reader_id)
-        state = (preferred && states.find_by(device_id: preferred.id)) || states.order(content_mtime: :desc).first
+        state = (default && states.find_by(device_id: default.id)) || states.order(content_mtime: :desc).first
         return state if state
       end
       nil

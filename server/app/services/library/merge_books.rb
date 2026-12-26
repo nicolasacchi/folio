@@ -56,6 +56,9 @@ class Library::MergeBooks
       source.reading_samples.update_all(book_id: target.id)
       source.annotations.update_all(book_id: target.id, updated_at: Time.current)
       move_child_books(source, target)
+      move_words(source, target)
+      # The page of the web it was made from: asked for again, it is this book.
+      WebArticle.where(book_id: source.id).update_all(book_id: target.id)
       source.reload.destroy!
     end
     BookSearch.index_book!(target)
@@ -107,4 +110,19 @@ class Library::MergeBooks
     end
   end
   private_class_method :move_child_books
+
+  # The words readers looked up in it. A reader who has the same word from both
+  # books keeps it once.
+  def self.move_words(source, target)
+    words = VocabEntry.where(book_id: target.id).index_by { |entry| [ entry.user_id, entry.lemma, entry.lang ] }
+    source.vocab_entries.each do |entry|
+      if (kept = words[[ entry.user_id, entry.lemma, entry.lang ]])
+        kept.absorb!(entry)
+      else
+        entry.update_columns(book_id: target.id)
+      end
+    end
+    KindleLookup.where(book_id: source.id).update_all(book_id: target.id)
+  end
+  private_class_method :move_words
 end

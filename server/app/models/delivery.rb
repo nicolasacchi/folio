@@ -11,6 +11,10 @@
 # manifest's `removals` list, the daemon deletes the file and acks, and
 # `removed_at` closes the loop (the row stays as on-device history).
 #
+# `keep_days` is how many days after it arrived, or was last sent, a book that a
+# program sent leaves the device by itself (Deliveries::Expiry). NULL: it stays,
+# like every book somebody sent by hand or asked to keep.
+#
 # `variant` is this device's per-delivery choice (see
 # BookFile#delivery_path): "auto" prefers the OCR companion when a scan
 # has one; "original" bypasses it for the untouched scan; "text" prefers
@@ -68,9 +72,37 @@ class Delivery < ApplicationRecord
     update!(evict_requested_at: Time.current, evict_reason: reason)
   end
 
+  # Somebody wants the book to stay after all, and not for some days only.
   def cancel_eviction!
+    update!(evict_requested_at: nil, evict_reason: nil, keep_days: nil)
+  end
+
+  # The book is not to be deleted now: the device deletes none, or somebody is
+  # reading it. Nobody asked for it to stay, so its days go on counting.
+  def withdraw_eviction!
     update!(evict_requested_at: nil, evict_reason: nil)
   end
+
+  # days from now, or from when it arrives; nil: for good. Nothing of this is told
+  # to the device, and on a book still on its way updated_at is a clock (see
+  # #give_to!), so it does not move.
+  def keep_for!(days)
+    self.keep_days = days
+    self.delivered_at = Time.current if days && delivered_at
+    save!(touch: false)
+  end
+
+  # The last of its days on the device, by the calendar at home. nil for a book
+  # that stays, and for one that has not arrived.
+  def expires_on
+    ReadingSample.local_date(delivered_at + keep_days.days) if delivered_at && keep_days
+  end
+
+  def days_over? = expires_on.present? && expires_on < ReadingSample.local_date(Time.current)
+
+  # Did anybody, on a Kindle or on the website, mark a passage of the book or
+  # write a note in it?
+  def noted? = Annotation.exists?(book_id: book_id, kind: Library::Notes::KINDS)
 
   def mark_removed!
     update!(removed_at: Time.current)

@@ -146,12 +146,12 @@
         <div class="action-row">
           <% @devices.each do |device| %>
             <% delivery = @deliveries[device.id] %>
-            <% preferred = device.id == @preferred_device_id %>
+            <% default = device == @default_kindle %>
             <% if (delivery.nil? || delivery.removed?) && @book.kindle_blocked_by_drm? %>
               <span class="small muted">Not sent to <%= device.name %>: DRM-protected.</span>
             <% elsif delivery.nil? || delivery.removed? %>
               <%= button_to deliveries_path(book_id: @book.id, device_id: device.id), class: "btn" do %>
-                <%= render "shared/icon", name: "send" %>Send to <%= device.name %><% if preferred %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(preferred)</span><% end %>
+                <%= render "shared/icon", name: "send" %>Send to <%= device.name %><% if default %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(your default)</span><% end %>
               <% end %>
               <% if ocr_original %>
                 <%= button_to deliveries_path(book_id: @book.id, device_id: device.id, variant: "original"), class: "small muted link-quiet",
@@ -164,11 +164,11 @@
             <% elsif delivery.evict_requested? %>
               <%= button_to eviction_path(delivery_id: delivery.id), method: :delete, class: "btn btn--quiet",
                     title: "Queued for deletion on next sync — click to keep it" do %>
-                <%= render "shared/icon", name: "undo" %>Keep on <%= device.name %><% if preferred %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(preferred)</span><% end %>
+                <%= render "shared/icon", name: "undo" %>Keep on <%= device.name %><% if default %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(your default)</span><% end %>
               <% end %>
             <% elsif delivery.delivered? && device.keeps_books? %>
               <span class="btn btn--quiet btn--fact" title="<%= keeps_books_notice(device) %>">
-                <%= render "shared/icon", name: "check" %>On <%= device.name %><% if preferred %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(preferred)</span><% end %>
+                <%= render "shared/icon", name: "check" %>On <%= device.name %><% if default %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(your default)</span><% end %>
               </span>
               <%= render "deliveries/owner", delivery: delivery %>
               <%= render "device_variant_switches", device: device, delivery: delivery,
@@ -177,15 +177,20 @@
               <%= button_to evictions_path(delivery_id: delivery.id), class: "btn btn--quiet btn--evict",
                     title: "Delete from the device on next sync",
                     form: { data: { turbo_confirm: "Delete “#{@book.title}” from #{device.name} on next sync?" } } do %>
-                <%= render "shared/icon", name: "check" %>On <%= device.name %><% if preferred %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(preferred)</span><% end %><%= render "shared/icon", name: "x" %>
+                <%= render "shared/icon", name: "check" %>On <%= device.name %><% if default %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(your default)</span><% end %><%= render "shared/icon", name: "x" %>
               <% end %>
               <%= render "deliveries/owner", delivery: delivery %>
+              <% if (note = expiry_note(delivery)) %>
+                <span class="small muted"><%= note %></span>
+                <%= button_to eviction_path(delivery_id: delivery.id), method: :delete, class: "small muted link-quiet",
+                      title: "Let it stay on #{device.name} for good" do %>Keep it<% end %>
+              <% end %>
               <%= render "device_variant_switches", device: device, delivery: delivery,
                     ocr_original: ocr_original, text_capable: text_capable %>
             <% else %>
               <%= button_to delivery_path(delivery), method: :delete, class: "btn btn--quiet btn--evict",
                     title: "Remove from queue" do %>
-                <%= render "shared/icon", name: "clock" %>Queued <%= device.name %><% if preferred %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(preferred)</span><% end %><%= render "shared/icon", name: "x" %>
+                <%= render "shared/icon", name: "clock" %>Queued <%= device.name %><% if default %><%= render "shared/icon", name: "star" %><span class="visually-hidden">(your default)</span><% end %><%= render "shared/icon", name: "x" %>
               <% end %>
               <%= render "deliveries/owner", delivery: delivery %>
               <%= render "device_variant_switches", device: device, delivery: delivery,

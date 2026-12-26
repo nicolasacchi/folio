@@ -207,6 +207,7 @@ class ReaderController < ApplicationController
   def update_position
     position = find_or_update_position!
     record_web_sample(position)
+    Deliveries::Expiry.reconsider(@book.deliveries)
     LocateWebPositionJob.request(position)
     render json: { writeback: writeback_decision(position) }
   end

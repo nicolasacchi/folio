@@ -9,7 +9,8 @@ class Library::Import
   class NotReplaceable < StandardError; end
 
   # status: :created, :updated or :unchanged. kindle: nil when it was not asked
-  # for, else { status: "queued" | "already" | "none", device: name or nil }.
+  # for, else { status: "queued" | "already" | "none", device: name or nil }, with
+  # keep_days: when the book is there for that many days only.
   Result = Struct.new(:status, :book, :kindle, keyword_init: true)
 
   EPUB_TYPE = "application/epub+zip".freeze
@@ -19,9 +20,10 @@ class Library::Import
   LOCK_PATH = Rails.root.join("tmp", "library-import.lock")
 
   # token: the ImportToken of the sender. category: only for a book without one.
-  # kindle: also send the book to the reader's Kindle.
-  def self.call(path, key:, token:, category: nil, kindle: false)
-    new(path, key: key, token: token, category: category, kindle: kindle).call
+  # kindle: also send the book to the reader's Kindle. keep_days: how many days
+  # it stays there, nil for good.
+  def self.call(path, key:, token:, category: nil, kindle: false, keep_days: nil)
+    new(path, key: key, token: token, category: category, kindle: kindle, keep_days: keep_days).call
   end
 
   # An EPUB is a zip whose first entry, stored as it is, is `mimetype` with the
@@ -39,12 +41,13 @@ class Library::Import
     end
   end
 
-  def initialize(path, key:, token:, category:, kindle:)
+  def initialize(path, key:, token:, category:, kindle:, keep_days:)
     @path = path
     @key = key
     @token = token
     @category = category
     @kindle = kindle
+    @keep_days = keep_days
   end
 
   def call
@@ -158,15 +161,14 @@ class Library::Import
   end
 
   def send_to_kindle(book)
-    device = @token.user.preferred_kindle || only_kindle
-    sent = Deliveries::Request.call(book: book.reload, device: device, reader: @token.user) if device
+    device = @token.user.default_kindle
+    if device
+      sent = Deliveries::Request.call(book: book.reload, device: device, reader: @token.user, keep_days: @keep_days)
+    end
     return { status: "none", device: nil } if sent.nil? || sent.refused?
 
-    { status: sent.queued? ? "queued" : "already", device: device.name }
-  end
-
-  def only_kindle
-    kindles = Device.physical.limit(2).to_a
-    kindles.first if kindles.one?
+    answer = { status: sent.queued? ? "queued" : "already", device: device.name }
+    answer[:keep_days] = @keep_days if @keep_days
+    answer
   end
 end

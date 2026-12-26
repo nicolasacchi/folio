@@ -1,6 +1,7 @@
 # Web-side "remove from Kindle": marks a delivered book for eviction so
-# the daemon deletes it on the next sync (create), or cancels a pending
-# eviction that hasn't been performed yet (destroy). A Kindle whose daemon
+# the daemon deletes it on the next sync (create), or keeps a book there
+# (destroy): cancels a pending eviction that hasn't been performed yet, and lets
+# one that would leave by itself (Deliveries::Expiry) stay. A Kindle whose daemon
 # deletes nothing (Device#keeps_books?) is not asked.
 class EvictionsController < ApplicationController
   def create
@@ -17,8 +18,8 @@ class EvictionsController < ApplicationController
 
   def destroy
     delivery = Delivery.find(params[:delivery_id])
-    delivery.cancel_eviction! if delivery.evict_requested? && !delivery.removed?
-    redirect_back fallback_location: device_path(delivery.device),
-      notice: "Removal cancelled.", status: :see_other
+    notice = delivery.evict_requested? ? "Removal cancelled." : "#{delivery.book.title} stays on #{delivery.device.name}."
+    delivery.cancel_eviction! unless delivery.removed?
+    redirect_back fallback_location: device_path(delivery.device), notice: notice, status: :see_other
   end
 end

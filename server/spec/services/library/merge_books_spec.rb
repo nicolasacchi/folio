@@ -100,6 +100,50 @@ RSpec.describe Library::MergeBooks do
     end
   end
 
+  it "is the book of the web page the source was made from" do
+    target = create(:book, title: "Dune")
+    source = create(:book, title: "Dune")
+    create(:book_file, :on_disk, book: source, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3")
+    page = WebArticle.create!(user: create(:user), url: "https://example.com/dune", status: "done", book: source)
+
+    described_class.call(source, target)
+
+    expect(page.reload.book).to eq(target)
+  end
+
+  describe "the words looked up in it" do
+    let(:target) { create(:book, title: "Dune") }
+    let(:source) { create(:book, title: "Dune") }
+    let(:serena) { create(:user, email_address: "serena@example.com") }
+    let(:elmer) { create(:user, email_address: "elmer@example.com") }
+
+    before { create(:book_file, :on_disk, book: source, format: "azw3", path: "#{SecureRandom.hex(4)}/dune.azw3") }
+
+    it "follow the book, and the lookups on the Kindle with them" do
+      word = create(:vocab_entry, book: source, user: serena, lemma: "spice")
+      create(:vocab_entry, book: target, user: elmer, lemma: "spice")
+      lookup = create(:kindle_lookup, book: source, user: serena, outcome: "kept")
+
+      described_class.call(source, target)
+
+      expect(word.reload.book).to eq(target)
+      expect(lookup.reload.book).to eq(target)
+      expect(target.vocab_entries.count).to eq(2)
+    end
+
+    it "are one where the reader has the same word from both, with the later sentence and the gloss there is" do
+      create(:vocab_entry, book: source, user: serena, word: "spices", lemma: "spice", context: "Later.",
+                           looked_up_at: 1.day.ago)
+      create(:vocab_entry, book: target, user: serena, word: "spice", lemma: "spice", context: "Earlier.",
+                           gloss: "a drug", looked_up_at: 2.days.ago)
+
+      described_class.call(source, target)
+
+      expect(serena.vocab_entries.sole).to have_attributes(book: target, word: "spices", context: "Later.", gloss: "a drug",
+        looked_up_at: be_within(1.minute).of(1.day.ago))
+    end
+  end
+
   describe "the key a program sends a book under" do
     let(:target) { create(:book, title: "Dune") }
     let(:source) { create(:book, title: "Dune", import_key: "0f8fad5b-d9cb-469f-a165-70867728950e") }

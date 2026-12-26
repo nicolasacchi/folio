@@ -1,7 +1,7 @@
 # Rate limiting for the device API (/api/v1/*), which the real Kindle
 # daemon polls with its per-device token roughly every 30s. During an
 # active sync it bursts: one manifest fetch, N book + thumbnail downloads,
-# a device/status POST, a clippings PUT, and a reading-state PUT per book
+# a device/status POST, a clippings PUT, a vocabulary PUT, and a reading-state PUT per book
 # whose progress changed — realistically well under 40 requests inside
 # that burst, EXCLUDING book files: the daemon fetches those in 4 MiB Range
 # chunks (a 1 GB book is ~256 requests), so file downloads count against
@@ -69,15 +69,16 @@ class Rack::Attack
   end
 
   # Tighter limit specifically on the large-body write endpoints (reading
-  # state bundles up to 20MB, clippings up to 10MB — see
-  # Api::V1::ReadingStatesController::MAX_BUNDLE_BYTES and
-  # Api::V1::ClippingsController::MAX_SIZE, both left untouched here). A
+  # state bundles up to 20MB, clippings and the vocabulary up to 10MB — see
+  # Api::V1::ReadingStatesController::MAX_BUNDLE_BYTES,
+  # Api::V1::ClippingsController::MAX_SIZE and
+  # Api::V1::VocabulariesController::MAX_SIZE, all left untouched here). A
   # real sync writes a handful of these per pass, nowhere near this limit;
   # it guards against a client repeatedly hammering the expensive-to-store
   # endpoints rather than just polling for reads.
   WRITE_HEAVY_LIMIT = 60
   WRITE_HEAVY_PERIOD = 1.minute
-  WRITE_HEAVY_PATHS = %r{\A/api/v1/(books/[^/]+/reading_state|clippings)\z}
+  WRITE_HEAVY_PATHS = %r{\A/api/v1/(books/[^/]+/reading_state|clippings|vocabulary)\z}
 
   throttle("device_api/writes", limit: WRITE_HEAVY_LIMIT, period: WRITE_HEAVY_PERIOD) do |req|
     if req.put? && req.path.match?(WRITE_HEAVY_PATHS)

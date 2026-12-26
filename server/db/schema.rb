@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_26_120000) do
   create_table "annotations", force: :cascade do |t|
     t.datetime "added_at"
     t.integer "book_id"
@@ -160,6 +160,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
     t.string "requested_via"
     t.integer "user_id"
     t.string "delivered_sha256"
+    t.integer "keep_days"
     t.index ["book_id", "device_id"], name: "index_deliveries_on_book_id_and_device_id", unique: true
     t.index ["book_id"], name: "index_deliveries_on_book_id"
     t.index ["device_id", "evict_requested_at"], name: "index_deliveries_on_device_active", where: "removed_at IS NULL"
@@ -218,6 +219,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
     t.boolean "reader_profiles", default: true, null: false
     t.string "leave_code"
     t.integer "queue_mark", default: 0, null: false
+    t.string "lan_address"
     t.index ["kind"], name: "index_devices_on_kind"
     t.index ["main_user_id"], name: "index_devices_on_main_user_id"
     t.index ["token_digest"], name: "index_devices_on_token_digest", unique: true
@@ -248,6 +250,28 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
     t.datetime "updated_at", null: false
     t.index ["token_digest"], name: "index_import_tokens_on_token_digest", unique: true
     t.index ["user_id"], name: "index_import_tokens_on_user_id"
+  end
+
+  create_table "kindle_lookups", force: :cascade do |t|
+    t.integer "device_id", null: false
+    t.integer "user_id"
+    t.integer "book_id"
+    t.string "lookup_key", null: false
+    t.string "word", null: false
+    t.string "stem"
+    t.string "lang"
+    t.string "book_title"
+    t.string "book_author"
+    t.text "passage"
+    t.datetime "looked_up_at", null: false
+    t.string "outcome", default: "waiting", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["book_id"], name: "index_kindle_lookups_on_book_id"
+    t.index ["device_id", "lookup_key"], name: "index_kindle_lookups_on_device_id_and_lookup_key", unique: true
+    t.index ["device_id", "outcome"], name: "index_kindle_lookups_on_device_id_and_outcome"
+    t.index ["device_id"], name: "index_kindle_lookups_on_device_id"
+    t.index ["user_id"], name: "index_kindle_lookups_on_user_id"
   end
 
   create_table "kosync_credentials", force: :cascade do |t|
@@ -383,11 +407,31 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
     t.datetime "updated_at", null: false
     t.integer "user_id", null: false
     t.string "word", null: false
+    t.datetime "looked_up_at"
     t.index ["book_id", "updated_at"], name: "index_vocab_entries_on_book_id_and_updated_at"
     t.index ["book_id"], name: "index_vocab_entries_on_book_id"
     t.index ["user_id", "book_id", "lemma", "lang"], name: "index_vocab_entries_on_dedupe_key", unique: true
     t.index ["user_id", "updated_at"], name: "index_vocab_entries_on_user_id_and_updated_at"
     t.index ["user_id"], name: "index_vocab_entries_on_user_id"
+  end
+
+  create_table "web_articles", force: :cascade do |t|
+    t.integer "user_id", null: false
+    t.integer "book_id"
+    t.integer "device_id"
+    t.text "url", null: false
+    t.text "final_url"
+    t.string "title"
+    t.string "site"
+    t.string "status", default: "pending", null: false
+    t.text "error"
+    t.datetime "finished_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["book_id"], name: "index_web_articles_on_book_id"
+    t.index ["device_id"], name: "index_web_articles_on_device_id"
+    t.index ["user_id", "created_at"], name: "index_web_articles_on_user_id_and_created_at"
+    t.index ["user_id"], name: "index_web_articles_on_user_id"
   end
 
   add_foreign_key "annotations", "books"
@@ -405,6 +449,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
   add_foreign_key "devices", "users", column: "main_user_id", on_delete: :nullify
   add_foreign_key "import_files", "book_files", on_delete: :nullify
   add_foreign_key "import_tokens", "users"
+  add_foreign_key "kindle_lookups", "books", on_delete: :nullify
+  add_foreign_key "kindle_lookups", "devices", on_delete: :cascade
+  add_foreign_key "kindle_lookups", "users", on_delete: :nullify
   add_foreign_key "kosync_credentials", "users"
   add_foreign_key "kosync_progresses", "kosync_credentials"
   add_foreign_key "reader_positions", "books"
@@ -419,4 +466,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_25_100200) do
   add_foreign_key "users", "devices", column: "preferred_device_id", on_delete: :nullify
   add_foreign_key "vocab_entries", "books"
   add_foreign_key "vocab_entries", "users"
+  add_foreign_key "web_articles", "books", on_delete: :nullify
+  add_foreign_key "web_articles", "devices", on_delete: :nullify
+  add_foreign_key "web_articles", "users", on_delete: :cascade
 end

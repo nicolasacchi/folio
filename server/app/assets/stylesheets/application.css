@@ -719,7 +719,7 @@ mark {
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
 }
-.file-row .grow, .device-row .grow, .conversion-row .grow { flex: 1; min-width: 8rem; }
+.file-row .grow, .device-row .grow, .conversion-row .grow { flex: 1; min-width: 8rem; overflow-wrap: anywhere; }
 
 .condition-row {
   display: flex;
