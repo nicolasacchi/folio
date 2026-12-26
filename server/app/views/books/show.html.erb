@@ -182,7 +182,7 @@
               <%= render "deliveries/owner", delivery: delivery %>
               <% if (note = expiry_note(delivery)) %>
                 <span class="small muted"><%= note %></span>
-                <%= button_to eviction_path(delivery_id: delivery.id), method: :delete, class: "small muted link-quiet",
+                <%= button_to eviction_path(delivery_id: delivery.id), method: :delete, class: "btn btn--quiet",
                       title: "Let it stay on #{device.name} for good" do %>Keep it<% end %>
               <% end %>
               <%= render "device_variant_switches", device: device, delivery: delivery,
