@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::guard;
 use crate::state::{BookState, Marks, State};
 use crate::sync::{self, DownloadPlan, Mode, PushPlan, ThumbnailPlan};
-use crate::{device, positions, sdr};
+use crate::{device, positions, sdr, vocabulary};
 
 /// Fetch the manifest and print the plan. `Err` only when no plan could be
 /// made (guard failed, manifest unreachable).
@@ -132,6 +132,17 @@ pub fn describe(
             Some(mtime) => out.push(format!("clippings: upload (mtime {mtime})")),
             None => out.push("clippings: nothing new".into()),
         }
+    }
+    if config.vocabulary {
+        out.push(match (&manifest.vocabulary_url, vocabulary::plan(config, state)) {
+            (None, _) => "vocabulary: this Folio does not take it".into(),
+            (_, vocabulary::Plan::Nothing) => "vocabulary: nothing new".into(),
+            (_, vocabulary::Plan::Busy) => "vocabulary: SKIP, the Kindle is writing it".into(),
+            (_, vocabulary::Plan::Unfit { bytes, .. }) => {
+                format!("vocabulary: SKIP, {bytes} bytes are too few or too many")
+            }
+            (_, vocabulary::Plan::Send { mtime, .. }) => format!("vocabulary: upload (mtime {mtime})"),
+        });
     }
 
     // Phase 2: downloads, replacements, adoptions, then removals.
@@ -497,9 +508,13 @@ mod tests {
         config.thumbnails = true;
         fs::create_dir_all(&config.thumbnail_dir).unwrap();
         fs::write(&config.clippings_path, b"highlights").unwrap();
+        config.vocabulary = true;
+        config.vocabulary_path = root.join("vocab.db");
+        fs::write(&config.vocabulary_path, b"words").unwrap();
         fs::write(root.join("docs/R.azw3"), b"book").unwrap();
         let mut json = items();
         json["clippings_url"] = serde_json::json!("/clippings");
+        json["vocabulary_url"] = serde_json::json!("/vocabulary");
         json["items"][0]["thumbnail"] = serde_json::json!({"url": "/t", "filename": "t.jpg"});
         let before = snapshot(&root);
         let spawns = crate::lipc::SPAWNS.with(|n| n.get());
@@ -508,6 +523,7 @@ mod tests {
 
         assert!(out.contains("thumbnail: install"), "{out}");
         assert!(out.contains("clippings: upload"), "{out}");
+        assert!(out.contains("vocabulary: upload"), "{out}");
         assert_eq!(snapshot(&root), before);
         assert_eq!(crate::lipc::SPAWNS.with(|n| n.get()), spawns);
         fs::remove_dir_all(&root).unwrap();

@@ -2481,8 +2481,9 @@ fn undone_of(
 /// server, ever). `library` is the cache as just loaded, `people` the reader
 /// profiles it holds (`None`: People is off, and no book has an owner),
 /// `gate` what `Ctx::gate` said and `frame` the window `frame_for` made.
-/// While a child is reading, the books, the titles on their way and the
-/// links that are not for them are left out here, so no page can show one.
+/// While a child is reading, the books, the titles on their way, the links
+/// and the address that are not for them are left out here, so no page can
+/// show one.
 fn build_model(
     ctx: &Ctx,
     library: &home_cache::Library,
@@ -2641,6 +2642,9 @@ fn build_model(
         sync: last_sync_status(config),
         free_bytes: guard::nearest_existing(&config.document_dir)
             .and_then(|dir| device::free_bytes(&dir)),
+        lan_address: (ask.view == View::More && child.is_none())
+            .then(device::lan_address)
+            .flatten(),
         version: crate::version(),
         paused: guard::locally_paused(config) || GATE_CLOSED_BY_PASS.load(Ordering::SeqCst) == 1,
         view: ask.view,
@@ -6484,7 +6488,9 @@ mod tests {
         // A grown-up's pages have them all, so there is something to hide.
         let all = body_of(page(&fixture, "/home?v=lib&t=all"));
         assert_eq!(hidden_titles(&all), NOT_EGONS);
-        assert!(page(&fixture, "/home?v=more").contains("notes.example"));
+        device::LAN_ADDRESS.set(Some(std::net::Ipv4Addr::new(192, 168, 1, 37)));
+        let more = page(&fixture, "/home?v=more");
+        assert!(more.contains("notes.example") && more.contains("192.168.1.37"), "{more}");
 
         home_cache::choose_reader("5");
         let mine = body_of(page(&fixture, "/home?v=lib"));
@@ -6501,6 +6507,7 @@ mod tests {
             let page = body_of(page(&fixture, path));
             assert_eq!(hidden_titles(&page), [""; 0], "{path} {page}");
             assert!(!page.contains("Notes") && !page.contains("t=all"), "{path} {page}");
+            assert!(!page.contains("Address") && !page.contains("192.168"), "{path} {page}");
         }
         // The Library is one tab with the two books of his, whatever tab the
         // address names; whose the other one is stands on its cover.

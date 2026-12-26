@@ -47,6 +47,9 @@ fn features_line(config: &Config) -> String {
     if config.keep_places {
         line.push_str(" keep_places=1");
     }
+    if config.vocabulary {
+        line.push_str(" vocabulary=1");
+    }
     line
 }
 
@@ -221,6 +224,11 @@ mod tests {
         assert_eq!(text(&config), off.replace("positions=0\n", "positions=0 resume=1\n"));
         config.keep_places = true;
         assert_eq!(text(&config), off.replace("positions=0\n", "positions=0 resume=1 keep_places=1\n"));
+        config.vocabulary = true;
+        assert_eq!(
+            text(&config),
+            off.replace("positions=0\n", "positions=0 resume=1 keep_places=1 vocabulary=1\n")
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

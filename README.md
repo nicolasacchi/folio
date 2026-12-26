@@ -413,9 +413,10 @@ a pass does. The reference, with every key and default, is
 
 | Family | Keys | What it is for |
 | --- | --- | --- |
-| Connection and places | `SERVER_URL`, `API_TOKEN`, `DOCUMENT_DIR`, `THUMBNAIL_DIR`, `CLIPPINGS_PATH` | Which server, which token, where books land. |
+| Connection and places | `SERVER_URL`, `API_TOKEN`, `DOCUMENT_DIR`, `THUMBNAIL_DIR`, `CLIPPINGS_PATH`, `VOCABULARY_PATH` | Which server, which token, where books land. |
 | Cadence | `POLL_INTERVAL`, `FAST_POLL`, `PROBE_MAX`, `FULL_PASS_INTERVAL` | How often a pass runs, and how quickly an awake Kindle notices a change. |
 | Bringing in and sending out (on by default) | `AUTO_DOWNLOAD`, `SDR_PUSH`, `CLIPPINGS` | Download queued books; upload reading state and clippings. None of them deletes anything. |
+| Sending the words looked up (off by default) | `VOCABULARY` | Send the Kindle's list of looked-up words, for the word notebooks of its readers. |
 | Changing the device (off by default) | `SDR_APPLY`, `REMOVALS`, `THUMBNAILS`, `LIPC` | Write server reading state into a sidecar; delete books the server asks to remove; install covers into the firmware's cache; call the firmware's `lipc` at all. |
 | Margins | `MIN_FREE_MB`, `BOOK_IN_USE_SECS` | Free space that must remain; how long a book counts as open. |
 | Folio Home (off by default) | `HOME`, `HOME_PORT`, `HOME_RETURN`, `HOME_LINK_1` to `HOME_LINK_6`, `CATALOG`, `POSITIONS`, `RESUME`, `FULLSCREEN`, `FULLSCREEN_LINKS` | The home page, auto-return, the owner's links, the catalog, reader positions, the page from the website, full screen, sites in full screen. Opening a book, reader positions and full screen need `LIPC=1` as well. |

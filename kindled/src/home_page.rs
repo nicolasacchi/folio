@@ -82,6 +82,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::net::Ipv4Addr;
 
 use crate::api::{valid_reader_id, Reader};
 use crate::catalog_api::valid_book_id;
@@ -758,6 +759,9 @@ pub struct PageModel {
     pub storage_ok: bool,
     pub sync: SyncStatus,
     pub free_bytes: Option<u64>,
+    /// The Kindle's address in the network at home; `None`: no Wi-Fi, a child
+    /// is reading, or this is not More.
+    pub lan_address: Option<Ipv4Addr>,
     pub version: String,
     /// Local PAUSE or the server's pause.
     pub paused: bool,
@@ -3077,18 +3081,15 @@ impl Layout<'_> {
                 escape_html(&version)
             )),
         }
-        if model
+        let links = model
             .links
             .iter()
-            .any(|link| link.url.starts_with("https://"))
-        {
+            .filter(|link| link.url.starts_with("https://"))
+            .take(MAX_LINKS);
+        let link_count = links.clone().count();
+        if link_count > 0 {
             out.push_str("<div class='sec'><b>Links</b>\n");
-            for link in model
-                .links
-                .iter()
-                .filter(|link| link.url.starts_with("https://"))
-                .take(MAX_LINKS)
-            {
+            for link in links {
                 out.push_str(&format!(
                     "<a class='lk' href='{}' rel='noreferrer noopener'>{}<span>{}</span></a>\n",
                     self.link_href(link),
@@ -3144,6 +3145,12 @@ impl Layout<'_> {
         }
         if let Some(free) = free_text(model.free_bytes) {
             facts.push(("Free space", free));
+        }
+        // Between the browser's bars, every link and every title that has a
+        // place leave none for a fourth fact.
+        let packed = !self.full() && link_count == MAX_LINKS && total >= shown;
+        if let Some(address) = model.lan_address.filter(|_| !packed) {
+            facts.push(("Address", address.to_string()));
         }
         for (name, value) in facts {
             out.push_str(&format!(
@@ -3622,6 +3629,7 @@ mod tests {
                 running: false,
             },
             free_bytes: Some(12_400_000_000),
+            lan_address: None,
             version: "0.4.1+abc1234".into(),
             paused: false,
             view: View::Home,
@@ -3655,6 +3663,8 @@ mod tests {
         m.page = page;
         m
     }
+
+    const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 37);
 
     fn more(mut m: PageModel) -> PageModel {
         m.view = View::More;
@@ -5115,6 +5125,41 @@ mod tests {
     }
 
     #[test]
+    fn more_between_the_browsers_bars_has_the_address_unless_it_would_push_the_bar_down() {
+        let row = px(CSS, ".kv", "height");
+        for links in 0..=6 {
+            for titles in 0..=3 {
+                for banded in [false, true] {
+                    let mut m = more(model(unread(3)));
+                    m.lan_address = Some(ADDRESS);
+                    m.links = (0..links)
+                        .map(|i| link(&format!("L{i}"), "https://kb.example.org/"))
+                        .collect();
+                    m.pending = (0..titles).map(|i| format!("T{i}").into()).collect();
+                    m.notice = banded.then_some(Notice::Busy);
+                    let page = render(&m);
+                    let count = |class: &str| page.matches(&format!("class='{class}'")).count() as i32;
+                    // 740 px are the window; the band stands in the 16 px of
+                    // padding above the title.
+                    let room = 740 - px(CSS, ".bar", "height")
+                        - if banded { px(CSS, ".band", "flex") + 8 } else { 16 };
+                    let height = px(CSS, ".pt", "height")
+                        + count("sec") * (24 + 16)
+                        + count("lk") * px(CSS, ".lk", "height")
+                        + count("li") * px(CSS, ".li", "height")
+                        + 4
+                        + count("kv") * row;
+                    let case = format!("{links} links, {titles} titles, band {banded}");
+                    assert!(height <= room, "{case}: {height} of {room}");
+                    let shown = page.contains("<span>Address</span>");
+                    assert_eq!(shown, count("kv") == 4, "{case}");
+                    assert!(shown || height + row > room, "{case}: there was room");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn more_with_a_band_lists_one_title_on_the_way() {
         let mut m = more(model(unread(10)));
         m.links = (0..6)
@@ -5345,6 +5390,11 @@ mod tests {
             "<p class='kv'><span>Books</span>1 here \u{b7} 1 file missing \u{b7} 4 on the way</p>"
         ));
         assert!(page.contains("<p class='kv'><span>Free space</span>12.4 GB</p>"));
+        assert!(!page.contains("Address"), "without Wi-Fi there is none");
+        m.lan_address = Some(ADDRESS);
+        assert!(render(&m).contains(
+            "<p class='kv'><span>Free space</span>12.4 GB</p>\n<p class='kv'><span>Address</span>192.168.1.37</p>\n"
+        ));
         assert!(!page.contains("class='lab'"));
         assert!(!page.contains("class='hero") && !page.contains("class='slot"));
         // Short lists, no links, unknown free space: sections come and go.
@@ -7243,9 +7293,14 @@ mod tests {
     #[test]
     fn more_in_full_explains_the_handle_and_lists_two_titles_under_a_band_too() {
         let mut m = more(with_people(model(unread(3)), two()));
+        m.links = (0..6)
+            .map(|i| link(&format!("L{i}"), "https://kb.example.org/"))
+            .collect();
         m.pending = vec!["Aa".into(), "Bb".into(), "Cc".into()];
+        m.lan_address = Some(ADDRESS);
         m.notice = Some(Notice::Busy);
         let page = render(&framed(m, Frame::Full));
+        assert!(page.contains("<span>Address</span>192.168.1.37</p>"), "{page}");
         assert!(page.contains(
             "<p class='tip'>Tap the mark at the top for the clock, the battery and the Kindle&#39;s settings.</p>"
         ), "{page}");
@@ -7293,12 +7348,12 @@ mod tests {
             + people(".ls", "height")
             + 3 * full(".pp.full .shelf", "height")
             + 2 * 6;
-        // More: title, six links, two titles on the way, three facts, the
+        // More: title, six links, two titles on the way, four facts, the
         // line about the handle; every section has 16 px under it.
         let on_more = 44
             + (24 + 6 * home(".lk", "height") + 16)
             + (24 + 2 * home(".li", "height") + 16)
-            + (24 + 4 + 3 * home(".kv", "height") + 16)
+            + (24 + 4 + 4 * home(".kv", "height") + 16)
             + full(".tip", "height");
         let mut pages = vec![
             ("no books".to_string(), empty, empty),
@@ -7666,6 +7721,7 @@ mod tests {
     #[test]
     fn a_full_more_matches_the_checked_in_snapshot() {
         let mut m = more(people_model());
+        m.lan_address = Some(ADDRESS);
         m.links = vec![
             link("Knowledge base", "https://kb.example.org/"),
             HomeLink::plain(2, "Folio", "https://folio.example.org/shelf"),

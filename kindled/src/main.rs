@@ -56,6 +56,7 @@ mod signals;
 mod state;
 mod swap;
 mod sync;
+mod vocabulary;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -641,7 +642,7 @@ fn startup_notice(config: &Config) -> Vec<String> {
     lines.push(
         format!(
             "features: AUTO_DOWNLOAD={} SDR_PUSH={} SDR_APPLY={} REMOVALS={} THUMBNAILS={} \
-             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}{}{}{}{}",
+             CLIPPINGS={} MIN_FREE_MB={} HOME={} HOME_RETURN={} POSITIONS={}{}{}{}{}{}",
             u8::from(config.auto_download),
             u8::from(config.sdr_push),
             u8::from(config.sdr_apply),
@@ -655,7 +656,8 @@ fn startup_notice(config: &Config) -> Vec<String> {
             if config.resume { " RESUME=1" } else { "" },
             if config.fullscreen { " FULLSCREEN=1" } else { "" },
             if config.offline { " OFFLINE=1" } else { "" },
-            if config.keep_places { " KEEP_PLACES=1" } else { "" }
+            if config.keep_places { " KEEP_PLACES=1" } else { "" },
+            if config.vocabulary { " VOCABULARY=1" } else { "" }
         ),
     );
     lines
@@ -1615,6 +1617,8 @@ mod tests {
         assert!(on.contains("POSITIONS=1 RESUME=1"), "{on}");
         assert!(!on.contains("KEEP_PLACES"), "{on}");
         assert!(startup_notice(&load("KEEP_PLACES=1")).join("\n").contains(" KEEP_PLACES=1"));
+        assert!(!on.contains("VOCABULARY"), "{on}");
+        assert!(startup_notice(&load("VOCABULARY=1")).join("\n").contains(" VOCABULARY=1"));
 
         // Full screen: not a word while it is off, and what it needs or does
         // when it is on.
