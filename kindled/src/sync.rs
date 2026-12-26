@@ -65,7 +65,7 @@ use crate::lock::{self, PassLock, SdrLock};
 use crate::state::{BookState, Marks, State};
 use sha2::Digest;
 
-use crate::{lastsync, lipc, positions, sdr, signals};
+use crate::{lastsync, lipc, positions, sdr, signals, vocabulary};
 
 #[path = "places.rs"]
 pub(crate) mod places;
@@ -1016,6 +1016,11 @@ fn run_actions(
             Err(error) => report.errors.push(format!("clippings: {error}")),
         }
     }
+    if let (Some(url), true) = (&manifest.vocabulary_url, config.vocabulary && !halt.now()) {
+        if let Err(error) = vocabulary::push(config, client, state, url) {
+            report.errors.push(format!("vocabulary: {error}"));
+        }
+    }
     save_tracked(config, record, state, saved)?;
 
     // ---- phase 2: heavy ----
@@ -1765,6 +1770,14 @@ fn process_removal(
     Ok(true)
 }
 
+/// When a file was last written, in whole seconds since 1970.
+pub fn mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
 /// The mtime of My Clippings.txt when it should be uploaded now (exists,
 /// non-empty, not oversized, newer than the last upload). Shared with the
 /// dry-run.
@@ -1775,12 +1788,7 @@ pub fn clippings_pending(config: &Config, state: &State) -> Option<u64> {
     if meta.len() == 0 || meta.len() > MAX_CLIPPINGS_BYTES {
         return None;
     }
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let mtime = mtime_secs(&meta);
     (mtime > state.clippings_pushed_mtime).then_some(mtime)
 }
 
@@ -1852,6 +1860,7 @@ fn status_payload(
         "battery_percent": info.battery_percent,
         "firmware_version": info.firmware_version,
         "serial": info.serial,
+        "lan_address": info.lan_address,
         "kindled_version": crate::version(),
         "reader_mode": reader.reader_mode,
         "experiments_frozen": reader.experiments_frozen,
@@ -1891,6 +1900,7 @@ pub fn features(config: &Config) -> serde_json::Value {
         "thumbnails": config.thumbnails,
         "lipc": config.lipc,
         "clippings": config.clippings,
+        "vocabulary": config.vocabulary,
         "auto_download": config.auto_download,
         "hardening": config.hardening && hardening::COMPILED,
         "home": config.home,
@@ -5215,6 +5225,158 @@ mod tests {
         }
     }
 
+    const VOCABULARY_URL: &str = "/api/v1/vocabulary";
+
+    /// A Folio that takes looked-up words, with `status` as its answer to them,
+    /// and a Kindle that sends them, one looked up just now.
+    fn words(tag: &str, status: &Arc<AtomicU16>) -> (TestServer, Fixture) {
+        let mut manifest = one_book_manifest();
+        manifest["vocabulary_url"] = serde_json::json!(VOCABULARY_URL);
+        manifest["clippings_url"] = serde_json::json!("/api/v1/clippings");
+        let status = Arc::clone(status);
+        let server = TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/manifest") => json(manifest.clone()),
+            ("GET", "/api/v1/books/a/file") => (200, BOOK_BYTES.to_vec()),
+            ("GET", "/api/v1/books/a/reading_state") => (404, br#"{"error":"none"}"#.to_vec()),
+            ("PUT", p) if p.contains("reading_state") => put_reply(200, request),
+            ("PUT", VOCABULARY_URL) => (
+                status.load(Ordering::SeqCst),
+                br#"{"new":1,"waiting":1}"#.to_vec(),
+            ),
+            _ => (200, br#"{"ok":true}"#.to_vec()),
+        });
+        let mut fixture = Fixture::new(tag, &server.url, false);
+        fixture.config.vocabulary = true;
+        fixture.config.vocabulary_path = fixture.root.join("vocab.db");
+        look_up(&fixture, b"SQLite: harbour", 1_900_000_100);
+        (server, fixture)
+    }
+
+    /// The Kindle's vocabulary file is these bytes now.
+    fn look_up(fixture: &Fixture, bytes: &[u8], mtime: u64) {
+        fs::write(&fixture.config.vocabulary_path, bytes).unwrap();
+        filetime_set(&fixture.config.vocabulary_path, mtime).unwrap();
+    }
+
+    fn words_sent(server: &TestServer) -> Vec<Vec<u8>> {
+        let requests = server.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path == VOCABULARY_URL)
+            .map(|r| r.body.clone())
+            .collect()
+    }
+
+    #[test]
+    fn looked_up_words_go_out_only_with_the_switch_on_and_a_folio_that_takes_them() {
+        let (server, mut fixture) = words("words-off", &ok_puts());
+        fixture.config.vocabulary = false;
+        assert!(fixture.run().errors.is_empty());
+        assert!(words_sent(&server).is_empty());
+        assert_eq!(server.last_body("POST", STATUS_URL)["features"]["vocabulary"], false);
+
+        // The same Kindle with an older Folio.
+        let older = serve(one_book_manifest());
+        fixture.config.server_url = older.url.clone();
+        fixture.config.vocabulary = true;
+        assert!(fixture.run().errors.is_empty());
+        assert_eq!(older.count("PUT", ""), 0);
+        assert_eq!(older.last_body("POST", STATUS_URL)["features"]["vocabulary"], true);
+    }
+
+    #[test]
+    fn looked_up_words_are_sent_as_they_are_once_and_again_after_a_change() {
+        let (server, fixture) = words("words-once", &ok_puts());
+        for _ in 0..2 {
+            assert!(fixture.run().errors.is_empty());
+            assert_eq!(words_sent(&server), [b"SQLite: harbour"]);
+        }
+        look_up(&fixture, b"SQLite: harbour, wharf", 1_900_000_200);
+        for _ in 0..2 {
+            assert!(fixture.run().errors.is_empty());
+            assert_eq!(words_sent(&server)[1..], [b"SQLite: harbour, wharf"]);
+        }
+    }
+
+    #[test]
+    fn looked_up_words_wait_while_the_kindle_is_writing_them() {
+        for suffix in ["journal", "wal"] {
+            let (server, fixture) = words(&format!("words-{suffix}"), &ok_puts());
+            let beside = fixture.root.join(format!("vocab.db-{suffix}"));
+            fs::write(&beside, b"half a word").unwrap();
+            assert!(fixture.run().errors.is_empty());
+            assert!(words_sent(&server).is_empty(), "{suffix}");
+            // SQLite may leave it there, empty.
+            fs::write(&beside, b"").unwrap();
+            fixture.run();
+            assert_eq!(words_sent(&server).len(), 1, "{suffix}");
+        }
+    }
+
+    #[test]
+    fn a_vocabulary_that_is_empty_or_over_10_mib_is_not_sent_until_it_changes() {
+        let (server, fixture) = words("words-size", &ok_puts());
+        for bytes in [0, 10 * 1024 * 1024 + 1] {
+            let file = fs::File::create(&fixture.config.vocabulary_path).unwrap();
+            file.set_len(bytes).unwrap();
+            filetime_set(&fixture.config.vocabulary_path, 1_900_000_100 + bytes).unwrap();
+            assert!(fixture.run().errors.is_empty());
+            // Noted, so that not every pass says it again.
+            assert_eq!(vocabulary::plan(&fixture.config, &fixture.state()), vocabulary::Plan::Nothing);
+        }
+        assert!(words_sent(&server).is_empty());
+        look_up(&fixture, b"SQLite: wharf", 2_000_000_000);
+        fixture.run();
+        assert_eq!(words_sent(&server), [b"SQLite: wharf"]);
+    }
+
+    #[test]
+    fn refused_words_are_no_error_of_the_pass_and_are_not_sent_again_until_they_change() {
+        for refusal in [404, 413, 422] {
+            let (server, fixture) = words(&format!("words-{refusal}"), &Arc::new(AtomicU16::new(refusal)));
+            let lost = fixture.book("Lost.azw3");
+            fixture.track("lost", &lost);
+            for _ in 0..2 {
+                let report = fixture.run();
+                assert!(report.errors.is_empty(), "{refusal}: {:?}", report.errors);
+                assert_eq!(words_sent(&server).len(), 1, "{refusal}");
+                // Only a pass without errors may tell an orphan.
+                assert!(fixture.state().books["lost"].orphan, "{refusal}");
+            }
+            look_up(&fixture, b"SQLite: wharf", 1_900_000_200);
+            fixture.run();
+            assert_eq!(words_sent(&server).len(), 2, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn words_folio_could_not_take_now_are_sent_by_the_next_pass() {
+        for trouble in [429, 503] {
+            let status = Arc::new(AtomicU16::new(trouble));
+            let (server, fixture) = words(&format!("words-{trouble}"), &status);
+            let report = fixture.run();
+            assert_eq!(report.errors.len(), 1, "{trouble}: {:?}", report.errors);
+            assert!(report.errors[0].starts_with("vocabulary: "), "{:?}", report.errors);
+            let tried = words_sent(&server).len();
+            status.store(200, Ordering::SeqCst);
+            assert!(fixture.run().errors.is_empty(), "{trouble}");
+            assert_eq!(words_sent(&server).len(), tried + 1, "{trouble}");
+        }
+    }
+
+    /// Folio finds the reader of a word by the reading states it has.
+    #[test]
+    fn looked_up_words_go_after_the_sidecars_of_the_pass() {
+        let (server, fixture) = words("words-order", &ok_puts());
+        current_book(&fixture, Some(1_900_000_100), |_| {});
+        fs::write(&fixture.config.clippings_path, b"highlight").unwrap();
+        assert!(fixture.run().errors.is_empty());
+        let requests = server.requests.lock().unwrap();
+        let puts: Vec<&str> =
+            requests.iter().filter(|r| r.method == "PUT").map(|r| r.path.as_str()).collect();
+        assert_eq!(puts, ["/api/v1/books/a/reading_state", "/api/v1/clippings", VOCABULARY_URL]);
+    }
+
     #[test]
     fn thumbnails_switch_gates_the_cover_install() {
         let mut manifest = one_book_manifest();
@@ -5388,7 +5550,7 @@ mod tests {
         let features = status["features"].as_object().unwrap();
         for key in [
             "sdr_push", "sdr_apply", "removals", "thumbnails", "lipc", "clippings",
-            "auto_download", "hardening", "catalog", "fullscreen",
+            "auto_download", "hardening", "catalog", "fullscreen", "vocabulary",
         ] {
             assert!(features[key].is_boolean(), "features.{key}");
         }
@@ -5396,6 +5558,21 @@ mod tests {
         assert!(status["sync"]["errors"].is_number());
         assert!(status["sync"]["error_messages"].is_array());
         assert!(status["sync"]["skipped"].is_array());
+    }
+
+    /// Folio keeps the last address it has when the key is missing, so a Kindle
+    /// without one has to say so.
+    #[test]
+    fn the_status_report_has_the_address_or_says_that_there_is_none() {
+        let server = serve(one_book_manifest());
+        let fixture = Fixture::new("status-address", &server.url, false);
+        device::LAN_ADDRESS.set(Some(std::net::Ipv4Addr::new(192, 168, 1, 37)));
+        fixture.run();
+        assert_eq!(server.last_body("POST", STATUS_URL)["lan_address"], "192.168.1.37");
+        device::LAN_ADDRESS.set(None);
+        fixture.run();
+        let status = server.last_body("POST", STATUS_URL);
+        assert_eq!(status.as_object().unwrap().get("lan_address"), Some(&serde_json::Value::Null));
     }
 
     #[test]

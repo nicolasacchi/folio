@@ -1863,6 +1863,7 @@ mod tests {
                 running: false,
             },
             free_bytes: Some(3_100_000_000),
+            lan_address: None,
             version: "0.5.0+abc1234".into(),
             paused: false,
             view: View::Home,

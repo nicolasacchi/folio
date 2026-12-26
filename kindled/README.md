@@ -220,6 +220,7 @@ The daemon reads it when it starts, so restart it after a change.
 | `AUTO_DOWNLOAD` | `1` | download new books |
 | `SDR_PUSH` | `1` | send reading state (page, highlights, notes) to Folio |
 | `CLIPPINGS` | `1` | send `My Clippings.txt` when it changed |
+| `VOCABULARY` | `0` | send the [words looked up on the Kindle](#words-looked-up) to Folio when there are new ones (needs a Folio that takes them, and no other switch) |
 | `SDR_APPLY` | `0` | write newer reading state from Folio beside the book. Keep `0` with `POSITIONS=1`, see [Reader positions](#reader-positions) |
 | `REMOVALS` | `0` | delete books Folio asks to remove |
 | `THUMBNAILS` | `0` | put Folio's covers into the firmware's cover cache |
@@ -243,6 +244,7 @@ The daemon reads it when it starts, so restart it after a change.
 | `BOOK_IN_USE_SECS` | `300` | a book whose reading state changed this recently counts as open. `0` never waits |
 | `THUMBNAIL_DIR` | `/mnt/us/system/thumbnails` | the firmware's cover cache |
 | `CLIPPINGS_PATH` | `/mnt/us/documents/My Clippings.txt` | only ever read |
+| `VOCABULARY_PATH` | `/mnt/us/system/vocabulary/vocab.db` | only ever read |
 | `HARDENING` | `0` | system changes; only in a build that has them, see [Hardening](#hardening) |
 
 A switch that is on by default is turned off only by `0`, `false`, `no` or
@@ -287,9 +289,9 @@ kindled reads manifest versions 3 and 4 and refuses anything else, follows no
 redirect, and sends only the status report when Folio says the device is
 paused.
 
-**Light work, then heavy work.** Reading state, covers and `My Clippings.txt`
-go first, so these small requests never wait behind a download. Downloads and
-replacements follow, removals come last.
+**Light work, then heavy work.** Reading state, covers, `My Clippings.txt` and
+the words looked up go first, so these small requests never wait behind a
+download. Downloads and replacements follow, removals come last.
 
 ### Downloads
 
@@ -403,6 +405,24 @@ page, the highlights and the notes.
   is damaged, too large or none of this firmware's is logged, and the book does
   without it.
 
+### Words looked up
+
+The Kindle keeps every word that was looked up in a book, with its sentence, in a
+SQLite file of its own (`VOCABULARY_PATH`). With `VOCABULARY=1` kindled sends that
+file to Folio, which puts the words into the notebook of whoever was reading and
+deletes the file. It is off by default: the file has the words of everybody who
+uses the Kindle.
+
+- It goes whole, when it is newer than the last one sent, after the reading states
+  of the same pass, because Folio tells the reader of a word by them.
+- While the Kindle is writing it (a `-journal` or `-wal` with something in it stands
+  beside it) it waits for the next pass.
+- An empty file, or one over 10 MiB, is not sent. That, and a refusal by Folio, is
+  one line in the log and no error of the pass, and it is not tried again until the
+  file changes. When Folio is busy or down, the next pass tries again.
+- A Folio that does not take words is never asked to. `kindled sync --dry-run` says
+  so.
+
 ### Removals
 
 With `REMOVALS=1`, a book Folio asks to remove first has its reading state
@@ -413,9 +433,11 @@ deletes a plain file directly inside `DOCUMENT_DIR`.
 
 ### The status report
 
-Every pass ends by telling Folio: free space, battery, firmware, kindled's
-version and switches, the errors of the pass, what was skipped and why, the
-clock difference, and the books really on the Kindle. Folio closes deliveries
+Every pass ends by telling Folio: free space, battery, firmware, the Kindle's
+address in the network at home, kindled's version and switches, the errors of the
+pass, what was skipped and why, the clock difference, and the books really on the
+Kindle. The address is the IPv4 address of the Wi-Fi interface; without one the
+report says that there is none. Folio closes deliveries
 against that list, so only a pass that ran to its end sends it; any other pass
 sends none, and Folio concludes nothing.
 
@@ -478,7 +500,9 @@ of its own on Home.
   three pages have their own cells in the bar; with more, arrows take their
   place.
 - **More**: your links, the books on their way, the last sync, how many books
-  there are and how much space is free.
+  there are, how much space is free, and the Kindle's address in the network at
+  home. Without Wi-Fi there is no address, and between the browser's bars six links
+  and a full list of books on their way leave no room for it.
 - **Sync**: the bar says when the last sync was and how it went. A tap asks for
   one; the page refreshes itself once, 15 seconds later.
 
@@ -769,8 +793,9 @@ Library has one tab. *Who's reading?* shows the others by name
 alone, without books or numbers. Notes lists only what the child marked. A child
 can send themselves books from their catalog, under the same limits as everybody.
 
-**Links are hidden.** While a child is reading, More has none of your links, and
-the icon of a [site in full screen](#sites-in-full-screen) opens the child's Home.
+**Links are hidden.** While a child is reading, More has none of your links and not
+the Kindle's address, and the icon of a [site in full screen](#sites-in-full-screen)
+opens the child's Home.
 
 **Leaving.** The Kindle goes from a child to a grown-up with one tap, or, when a
 code is set for this Kindle on its page in Folio, after its four digits. Between
@@ -1099,6 +1124,7 @@ source gains an absolute path or a program that is not accounted for.
 | `/etc/hosts` | read | `doctor`: does `kindle` mean this device? |
 | `/sys/class/power_supply/*/capacity` | read | battery |
 | `uname`, `statvfs` | system calls, read | `doctor`; free space |
+| `getifaddrs` | asks the system for its network interfaces, read | the address of the first `wlan` interface that is up: for the status report, and when More is opened |
 | `/dev/urandom` | read, 32 bytes | `HOME=1`: the page's secret, once per start |
 | `127.0.0.1:<HOME_PORT>` | listen | `HOME=1`, while the daemon runs. `kindled home open` connects to it |
 | `lipc-set-prop com.lab126.scanner` and `com.lab126.ccat` | run | `LIPC=1`: library rescan after a change |
@@ -1126,7 +1152,8 @@ copies it keeps. The device token never goes there.
 Inside `/mnt/us`, outside its own directory, kindled writes to `DOCUMENT_DIR`,
 to `THUMBNAIL_DIR` (only with `THUMBNAILS=1`) and to
 `/mnt/us/documents/Folio.sh` and `Folio-link-<n>.sh` (only by the launcher
-commands), and reads `My Clippings.txt`.
+commands), and reads `My Clippings.txt` and, only with `VOCABULARY=1`, the Kindle's
+vocabulary file.
 
 ## Hardening
 
@@ -1290,6 +1317,8 @@ Tests do not say what a Kindle does. This does.
 | a site in full screen: Wi-Fi off, a real finger | stage 15, L4 and L7 |
 | `RESUME=1` without Wi-Fi | stage 16, R6 |
 | `KEEP_PLACES=1`: whether the reader takes an `.azw3r` that kindled wrote, and shows the highlights and notes on their words | stage 19, V3 to V6 |
+| the Kindle's address on More and in Folio: that its Wi-Fi interface is named `wlan…` | stage 20, W0 |
+| `VOCABULARY=1`: that the file is where kindled looks and is at rest between two words, and what Folio makes of it | stage 20, W1 to W4 |
 | a child's profile without a network, and a restart then | stage 17, K4 |
 | `OFFLINE=1`: the bar and *Turn on Wi-Fi*; the sync within seconds of the network's return; the answer to the airplane mode question by kindled itself; hours without a network, asleep and awake | stage 18, N1 to N5 |
 | `OFFLINE=1`: a book sent without a network, over a restart of the Kindle; the chosen reader after one | stage 18, N6 and N7 |

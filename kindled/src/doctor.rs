@@ -193,6 +193,8 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
             format!("{} absent (no highlights yet)", config.clippings_path.display()),
         ),
     });
+    let (vocabulary_warn, vocabulary) = crate::vocabulary::text(config);
+    out.push(Check::new("vocabulary", if vocabulary_warn { Level::Warn } else { Level::Ok }, vocabulary));
     out.push(if config.state_file.is_file() {
         Check::new("state-file", Level::Ok, format!("{} present", config.state_file.display()))
     } else {
@@ -376,6 +378,7 @@ pub fn checks(config: &Config, env: &Env, online: Option<&Online>) -> Vec<Check>
         ("REMOVALS", config.removals),
         ("THUMBNAILS", config.thumbnails),
         ("CLIPPINGS", config.clippings),
+        ("VOCABULARY", config.vocabulary),
         ("LIPC", config.lipc),
         ("HOME", config.home),
         ("CATALOG", config.catalog),
@@ -1078,6 +1081,25 @@ mod tests {
         assert_eq!(level(&found, "lipc", "lipc-get-prop at"), Level::Ok);
         assert_eq!(level(&found, "lipc", "lipc-set-prop not in PATH"), Level::Warn);
         assert!(!marker.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_vocabulary_row_says_whether_the_file_can_be_sent() {
+        let (root, mut config) = fixture("words");
+        config.vocabulary_path = root.join("vocab.db");
+        let row = |config: &Config, containing: &str| {
+            level(&checks(config, &env(&root, true), None), "vocabulary", containing)
+        };
+        assert_eq!(row(&config, "off (VOCABULARY=0)"), Level::Ok);
+        config.vocabulary = true;
+        assert_eq!(row(&config, "absent"), Level::Ok);
+        fs::write(&config.vocabulary_path, b"").unwrap();
+        assert_eq!(row(&config, "has 0 bytes"), Level::Warn);
+        fs::write(&config.vocabulary_path, b"words").unwrap();
+        assert_eq!(row(&config, "readable, 5 bytes"), Level::Ok);
+        fs::write(root.join("vocab.db-journal"), b"x").unwrap();
+        assert_eq!(row(&config, "is being written"), Level::Ok);
         fs::remove_dir_all(&root).unwrap();
     }
 

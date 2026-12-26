@@ -100,6 +100,15 @@ pub const MAX_MANIFEST_VERSION: u64 = 4;
 /// status endpoint). Older or unversioned: no action at all.
 pub const MIN_MANIFEST_VERSION: u64 = 3;
 
+/// What Folio did with the words of an upload.
+#[derive(Debug, Deserialize)]
+pub struct VocabularyAnswer {
+    pub new: u64,
+    /// Every word of this Kindle without a reader yet, the new ones included:
+    /// Folio looks for the readers after it has answered.
+    pub waiting: u64,
+}
+
 /// Largest Folio Home cover the daemon accepts (the server's own cap).
 pub const MAX_HOME_COVER_BYTES: usize = 256 * 1024;
 
@@ -129,6 +138,10 @@ pub struct Manifest {
     pub status_url: Option<String>,
     #[serde(default)]
     pub clippings_url: Option<String>,
+    /// Where the words looked up on the Kindle go (`VOCABULARY=1`). `None`: a
+    /// Folio that does not take them.
+    #[serde(default)]
+    pub vocabulary_url: Option<String>,
     /// Reader/experiment policy for hardening.rs. `None` (absent on older
     /// servers) means "do nothing at all". That is NOT the same as
     /// `Some` with both flags false, which asks the daemon to actively
@@ -1352,19 +1365,31 @@ impl<'a> Client<'a> {
         })
     }
 
-    /// Uploads the whole My Clippings.txt. Re-uploading the same bytes on
-    /// retry is harmless (it's a full replace, not an append).
+    /// Uploads the whole My Clippings.txt.
     pub fn put_clippings(&self, path: &str, body: Vec<u8>) -> Result<(), ApiError> {
+        self.put_whole(path, "text/plain", body).map(|_| ())
+    }
+
+    /// Uploads the Kindle's vocabulary file, a SQLite database, as it is.
+    pub fn put_vocabulary(&self, path: &str, body: Vec<u8>) -> Result<VocabularyAnswer, ApiError> {
+        let answer = self.put_whole(path, "application/octet-stream", body)?;
+        serde_json::from_slice(&answer)
+            .map_err(|error| ApiError::Unconfirmed(format!("{path}: {error}")))
+    }
+
+    /// Uploads one whole file and returns the answer's body. Re-uploading the
+    /// same bytes on retry is harmless (it's a full replace, not an append).
+    fn put_whole(&self, path: &str, content_type: &str, body: Vec<u8>) -> Result<Vec<u8>, ApiError> {
         with_retry(path, RETRY_ATTEMPTS, || {
             let request = minreq::put(self.url(path))
                 .with_follow_redirects(false)
                 .with_header("X-Api-Token", &self.config.api_token)
-                .with_header("Content-Type", "text/plain")
+                .with_header("Content-Type", content_type)
                 .with_timeout(120)
                 .with_body(body.clone());
-            let (status, _) = exchange(request, MAX_SMALL_BYTES, path)?;
+            let (status, answer) = exchange(request, MAX_SMALL_BYTES, path)?;
             expect_ok(status, path)?;
-            Ok(())
+            Ok(answer)
         })
     }
 
@@ -1822,7 +1847,8 @@ mod tests {
                 "ack_url": "/api/v1/removals/7/ack"
             }],
             "status_url": "/api/v1/device/status",
-            "clippings_url": "/api/v1/clippings"
+            "clippings_url": "/api/v1/clippings",
+            "vocabulary_url": "/api/v1/vocabulary"
         }"#;
         let manifest: Manifest = serde_json::from_str(json).unwrap();
         let thumb = manifest.items[0].thumbnail.as_ref().unwrap();
@@ -1833,6 +1859,7 @@ mod tests {
         assert_eq!(manifest.removals[0].ack_url, "/api/v1/removals/7/ack");
         assert_eq!(manifest.status_url.as_deref(), Some("/api/v1/device/status"));
         assert_eq!(manifest.clippings_url.as_deref(), Some("/api/v1/clippings"));
+        assert_eq!(manifest.vocabulary_url.as_deref(), Some("/api/v1/vocabulary"));
     }
 
     // ---- reader profiles ----

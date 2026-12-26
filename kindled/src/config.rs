@@ -31,6 +31,8 @@ pub struct Config {
     pub thumbnail_dir: PathBuf,
     /// Where the reader appends highlights/notes.
     pub clippings_path: PathBuf,
+    /// Where the firmware keeps the words that were looked up.
+    pub vocabulary_path: PathBuf,
     /// Device-side opt-in (`HARDENING=1`) for the reader/experiment
     /// reconciliation in hardening.rs — the only code that touches anything
     /// outside the userstore (`/var/local` markers, `chattr`, `iptables`).
@@ -52,6 +54,9 @@ pub struct Config {
     pub sdr_push: bool,
     /// Upload `My Clippings.txt` (`CLIPPINGS`, default on).
     pub clippings: bool,
+    /// Send the words looked up on the Kindle (`VOCABULARY`, default off: they
+    /// are private). See vocabulary.rs.
+    pub vocabulary: bool,
     /// Restore newer server reading state into the local `.sdr`
     /// (`SDR_APPLY`, default off).
     pub sdr_apply: bool,
@@ -138,6 +143,7 @@ pub const DEFAULT_BASE_DIR: &str = "/mnt/us/privatecloud";
 pub const DEFAULT_DOCUMENT_DIR: &str = "/mnt/us/documents/PrivateCloud";
 pub const DEFAULT_THUMBNAIL_DIR: &str = "/mnt/us/system/thumbnails";
 pub const DEFAULT_CLIPPINGS_PATH: &str = "/mnt/us/documents/My Clippings.txt";
+pub const DEFAULT_VOCABULARY_PATH: &str = "/mnt/us/system/vocabulary/vocab.db";
 pub const DEFAULT_HOME_PORT: u16 = 8765;
 pub const MAX_HOME_LINKS: usize = 6;
 /// The scriptlet `kindled home install-launcher` writes.
@@ -294,11 +300,13 @@ impl Config {
             auto_download: true,
             thumbnail_dir: PathBuf::from(DEFAULT_THUMBNAIL_DIR),
             clippings_path: PathBuf::from(DEFAULT_CLIPPINGS_PATH),
+            vocabulary_path: PathBuf::from(DEFAULT_VOCABULARY_PATH),
             hardening: false,
             base_dir: base_dir.to_path_buf(),
             config_path: base_dir.join("config"),
             sdr_push: true,
             clippings: true,
+            vocabulary: false,
             sdr_apply: false,
             removals: false,
             thumbnails: false,
@@ -386,9 +394,13 @@ impl Config {
         if let Some(file) = values.get("CLIPPINGS_PATH") {
             config.clippings_path = PathBuf::from(file);
         }
+        if let Some(file) = values.get("VOCABULARY_PATH") {
+            config.vocabulary_path = PathBuf::from(file);
+        }
         config.hardening = values.get("HARDENING").is_some_and(|s| is_enabled(s));
         config.sdr_push = enabled_unless_off(values.get("SDR_PUSH"));
         config.clippings = enabled_unless_off(values.get("CLIPPINGS"));
+        config.vocabulary = values.get("VOCABULARY").is_some_and(|s| is_enabled(s));
         config.sdr_apply = values.get("SDR_APPLY").is_some_and(|s| is_enabled(s));
         config.removals = values.get("REMOVALS").is_some_and(|s| is_enabled(s));
         config.thumbnails = values.get("THUMBNAILS").is_some_and(|s| is_enabled(s));
@@ -482,6 +494,9 @@ fn initial_body(server_url: &str, api_token: &str) -> String {
          # Download new books automatically.\nAUTO_DOWNLOAD=1\n\
          # Upload local reading position (.sdr) to the server.\nSDR_PUSH=1\n\
          # Upload My Clippings.txt to the server.\nCLIPPINGS=1\n\
+         # Vocabulary: the words you look up in a book go to your word notebook in Folio, with their\n\
+         # sentences (see README).\n\
+         # VOCABULARY=0\n\
          # Write newer server reading position into the local .sdr.\nSDR_APPLY=0\n\
          # Delete books when the server asks (eviction).\nREMOVALS=0\n\
          # Install server-rendered covers into the firmware thumbnail cache.\nTHUMBNAILS=0\n\
@@ -651,6 +666,7 @@ pub(crate) fn validate_paths(config: &Config, root: &Path) -> Result<(), String>
     let documents = require_under("DOCUMENT_DIR", &config.document_dir, &root)?;
     require_under("THUMBNAIL_DIR", &config.thumbnail_dir, &root)?;
     require_under("CLIPPINGS_PATH", &config.clippings_path, &root)?;
+    require_under("VOCABULARY_PATH", &config.vocabulary_path, &root)?;
     // Removals and replacements delete by server-supplied file name inside
     // DOCUMENT_DIR, so it must be a folder of its own below the firmware's
     // `documents` folder — never the userstore root, `documents` itself, or
@@ -933,6 +949,7 @@ mod tests {
         );
         config.thumbnail_dir = root.join("system/thumbnails");
         config.clippings_path = root.join("documents/My Clippings.txt");
+        config.vocabulary_path = root.join("system/vocabulary/vocab.db");
         (root, config)
     }
 
@@ -951,6 +968,7 @@ mod tests {
             (|c: &mut Config, o: &Path| c.document_dir = o.join("elsewhere")) as fn(&mut Config, &Path),
             |c, o| c.thumbnail_dir = o.join("thumbs"),
             |c, o| c.clippings_path = o.join("clip.txt"),
+            |c, o| c.vocabulary_path = o.join("vocab.db"),
             |c, o| c.base_dir = o.join("base"),
             |c, _| c.document_dir = PathBuf::from("/etc/kindled"),
             |c, _| c.document_dir = PathBuf::from("relative/docs"),
@@ -1218,6 +1236,21 @@ mod tests {
         let body = initial_body("http://h:1", "tok");
         assert!(body.lines().any(|l| l == "# RESUME=0"));
         assert!(!body.lines().any(|l| l.starts_with("RESUME=")));
+    }
+
+    #[test]
+    fn looked_up_words_stay_on_the_kindle_unless_the_switch_says_otherwise() {
+        let bare = load_text("words-default", "CLIPPINGS=1");
+        assert!(!bare.vocabulary);
+        assert_eq!(bare.vocabulary_path, PathBuf::from("/mnt/us/system/vocabulary/vocab.db"));
+        let on = load_text("words-on", "VOCABULARY=1\nVOCABULARY_PATH=/mnt/us/elsewhere.db");
+        assert!(on.vocabulary);
+        assert_eq!(on.vocabulary_path, PathBuf::from("/mnt/us/elsewhere.db"));
+        assert!(!load_text("words-off", "VOCABULARY=0").vocabulary);
+        // A new config names it without switching it on.
+        let body = initial_body("http://h:1", "tok");
+        assert!(body.lines().any(|line| line == "# VOCABULARY=0"));
+        assert!(!body.lines().any(|line| line.starts_with("VOCABULARY=")));
     }
 
     #[test]

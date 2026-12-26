@@ -17,6 +17,14 @@ pub struct State {
     /// Unix mtime of the My Clippings.txt we last uploaded.
     #[serde(default)]
     pub clippings_pushed_mtime: u64,
+    /// Unix mtime of the Kindle's vocabulary file we last sent. This and the
+    /// next are left out of the file while they are 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vocabulary_pushed_mtime: u64,
+    /// The one that is not sent again until it changes: Folio refused it, or it
+    /// is empty or too large.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vocabulary_rejected_mtime: u64,
     /// LEGACY (kindled <= 0.3.0 kept the firmware fingerprint here). It is
     /// only read, once, to migrate it into `firmware.accepted` (see
     /// `read_firmware_file`); nothing writes it any more and it disappears
@@ -85,8 +93,8 @@ pub struct BookState {
     pub notes: BTreeMap<String, Vec<Era>>,
 }
 
-fn is_zero(value: &i64) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Annotations by the time they were made.

@@ -56,6 +56,7 @@ last and optional.</div>
   <li><a href="#stage-children">Stage 17: a child's profile (steps K1 to K5)</a></li>
   <li><a href="#stage-offline">Stage 18: without a network (steps N0 to N10)</a></li>
   <li><a href="#stage-places">Stage 19: places that stay on their words (steps V0 to V8)</a></li>
+  <li><a href="#stage-words">Stage 20: words looked up, and the Kindle's address (steps W0 to W4)</a></li>
   <li><a href="#deploy-rollback">Deploy / upgrade with rollback</a></li>
   <li><a href="#kill-switches">Kill switches without a working GUI</a></li>
   <li><a href="#hardening">Hardening (off by default)</a></li>
@@ -1945,6 +1946,64 @@ At its next save it drops what 0.12.0 wrote down about the version each highligh
 when 0.12.0 runs again, highlights and notes older than the book's file stay as they are at
 the next new version, and only the page moves.</p>
 
+<h3 id="stage-words">Stage 20 &mdash; Words looked up, and the Kindle's address</h3>
+<p><strong>Words looked up on the Kindle</strong> (kindled 0.13.0,
+<code>VOCABULARY=1</code>, with a Folio of the same day or later): the Kindle keeps them,
+with their sentences, in <code>/mnt/us/system/vocabulary/vocab.db</code>. kindled sends that
+file to Folio when it changed, and the words appear in the notebook of whoever was reading.
+<strong>With <code>VOCABULARY=0</code> (the default) the file is not even looked
+at.</strong> The Kindle's address on More and on the device page has no switch.</p>
+<p><strong>Not run:</strong> every step below. Where the file is and what is in it comes from
+public descriptions, and the name <code>wlan0</code> of the Wi-Fi interface was not checked
+on the Paperwhite 12. Take each step once, in order, and stop at the first failed check.
+<strong>Before anything:</strong> <code>SDR_PUSH=1</code>, because Folio tells the reader of a
+word by the reading states, and a root shell.</p>
+<pre>cd /mnt/us/privatecloud
+ifconfig wlan0 | grep 'inet addr'                # the address at home
+ls -l --full-time /mnt/us/system/vocabulary/     # vocab.db, and a -journal or -wal beside it
+grep 'vocabulary:' kindled.log | tail</pre>
+<p id="words-back"><strong>Going back, from any step:</strong> <code>VOCABULARY=0</code> and a
+daemon restart. kindled only reads the file, so there is nothing to put right on the Kindle.
+What is in a notebook stays there until its reader removes it.</p>
+<ol>
+  <li id="words-w0"><strong>W0 &mdash; the binary, switch off.</strong> Deploy the server,
+  install 0.13.0 by <a href="#deploy-rollback">Deploy / upgrade</a> and do not touch the
+  config. <strong>Pass when:</strong> <code>./kindled doctor</code> has
+  <code>vocabulary</code> with <code>off (VOCABULARY=0)</code>; one pass is clean; More has a
+  row <em>Address</em> under <em>Free space</em> and the device page has <em>Address at
+  home</em>, both with the address <code>ifconfig</code> prints; a child's More has no such
+  row. <strong>If there is no address:</strong> look with <code>ifconfig</code> how the
+  interface is named. <strong>Back:</strong> <a href="#rollback">Rollback</a>.</li>
+  <li id="words-w1"><strong>W1 &mdash; the file at rest.</strong> Open a book from Folio Home,
+  look a word up, close the book, and list the directory as above. <strong>Pass when:</strong>
+  <code>vocab.db</code> is there, dated now, between 1 byte and 10&nbsp;MiB, and a
+  <code>-journal</code> or <code>-wal</code> beside it is empty or missing, also after a
+  minute. <strong>If one stays and is not empty,</strong> kindled would wait for ever: leave
+  the switch off and write down what the directory holds.</li>
+  <li id="words-w2"><strong>W2 &mdash; switch it on.</strong> Add <code>VOCABULARY=1</code> and
+  restart the daemon. <strong>Pass when:</strong> <code>./kindled doctor</code> has
+  <code>switch VOCABULARY=1</code> and <code>vocabulary on</code> with <code>readable</code>,
+  both <code>OK</code>; after one pass the log says <code>vocabulary: sent;</code> with how many
+  words were new and how many are waiting for a reader (the new ones are among them: Folio looks
+  for the readers right after it has answered); <code>last-sync.txt</code> says
+  <code>ok</code>; a moment later the word of W1 is in the notebook of the reader who looked it
+  up, with its sentence and its book. A language Folio does not support is in none of the
+  notebooks.</li>
+  <li id="words-w3"><strong>W3 &mdash; once, and again after a change.</strong> Let two more
+  passes run, then look another word up and close the book. <strong>Pass when:</strong> the
+  two passes add no <code>vocabulary:</code> line, the one after the new word adds one with
+  <code>1 new</code>, and the date and size of <code>vocab.db</code> are the Kindle's own.</li>
+  <li id="words-w4"><strong>W4 &mdash; two readers.</strong> With
+  <a href="#stage-positions">reader positions</a>: let a second reader open the same book from
+  Folio Home, look a word up, turn a page and close it. <strong>Pass when:</strong> after a pass
+  that word is in their notebook and not in the first reader's. A word that waits for a reader
+  is tried again each time the file is sent. Then update the README &ldquo;Verified&rdquo;
+  section and this stage with what was observed, and nothing more.</li>
+</ol>
+<p>Rolling back to 0.12.0 needs nothing: it ignores the key and reads the
+<code>state.json</code> of 0.13.0. At its next save it forgets which file was sent, so 0.13.0
+sends it once more later; Folio takes no word twice.</p>
+
 <h2 id="deploy-rollback">Deploy / upgrade with rollback</h2>
 <p>Never overwrite the running binary in one step. The new binary is tested
 under a different name, the old one is kept as <code>kindled.prev</code>, and
@@ -2033,6 +2092,8 @@ Wi-Fi, no SSH. What still works?</p>
   <code>KEEP_PLACES=0</code> (plus a restart) lets a new version of a book come without
   its places being moved; what was moved stays
   (<a href="#stage-places">stage 19</a>).
+  <code>VOCABULARY=0</code> (plus a restart) keeps the words that are looked up on the Kindle
+  (<a href="#stage-words">stage 20</a>).
   <code>FULLSCREEN=0</code> (plus a restart) removes only full screen; while it is
   on, the browser has its bars back with the next page under <code>PAUSE</code> and at
   once after <code>kindled stop</code> (<a href="#stage-fullscreen">stage
@@ -2377,7 +2438,7 @@ install</a>. Every later update: follow
 SERVER_URL, API_TOKEN, DOCUMENT_DIR, POLL_INTERVAL, FAST_POLL, PROBE_MAX,
 FULL_PASS_INTERVAL, AUTO_DOWNLOAD,
 SDR_PUSH, CLIPPINGS, SDR_APPLY, REMOVALS, THUMBNAILS, LIPC, MIN_FREE_MB,
-BOOK_IN_USE_SECS, THUMBNAIL_DIR, CLIPPINGS_PATH, HARDENING; every key and its
+BOOK_IN_USE_SECS, THUMBNAIL_DIR, CLIPPINGS_PATH, VOCABULARY, VOCABULARY_PATH, HARDENING; every key and its
 default is in <code>kindled/README.md</code>). State: <code>state.json</code>
 next to it, plus <code>firmware.accepted</code> (the trusted firmware string) and
 <code>last-sync.txt</code> (the last pass in plain text).
