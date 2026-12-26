@@ -41,6 +41,10 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   #   its frozen mode (no downloads, no pushes). Nothing here changes the
   #   meaning of an existing field, and serde ignores the unknown member.
   #
+  # Words looked up on the Kindle (still version 4, optional for the reader):
+  #   vocabulary_url    — where to PUT the Kindle's vocab.db (see
+  #                       VocabulariesController)
+  #
   # Reader profiles (still version 4, optional for the reader; see
   # ReaderProfiles):
   #   readers           — [{ id, name, stats, quote }], every user, the
@@ -121,6 +125,7 @@ class Api::V1::ManifestsController < Api::V1::BaseController
   PREPARATION_GRACE = 15.minutes
 
   def show
+    Deliveries::Expiry.reconsider(current_device.deliveries)
     deliveries = current_device.deliveries.active.where(evict_requested_at: nil)
       .includes(book: [ :book_files, :reading_states ])
     books = deliveries.map(&:book).sort_by { |book| book.title.to_s.downcase }
@@ -213,6 +218,7 @@ class Api::V1::ManifestsController < Api::V1::BaseController
       removals: removals,
       status_url: api_v1_device_status_path,
       clippings_url: api_v1_clippings_path,
+      vocabulary_url: api_v1_vocabulary_path,
       device_settings: current_device.manifest_settings
     }.merge(ReaderProfiles.manifest(current_device))
   end

@@ -21,6 +21,18 @@ RSpec.describe "API v1 removals", type: :request do
     expect(response).to have_http_status(:ok)
   end
 
+  it "sends a book again that was sent or kept while the Kindle was deleting it" do
+    { sent: -> { Deliveries::Request.call(book: book, device: device) }, kept: -> { delivery.cancel_eviction! } }.each do |what, wish|
+      delivery.update!(delivered_at: 1.day.ago, evict_requested_at: 1.minute.ago)
+      wish.call
+
+      post "/api/v1/removals/#{delivery.id}/ack", headers: headers
+
+      expect(response).to have_http_status(:ok)
+      expect(delivery.reload.status).to eq("queued"), what.to_s
+    end
+  end
+
   it "rejects acks for another device's delivery" do
     other = create(:device)
     post "/api/v1/removals/#{delivery.id}/ack", headers: { "X-Api-Token" => other.raw_token }

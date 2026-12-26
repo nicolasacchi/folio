@@ -1,0 +1,40 @@
+<% content_for :title, "From the web — Folio" %>
+<%= turbo_stream_from Current.user, "web_articles" %>
+
+<p class="kicker">Acquisitions</p>
+<h1 class="page-title">From the web</h1>
+<p class="muted small">
+  The web pages you asked for as books. This page updates by itself.
+</p>
+
+<div class="actions">
+  <%= link_to "Another page", new_web_article_path, class: "btn" %>
+</div>
+
+<% @web_articles.each do |web_article| %>
+  <div class="file-row">
+    <span class="<%= catalog_state_stamp_class(web_article.status) %>"><%= web_article.status %></span>
+    <span class="grow small">
+      <% if web_article.book %>
+        <%= link_to web_article.book.title, book_path(web_article.book) %>
+      <% else %>
+        <%= link_to truncate(web_article.title || web_article.url, length: 100), web_article.url, rel: "noreferrer noopener", target: "_blank" %>
+      <% end %>
+      <% if web_article.site %><span class="muted">· <%= web_article.site %></span><% end %>
+      <% if web_article.device %><span class="muted">· for <%= web_article.device.name %></span><% end %>
+      <% if web_article.done? && web_article.book.nil? %><span class="muted">· the book was deleted</span><% end %>
+      <% if web_article.failed? %><br><span class="muted"><%= web_article.error %></span><% end %>
+    </span>
+    <span class="small muted"><%= time_ago_in_words(web_article.created_at) %> ago</span>
+    <% if web_article.can_try_again? %>
+      <%= button_to "Try again", try_again_web_article_path(web_article), class: "btn btn--quiet" %>
+    <% end %>
+  </div>
+<% end %>
+
+<% if @web_articles.empty? %>
+  <div class="empty-state">
+    <span class="fleuron">❧</span>
+    No pages yet.
+  </div>
+<% end %>

@@ -41,6 +41,10 @@ Rails.application.routes.draw do
   # Ask a device to delete a delivered book (rides the next manifest).
   resources :evictions, only: [ :create, :destroy ], param: :delivery_id
   resources :uploads, only: [ :new, :create ]
+  # Articles on web pages that become books. new?url= begins with an address.
+  resources :web_articles, only: [ :index, :new, :create ] do
+    member { post :try_again }
+  end
   # File-less catalog entries for books owned in a store's own reader.
   resources :external_books, only: [ :new, :create ] do
     collection do
@@ -156,6 +160,7 @@ Rails.application.routes.draw do
       post "device/status", to: "device_statuses#create", as: :device_status
       post "removals/:id/ack", to: "removals#ack", as: :ack_removal
       put "clippings", to: "clippings#update", as: :clippings
+      put "vocabulary", to: "vocabularies#update", as: :vocabulary
 
       # A book from another program, under a key of its own (an ImportToken, not
       # a device's token). Any key gets here, so that a bad one is told so.

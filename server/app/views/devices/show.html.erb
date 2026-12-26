@@ -27,6 +27,10 @@
     <span class="fact-value mono"><%= @device.serial.presence || "—" %></span>
   </div>
   <div class="fact">
+    <span class="fact-label">Address at home</span>
+    <span class="fact-value mono"><%= @device.lan_address || "—" %></span>
+  </div>
+  <div class="fact">
     <span class="fact-label">Daemon</span>
     <span class="fact-value">kindled <%= @device.kindled_version.presence || "—" %></span>
   </div>

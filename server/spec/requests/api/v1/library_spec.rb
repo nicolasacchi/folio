@@ -58,6 +58,43 @@ RSpec.describe "Sending a book from another program", type: :request do
     expect(response.parsed_body["kindle"]).to eq("status" => "already", "device" => "kindle-serena")
   end
 
+  describe "for some days only" do
+    before { create(:device, name: "kindle-serena") }
+
+    it "takes keep_days with kindle=1, says so, and forgets them when the book is sent without" do
+      put_book(path: "#{key}?kindle=1&keep_days=14")
+      expect(response.parsed_body["kindle"]).to eq("status" => "queued", "device" => "kindle-serena", "keep_days" => 14)
+      expect(Delivery.sole.keep_days).to eq(14)
+
+      put_book(path: "#{key}?kindle=1")
+      expect(response.parsed_body["kindle"]).to eq("status" => "already", "device" => "kindle-serena")
+      expect(Delivery.sole.keep_days).to be_nil
+    end
+
+    it "takes the shortest and the longest stay" do
+      [ 1, 365 ].each do |days|
+        put_book(path: "#{key}?kindle=1&keep_days=#{days}")
+        expect(response.parsed_body["kindle"]).to include("keep_days" => days)
+      end
+    end
+
+    it "refuses anything but a whole number from 1 to 365" do
+      [ "0", "366", "abc", "-1", "1.5", "14d", "" ].each do |bad|
+        put_book(path: "#{key}?kindle=1&keep_days=#{bad}")
+        expect_error(:unprocessable_content, /keep_days/)
+      end
+    end
+
+    it "ignores keep_days without kindle=1" do
+      %w[14 abc].each do |days|
+        put_book(path: "#{key}?keep_days=#{days}")
+        expect(response).to be_successful
+        expect(response.parsed_body["kindle"]).to be_nil
+      end
+      expect(Delivery.count).to eq(0)
+    end
+  end
+
   it "leaves no upload behind, whatever becomes of it" do
     expect {
       put_book

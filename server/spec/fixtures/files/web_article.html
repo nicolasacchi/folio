@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A Week at the Lighthouse | The Coast Letter</title>
+<meta property="og:site_name" content="The Coast Letter">
+<meta name="author" content="By Serena Bianchi">
+<meta property="article:published_time" content="2026-05-03T08:00:00+02:00">
+<meta name="description" content="Seven days with a lamp, a ladder &amp; the sea.">
+<style>.lead { color: red }</style>
+<script>window.tracker = "spy";</script>
+</head>
+<body>
+<header class="site-header"><a href="/">The Coast Letter</a></header>
+<nav><ul><li><a href="/news">News</a></li><li><a href="/shop">Shop</a></li><li><a href="/login">Log in</a></li></ul></nav>
+<main>
+<article class="article-body">
+<h1>A Week at the Lighthouse</h1>
+<p>On the first morning the keeper handed me a brass key, a cloth and a tin of polish, and said that the lamp would not clean itself. The stairs go up in one long turn, and at the top the whole coast lies open, from the harbour to the <a href="../places/cape.html">northern cape</a>.</p>
+<figure>
+<img src="pictures/lamp.png?size=large&amp;v=2" alt="The lamp" onclick="track()">
+<figcaption>The lamp, seen from below.</figcaption>
+</figure>
+<p>By noon the wind had turned, and the boats came home early. We ate bread and cheese on the rocks, and Egon told the story of the winter when the ice reached the door and the mail came by sledge.<sup id="ref-1"><a href="#note-1">1</a></sup></p>
+<h2 id="how-it-works"><a href="#how-it-works">How the lamp works</a></h2>
+<p>A small motor turns the lens, and a relay switches the lamp. The keeper wrote the timing down as a program, because he did not trust the paper to last.</p>
+<pre class="code"><code><span class="line">if dark?</span>
+<span class="line">  lamp.turn(seconds: 10) &amp;&amp; log &lt;&lt; "on"</span>
+<span class="line">end</span></code></pre>
+<p><img class="lazy" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" data-src="/late/stairs.jpg" alt="The stairs"></p>
+<p>The log of the week is short, but it says what mattered: how far one could see, and who came by to look at the light and stayed for a cup of tea.</p>
+<table border="1" onmouseover="track()">
+<thead><tr><th>Day</th><th>Sight</th><th>Visitors</th></tr></thead>
+<tbody>
+<tr><td>Monday</td><td>12 miles</td><td>Elmer, Egon</td></tr>
+<tr><td>Tuesday</td><td colspan="2">Fog all day</td></tr>
+</tbody>
+</table>
+<p>On the last evening I turned the key back in, and the keeper gave me the cloth to keep. "You will need it," he said, "there is always something that wants to shine."</p>
+<ol class="notes"><li id="note-1">He told it again on Friday, and then it was two sledges. <a href="#ref-1">Back</a></li></ol>
+<form action="/subscribe"><p>Get our letter every week!</p><input name="email"><button>Subscribe</button></form>
+</article>
+</main>
+<aside class="sidebar related"><h3>More from the coast</h3><ul><li><a href="/a">Ten beaches</a></li><li><a href="/b">Nine boats</a></li></ul></aside>
+<footer>Copyright The Coast Letter <a href="/privacy">Privacy</a></footer>
+</body>
+</html>

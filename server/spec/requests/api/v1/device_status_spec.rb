@@ -137,6 +137,29 @@ RSpec.describe "API v1 device status", type: :request do
       expect(Device.resuming).to be_empty
     end
 
+    it "records the places and the vocabulary features" do
+      post_status(features: { keep_places: true, vocabulary: false })
+
+      expect(device.reload.daemon_features).to eq("keep_places" => true, "vocabulary" => false)
+    end
+
+    it "stores the address the Kindle has at home, and keeps it when a report says nothing of it" do
+      post_status(lan_address: "192.168.1.37")
+      post_status(free_bytes: 1)
+
+      expect(device.reload.lan_address).to eq("192.168.1.37")
+    end
+
+    it "forgets the address when the Kindle has none, or sends something else" do
+      [ nil, "", "kindle.example.com", "192.168.1.370", "192.168.1.37\n", "fe80::1", 42, { a: 1 }, [ "192.168.1.37" ] ].each do |other|
+        device.update!(lan_address: "192.168.1.37")
+        post_status(lan_address: other)
+
+        expect(response).to have_http_status(:ok)
+        expect(device.reload.lan_address).to be_nil, other.inspect
+      end
+    end
+
     it "leaves no home key when a report does not carry it (older daemon)" do
       post_status(features: { lipc: true })
 
@@ -277,6 +300,54 @@ RSpec.describe "API v1 device status", type: :request do
       expect(sync.downloaded_count).to eq(Api::V1::DeviceStatusesController::MAX_COUNT)
       expect(sync.error_count).to eq(0)
       expect(device.battery_percent).to eq(100)
+    end
+  end
+
+  describe "a book sent for some days only" do
+    let(:book) { create(:book, title: "What is new") }
+    let!(:delivery) { create(:delivery, book: book, device: device, delivered_at: 15.days.ago, keep_days: 14) }
+
+    before { create(:book_file, book: book, format: "azw3") }
+
+    def report(**body)
+      whole_pass = { books: [ { id: book.public_id } ], sync: { errors: 0 } }
+      post "/api/v1/device/status", headers: headers, params: whole_pass.merge(body).to_json
+    end
+
+    it "is asked of the Kindle once its days are over, and stays in the library" do
+      report
+      expect(response.parsed_body["evictions_pending"]).to eq(1)
+
+      get "/api/v1/manifest", headers: headers
+      removal = response.parsed_body["removals"].sole
+      expect(removal).to include("id" => book.public_id, "reason" => "expired")
+
+      post removal["ack_url"], headers: headers
+      expect(delivery.reload).to be_removed
+      expect(Book.find(book.id).kindle_file).to be_present
+    end
+
+    it "waits for a pass that ran to its end without an error: only then is everything noted on the Kindle in Folio" do
+      report(books: nil)
+      expect(delivery.reload).not_to be_evict_requested
+
+      report(paused: true)
+      expect(delivery.reload).not_to be_evict_requested
+
+      report(sync: { errors: 1, error_messages: [ "What is new: server returned 503" ] })
+      expect(delivery.reload).not_to be_evict_requested
+
+      report
+      expect(delivery.reload).to be_evict_requested
+    end
+
+    it "goes on counting while the Kindle deletes no book, a removal taken back included" do
+      report
+      report(features: { removals: false })
+      expect(delivery.reload).to have_attributes(evict_requested_at: nil, keep_days: 14)
+
+      report(features: { removals: true })
+      expect(delivery.reload).to be_evict_requested
     end
   end
 

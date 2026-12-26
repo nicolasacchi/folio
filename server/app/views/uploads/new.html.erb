@@ -17,6 +17,13 @@
   <%= link_to "import a list from CSV", new_import_external_books_path %>.
 </p>
 
+<% unless Current.user.child? %>
+  <p class="muted small">
+    Found something to read on the web?
+    <%= link_to "Make a book of the page", new_web_article_path %>, and send it to a Kindle.
+  </p>
+<% end %>
+
 <%= form_with url: uploads_path, multipart: true do %>
   <label class="dropzone" data-controller="file-picker">
     <i class="dz-icon">❧</i>

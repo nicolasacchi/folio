@@ -16,8 +16,8 @@ RSpec.describe Library::Import do
   end
 
   # about: what the EPUB says of itself (see SentEpub).
-  def send_book(category: nil, kindle: false, **about)
-    described_class.call(epub(**about), key: key, token: token, category: category, kindle: kindle)
+  def send_book(category: nil, kindle: false, keep_days: nil, **about)
+    described_class.call(epub(**about), key: key, token: token, category: category, kindle: kindle, keep_days: keep_days)
   end
 
   # Everything the queued conversions do, and what they queue in turn.
@@ -315,6 +315,48 @@ RSpec.describe Library::Import do
 
       expect(sent).to eq(status: "queued", device: "kindle-kitchen")
       expect(sent).to eq(status: "already", device: "kindle-kitchen")
+    end
+
+    it "takes the only Kindle in use when another one lies in a drawer" do
+      create(:device, name: "kindle-attic", last_seen_at: 1.year.ago)
+      create(:device, name: "kindle-kitchen", last_seen_at: 1.day.ago)
+
+      expect(sent).to eq(status: "queued", device: "kindle-kitchen")
+    end
+
+    describe "for some days only" do
+      let!(:kindle) { create(:device, name: "kindle-kitchen") }
+
+      def sent(**options) = send_book(kindle: true, title: "The Lighthouse Diary", **options).kindle
+
+      it "stores the days with the delivery, and says them" do
+        expect(sent(keep_days: 14)).to eq(status: "queued", device: "kindle-kitchen", keep_days: 14)
+        expect(Delivery.sole.keep_days).to eq(14)
+      end
+
+      it "lets the latest send say how long: other days, or for good" do
+        sent(keep_days: 14)
+
+        expect(sent(keep_days: 30)).to include(status: "already", keep_days: 30)
+        expect(Delivery.sole.keep_days).to eq(30)
+
+        expect(sent).to eq(status: "already", device: "kindle-kitchen")
+        expect(Delivery.sole.keep_days).to be_nil
+      end
+
+      it "stores them with a book that comes back after it was removed" do
+        sent
+        Delivery.sole.update!(delivered_at: 20.days.ago, removed_at: 1.day.ago)
+
+        expect(sent(keep_days: 14)).to include(status: "queued", keep_days: 14)
+        expect(Delivery.sole).to have_attributes(removed_at: nil, delivered_at: nil, keep_days: 14)
+      end
+
+      it "says no days when no Kindle takes the book" do
+        kindle.destroy!
+
+        expect(sent(keep_days: 14)).to eq(status: "none", device: nil)
+      end
     end
 
     it "sends a book again that was removed from the Kindle" do

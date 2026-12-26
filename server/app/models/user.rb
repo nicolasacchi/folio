@@ -117,6 +117,17 @@ class User < ApplicationRecord
     device if device&.kind == "kindle"
   end
 
+  # The Kindle that is meant when none is named: the one this reader chose, else
+  # the only one in use, else the only one there is (it may be new, or asleep in
+  # a drawer). Nil when it could be one of several.
+  def default_kindle
+    return preferred_kindle if preferred_kindle
+
+    in_use = Device.recently_seen.limit(2).to_a
+    kindles = in_use.any? ? in_use : Device.physical.limit(2).to_a
+    kindles.first if kindles.one?
+  end
+
   private
 
   def told_to_kindles?

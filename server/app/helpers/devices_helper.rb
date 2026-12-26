@@ -19,7 +19,19 @@ module DevicesHelper
       "Delivered more than #{Library::EvictionPlanner::NEVER_OPENED_AFTER.inspect} ago and still never opened."
     when /\Adormant \d+ days?\z/
       "Last opened more than #{Library::EvictionPlanner::DORMANT_AFTER.inspect} ago."
+    when "expired"
+      "Sent for a number of days only: they are over, and nobody made a note in it."
     end
+  end
+
+  # When a book leaves this Kindle by itself, for one that does: see
+  # Deliveries::Expiry. Once its last day has passed it goes at the next sync.
+  def expiry_note(delivery)
+    return unless delivery.expires_on && delivery.device.lets_books_expire? && !delivery.noted?
+    return "Stays while somebody is reading it." if delivery.days_over? && Deliveries::Expiry.being_read?(delivery.book_id)
+
+    day = delivery.days_over? ? "soon" : "after #{l(delivery.expires_on, format: "%-d %B")}"
+    "Leaves this Kindle #{day}, unless somebody makes a note in it."
   end
 
   # Renders an eviction reason with its hint as a title attribute, when one

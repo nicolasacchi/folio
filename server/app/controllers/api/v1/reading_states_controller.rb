@@ -64,6 +64,14 @@ class Api::V1::ReadingStatesController < Api::V1::BaseController
     # before the job has read it. A bundle nobody can read is kept all the same.
     Library::SidecarAnnotations.import_bundle(state)
 
+    # A Kindle sends this right before it deletes a book whose days are over. When
+    # it tells of a note or a reader, the book stays: everything is stored, and the
+    # refusal is what keeps the daemon from deleting. It must not be a 5xx: the
+    # daemon tries that again at once, is told ok, and deletes.
+    if Deliveries::Expiry.reconsider(delivery.book.deliveries).include?(delivery)
+      return render json: { error: "the book stays on this Kindle" }, status: :conflict
+    end
+
     render json: { ok: true, mtime: state.content_mtime.to_i, sha256: state.sha256 }
   end
 

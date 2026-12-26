@@ -118,13 +118,8 @@ class BooksController < ApplicationController
   def show
     @conversions = @book.conversions.order(created_at: :desc).limit(10)
     @similar = similar_books
-    preferred_id = Current.user.preferred_device_id
-    devices = Device.physical.order(:name).to_a
-    if preferred_id && (preferred = devices.find { |d| d.id == preferred_id })
-      devices = [ preferred ] + devices.reject { |d| d.id == preferred_id }
-    end
-    @devices = devices
-    @preferred_device_id = preferred_id
+    @default_kindle = Current.user.default_kindle
+    @devices = Device.physical.order(:name).partition { |device| device == @default_kindle }.flatten
     @deliveries = @book.deliveries.includes(:owner).index_by(&:device_id)
     @child_marks = @book.child_books.index_by(&:user_id)
     @annotations = @book.annotations.with_content.includes(:device, :user).recent.limit(100)

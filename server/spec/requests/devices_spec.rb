@@ -172,7 +172,41 @@ RSpec.describe "Device settings", type: :request do
 
       get devices_path
       expect(response.body).to include("Preferred ✓")
+      expect(response.body).not_to include("Used by default")
     end
+
+    it "says which Kindle is used by default while the user chose none, and still lets them choose it" do
+      create(:device, name: "kindle-attic", last_seen_at: 1.year.ago)
+      in_use = create(:device, name: "kindle-kitchen", last_seen_at: 1.hour.ago)
+
+      get devices_path
+
+      row = Nokogiri::HTML(response.body).css(".device-row").select { |node| node.text.include?("Used by default") }.sole
+      expect(row.at_css(".device-name").text).to eq("kindle-kitchen")
+      expect(row.at_css("form[action='#{prefer_device_path(in_use)}']")).to be_present
+    end
+  end
+
+  it "shows the address the Kindle has at home, or a dash" do
+    device = create(:device, lan_address: "192.168.1.37")
+    address = lambda do
+      get device_path(device)
+      fact = Nokogiri::HTML(response.body).css(".fact").find { |node| node.at_css(".fact-label").text == "Address at home" }
+      fact.at_css(".fact-value").text
+    end
+
+    expect(address.call).to eq("192.168.1.37")
+    device.update!(lan_address: nil)
+    expect(address.call).to eq("—")
+  end
+
+  it "keeps a book for good when its removal at the end of its days is taken back" do
+    delivery = create(:delivery, book: create(:book), device: create(:device), delivered_at: 15.days.ago, keep_days: 14)
+    delivery.request_eviction!("expired")
+
+    delete eviction_path(delivery_id: delivery.id)
+
+    expect(delivery.reload).to have_attributes(evict_requested_at: nil, keep_days: nil)
   end
 
   describe "main user on device settings" do
@@ -411,6 +445,15 @@ RSpec.describe "Device settings", type: :request do
 
       expect(response.body).to include(%(<span title="Last opened more than 45 days ago.">dormant 50 days</span>))
       expect(response.body).to include(%(<span>requested from web</span>))
+    end
+
+    it "says why a book whose days are over goes" do
+      device = create(:device)
+      create(:delivery, :delivered, book: create(:book), device: device).request_eviction!("expired")
+
+      get device_path(device)
+
+      expect(response.body).to include(%(title="Sent for a number of days only: they are over, and nobody made a note in it.">expired))
     end
   end
 

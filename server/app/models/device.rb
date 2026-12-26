@@ -30,6 +30,8 @@ class Device < ApplicationRecord
   # device that owns rows the in-browser reader writes (see .web_reader!).
   scope :physical, -> { where(kind: "kindle") }
   scope :web, -> { where(kind: "web") }
+  # Kindles in use: their daemon has asked for something lately.
+  scope :recently_seen, -> { physical.where(last_seen_at: 30.days.ago..) }
   # Kindles whose daemon last said that it opens a book where its reader left
   # it on the website.
   scope :resuming, -> { physical.where("json_extract(devices.daemon_features, '$.resume') = 1") }
@@ -101,6 +103,14 @@ class Device < ApplicationRecord
   # when it said so (REMOVALS=0 in its config): one that never reported the
   # switch gets the benefit of the doubt.
   def keeps_books? = reported_removals == false
+
+  # Can a book leave this Kindle by itself when its days there are over
+  # (Deliveries::Expiry)? Not when the daemon deletes nothing, and not when it
+  # keeps the reading to itself (SDR_PUSH=0): Folio would not hear that somebody
+  # is in the middle of the book, or made a note in it.
+  def lets_books_expire?
+    !keeps_books? && !(daemon_features.is_a?(Hash) && daemon_features["sdr_push"] == false)
+  end
 
   def touch_last_seen!
     # Avoid a write on every API call.

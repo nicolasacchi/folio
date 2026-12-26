@@ -1,0 +1,34 @@
+<% content_for :title, "From the web — Folio" %>
+
+<p class="kicker">Acquisitions</p>
+<h1 class="page-title">From the web</h1>
+<p class="muted small">
+  An article on a web page becomes a book: its text and pictures, without the
+  menus and the advertising. Pages that need a login do not work.
+  <%= link_to "Your pages", web_articles_path %> shows how far each one is.
+</p>
+
+<% if @already %>
+  <p class="flash" role="status">
+    You already have that page as a book: <%= link_to @already.book.title, book_path(@already.book) %>.
+  </p>
+<% end %>
+
+<%= form_with url: web_articles_path do |form| %>
+  <%= form.label :url, "Address" %>
+  <%= form.text_field :url, value: @address, required: true, inputmode: "url", autocapitalize: "off", autocomplete: "off",
+        spellcheck: false, placeholder: "https://example.com/article" %>
+
+  <%= form.label :device_id, "Send to" %>
+  <%= form.select :device_id, options_from_collection_for_select(@devices, :id, :name, @device_id), include_blank: "Only the library" %>
+
+  <div class="actions">
+    <%= form.submit "Make a book", class: "btn btn--primary" %>
+  </div>
+<% end %>
+
+<p class="muted small">
+  For a button in your browser, drag this link to the bookmarks:
+  <%= link_to "To Folio", "javascript:location.href='#{new_web_article_url}?url='+encodeURIComponent(location.href)", data: { turbo: false } %>.
+  With Folio installed on an Android phone, it is in the share menu too.
+</p>

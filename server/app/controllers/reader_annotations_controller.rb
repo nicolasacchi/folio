@@ -55,6 +55,7 @@ class ReaderAnnotationsController < ApplicationController
     )
 
     if annotation.save
+      Deliveries::Expiry.reconsider(@book.deliveries)
       render json: annotation_json(annotation), status: :created
     else
       render json: { errors: annotation.errors.full_messages }, status: :unprocessable_content

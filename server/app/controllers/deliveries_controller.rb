@@ -88,7 +88,7 @@ class DeliveriesController < ApplicationController
     if params[:device_id].present?
       Device.physical.find_by(id: params[:device_id])
     else
-      Current.user.preferred_kindle
+      Current.user.default_kindle
     end
   end
 end

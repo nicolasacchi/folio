@@ -32,6 +32,7 @@
     <% if device.id == @preferred_device_id %>
       <span class="stamp stamp--ready">Preferred ✓</span>
     <% else %>
+      <% if device == @default_kindle %><span class="stamp">Used by default</span><% end %>
       <%= button_to "Set as my preferred", prefer_device_path(device), method: :post, class: "btn btn--quiet" %>
     <% end %>
     <%= link_to "Details", device_path(device), class: "btn btn--quiet" %>

@@ -28,7 +28,25 @@ RSpec.describe "Deliveries", type: :request do
       expect(Delivery.last.device).to eq(device)
     end
 
-    it "redirects with an alert when neither device_id nor preferred Kindle is set" do
+    it "goes to the only Kindle in use when device_id is blank and the user chose none" do
+      create(:device, last_seen_at: 1.year.ago)
+      device.update!(last_seen_at: 1.day.ago)
+
+      post "/deliveries", params: { book_id: book.id }
+
+      expect(Delivery.sole.device).to eq(device)
+    end
+
+    it "makes a book that a program sent for some days stay" do
+      delivery = create(:delivery, :delivered, book: book, device: device, keep_days: 14)
+
+      post "/deliveries", params: { book_id: book.id, device_id: device.id }
+
+      expect(delivery.reload.keep_days).to be_nil
+    end
+
+    it "redirects with an alert when no device_id is given and it could be one of several Kindles" do
+      create(:device)
       expect {
         post "/deliveries", params: { book_id: book.id }
       }.not_to change(Delivery, :count)

@@ -1,6 +1,9 @@
+require "resolv"
+
 # Telemetry the daemon POSTs after every sync pass: storage, battery,
 # firmware, the sync report, and the list of books it actually has on
-# disk. Keeps the device page truthful and drives auto-eviction.
+# disk. Keeps the device page truthful and drives the removals nobody asks for:
+# of books whose days there are over, and of books that make room.
 class Api::V1::DeviceStatusesController < Api::V1::BaseController
   # Server-side caps: the daemon's own limits are a courtesy, never trusted.
   MAX_ERROR_MESSAGES = 10
@@ -17,7 +20,7 @@ class Api::V1::DeviceStatusesController < Api::V1::BaseController
   ].freeze
   FEATURES = %w[
     sdr_push sdr_apply removals thumbnails lipc clippings auto_download hardening home catalog positions
-    fullscreen children resume
+    fullscreen children resume keep_places vocabulary
   ].freeze
 
   def create
@@ -32,11 +35,14 @@ class Api::V1::DeviceStatusesController < Api::V1::BaseController
         reconcile_on_device_books!
         if current_device.keeps_books?
           withdraw_evictions!
-        elsif current_device.auto_evict?
-          auto_evict!
+        else
+          Deliveries::Expiry.reconsider(current_device.deliveries)
+          Deliveries::Expiry.call(current_device) if everything_sent?
+          auto_evict! if current_device.auto_evict?
         end
       end
     end
+    SettleKindleLookupsJob.request(current_device)
 
     render json: {
       ok: true,
@@ -54,6 +60,14 @@ class Api::V1::DeviceStatusesController < Api::V1::BaseController
     ActiveModel::Type::Boolean.new.cast(params[:paused]) == true
   end
 
+  # Has what was read and noted on the Kindle until now reached Folio? The list of
+  # books is only there after a pass that ran to its end, and an upload that
+  # failed is one of its errors.
+  def everything_sent?
+    sync = params[:sync]
+    params[:books].is_a?(Array) && sync.respond_to?(:key?) && bounded_integer(sync[:errors], MAX_COUNT) == 0
+  end
+
   def update_device!
     attrs = { status_reported_at: Time.current }
     attrs[:last_sync_at] = Time.current unless reported_paused?
@@ -66,6 +80,7 @@ class Api::V1::DeviceStatusesController < Api::V1::BaseController
     attrs[:firmware_version] = printable(params[:firmware_version], 100) if params[:firmware_version].present?
     attrs[:serial] = printable(params[:serial], 100) if params[:serial].present?
     attrs[:kindled_version] = printable(params[:kindled_version], 40) if params[:kindled_version].present?
+    attrs[:lan_address] = reported_lan_address if params.key?(:lan_address)
     # Reader/experiment reconciliation the daemon just performed on-device.
     if params[:reader_mode].present?
       attrs[:reader_mode] = printable(params[:reader_mode], 20)
@@ -74,6 +89,13 @@ class Api::V1::DeviceStatusesController < Api::V1::BaseController
     end
     attrs.merge!(reported_daemon_state)
     current_device.update!(attrs)
+  end
+
+  # nil also when the Kindle has none at the moment: the old one may be another
+  # device's by now.
+  def reported_lan_address
+    address = params[:lan_address]
+    address if address.is_a?(String) && Resolv::IPv4::Regex.match?(address)
   end
 
   # Optional v4 fields: only the ones present are touched, so an older
@@ -207,7 +229,7 @@ class Api::V1::DeviceStatusesController < Api::V1::BaseController
   # manifest's items, and the daemon syncs the page and the notes of those
   # only: the request is taken back, and the book is an ordinary one again.
   def withdraw_evictions!
-    current_device.deliveries.evict_requested.find_each(&:cancel_eviction!)
+    current_device.deliveries.evict_requested.find_each(&:withdraw_eviction!)
   end
 
   def auto_evict!

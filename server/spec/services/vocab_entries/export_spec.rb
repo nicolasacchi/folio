@@ -18,6 +18,12 @@ RSpec.describe VocabEntries::Export do
       )
     end
 
+    it "dates a word by its lookup, not by the day it came from the Kindle" do
+      create(:vocab_entry, user: user, book: book, looked_up_at: Time.zone.local(2026, 7, 6, 12))
+
+      expect(CSV.parse(described_class.csv(VocabEntry.all), headers: true).first["Date"]).to eq("2026-07-06")
+    end
+
     it "leaves the Book column blank for an entry with no book" do
       create(:vocab_entry, user: user, book: nil, word: "solo", lemma: "solo")
 

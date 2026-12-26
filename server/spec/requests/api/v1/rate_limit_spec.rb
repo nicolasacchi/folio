@@ -52,6 +52,14 @@ RSpec.describe "Device API rate limiting", type: :request do
     expect(response).to have_http_status(:ok)
   end
 
+  it "has the tighter limit of the large uploads on the looked-up words" do
+    Rack::Attack::WRITE_HEAVY_LIMIT.times { put "/api/v1/vocabulary", headers: headers }
+    expect(response).to have_http_status(:unprocessable_content)
+
+    put "/api/v1/vocabulary", headers: headers
+    expect(response).to have_http_status(:too_many_requests)
+  end
+
   describe "book file path" do
     let(:file_path) { "/api/v1/books/nope/file" }
 

@@ -43,6 +43,14 @@ RSpec.describe Reader::KindleWriteback do
       expect(described_class.latest_physical_state(book, user: user)).to eq(preferred_state)
     end
 
+    it "prefers the only Kindle in use for a user who chose none" do
+      create(:reading_state, book: book, device: other, content_mtime: 1.hour.ago)
+      in_use = create(:reading_state, book: book, device: kindle, content_mtime: 1.day.ago)
+      kindle.update!(last_seen_at: 1.hour.ago)
+
+      expect(described_class.latest_physical_state(book, user: user)).to eq(in_use)
+    end
+
     it "falls back to newest content_mtime without a preferred match" do
       older = create(:reading_state, book: book, device: kindle, content_mtime: 2.days.ago, progress_percent: 10)
       newer = create(:reading_state, book: book, device: other, content_mtime: 1.hour.ago, progress_percent: 20)

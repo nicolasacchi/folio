@@ -21,7 +21,7 @@ module VocabEntries
             entry.book&.title,
             entry.context,
             entry.gloss,
-            entry.created_at&.to_date&.iso8601
+            entry.last_looked_up_at.to_date.iso8601
           ]
         end
       end
